@@ -4,10 +4,27 @@ set positional-arguments
 default:
     @just --list
 
-build:
-    mkdir -p build/lib
+build: bridge
     cd cli && blood --frozen build -o ../build/nix-store-shopper
+
+# Build and test the Blood program with a built checkout of Sangulum Build.
+sangulum checkout: bridge
+    #!/usr/bin/env bash
+    set -euo pipefail
+    engine=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths "$1#engine")
+    export SANGULUM_ENGINE=$engine/bin/sangulum
+    export SANGULUM_BUILD_HOME=${SANGULUM_BUILD_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/sangulum-build}
+    mkdir -p -m 700 "$SANGULUM_BUILD_HOME"
+    name=shopper-$(date +%s%N)
+    "$1/build/sangulum-build" verify nix-store-shopper --project cli --keep-outputs "$name"
+    install -m 755 "$SANGULUM_BUILD_HOME/outputs/$name/build/nix-store-shopper" build/nix-store-shopper
+    rm -r "$SANGULUM_BUILD_HOME/outputs/$name"
+
+# Assemble everything around the Blood program.
+bridge:
     mkdir -p build/lib/providers build/lib/tools
+    ln -sfn nix-store-shopper build/shopper
+    ln -sfn "$(command -v tmux)" build/lib/tmux
     cp bridge/*.mjs build/lib/
     cp bridge/providers/*.mjs build/lib/providers/
     cp bridge/tools/*.mjs build/lib/tools/
@@ -20,11 +37,20 @@ build:
     ln -sfn "$(command -v node)" build/lib/node
     ln -sfn "$SHOPPER_FLYCTL" build/lib/flyctl
 
+# Fetch and link the virtual machine for `chat --shell`.
+guest: build
+    test -n "$SHOPPER_GUEST"
+    ln -sfn "$(nix --extra-experimental-features nix-command build --no-link --print-out-paths "$SHOPPER_GUEST")" build/lib/guest
+
 start *args: build
     @build/nix-store-shopper "$@"
 
 local *args: build
     @build/nix-store-shopper chat local "$@"
+
+# Exercise the shell kernel against real KVM guests.
+shell-test: guest
+    @systemd-run --user --scope --quiet -p RuntimeMaxSec=90s -p TimeoutStopSec=3s -- node --test tests/guest/*.test.mjs
 
 host-test: build
     @node tests/host.mjs

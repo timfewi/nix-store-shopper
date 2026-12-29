@@ -17,7 +17,7 @@ function evidenceTool(name, description, get) {
 }
 
 export function sessionTools(args, local) {
-  if (args.some(arg => arg.startsWith('--') && !['--plain', '--edit', '--memory', '--fly', '--nix'].includes(arg))) {
+  if (args.some(arg => arg.startsWith('--') && !['--plain', '--edit', '--memory', '--fly', '--nix', '--shell'].includes(arg))) {
     throw new Error('Unknown chat option')
   }
   const files = args.filter(a => !a.startsWith('--'))

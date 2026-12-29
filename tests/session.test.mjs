@@ -5,6 +5,18 @@ import { copyFileSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, syml
 import { restrict } from '../build/lib/tools/files.mjs'
 import { createEditTool } from '../build/lib/pi/dist/core/tools/index.js'
 
+test('shopper reserves panes for interactive local or offline sessions', () => {
+  for (const [args, reason] of [
+    [[], /require a terminal/],
+    [['remote'], /Usage/],
+    [['offline', '--edit'], /Usage/],
+  ]) {
+    const run = spawnSync('build/shopper', ['panes', ...args], { encoding: 'utf8' })
+    assert.equal(run.status, 2)
+    assert.match(run.stderr, reason)
+  }
+})
+
 test('two turns use Pi read tools and report separate usage without live credentials', () => {
   for (const flags of [[], ['--plain']]) {
     const run = spawnSync('build/nix-store-shopper', ['chat', 'offline', ...flags, 'README.md'], {

@@ -1,9 +1,14 @@
 namespace nix_store_shopper
 
-priv fn bridge(args: Vec<str>) -> std.sys.Command needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+priv fn library() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let bin = std.path.parent(std.sys.Process.self_path()?) ?? "."
     let lib = if std.sys.Fs.exists("$bin/lib/agent.mjs")? { "$bin/lib" } else { "$bin/../lib" }
     if !std.sys.Fs.exists("$lib/agent.mjs")? { fail std.sys.io(.NotFound, "Pi bridge") }
+    lib
+}
+
+priv fn bridge(args: Vec<str>) -> std.sys.Command needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let lib = library()?
     let cmd = std.sys.command("$lib/node")
     let keys: Vec<str> = ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"]
     if args.contains("--memory") { keys.push("ICHNORA_SOCKET") }
@@ -22,7 +27,9 @@ priv fn bridge(args: Vec<str>) -> std.sys.Command needs { std.sys.Process, std.s
             keys.push("FLY_ORG")
         }
     }
-    cmd.env = .Some(child_environment(keys))
+    let env = child_environment(keys)
+    if args.contains("--shell") || args.contains("--blood") { env.push("SHOPPER_KERNEL=${std.sys.Process.self_path()?}") }
+    cmd.env = .Some(move env)
     std.sys.arg(mut cmd, "$lib/agent.mjs")
     for arg in args { std.sys.arg(mut cmd, arg) }
     cmd

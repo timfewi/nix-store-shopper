@@ -34,17 +34,27 @@
           };
         in
         {
-          packages = (import ./nix/host-tools.nix { inherit pkgs; }) // {
-            default = agent;
-            nix-store-shopper = agent;
-            inherit (tools) flyctl;
-          };
+          packages =
+            (import ./nix/host-tools.nix { inherit pkgs; })
+            // {
+              default = agent;
+              shopper = agent;
+              nix-store-shopper = agent;
+              inherit (tools) flyctl;
+            }
+            // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+              with-guest = import ./nix/package.nix {
+                inherit pkgs;
+                runtime = tools;
+                withGuest = true;
+              };
+            };
           shell = pkgs.mkShell (development.env // { inherit (development) packages; });
           check = pkgs.runCommand "shopper-smoke" { } ''
             export HOME="$TMPDIR" FLY_NO_UPDATE_CHECK=1
             ${tools.flyctl}/bin/flyctl tokens create sprites --help > fly-help
             grep -q -- '--name-prefix' fly-help
-            ${agent}/bin/nix-store-shopper --help > agent-help
+            ${agent}/bin/shopper --help > agent-help
             grep -q 'chat MODEL' agent-help
             ${agent}/bin/nix-store-shopper chat offline <<< 'hello' > reply
             grep -q 'Offline turn 1' reply
@@ -65,7 +75,7 @@
         default = {
           type = "app";
           meta.description = "Start Nix Store Shopper";
-          program = "${self.packages.${system}.default}/bin/nix-store-shopper";
+          program = "${self.packages.${system}.default}/bin/shopper";
         };
         flyctl = {
           type = "app";

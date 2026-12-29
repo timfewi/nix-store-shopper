@@ -1,0 +1,50 @@
+namespace nix_store_shopper
+
+priv const FRAME_LIMIT: u64 = 16777216
+
+/// A request from the bridge to the kernel or from the kernel to the guest.
+/// `code` is the exit status of an answered sub-query. The guest reads `text` from its
+/// inbox share. A frame to the guest therefore always fits into an empty pipe.
+@derive(std.Json)
+priv struct Order {
+    op: str
+    text: str = ""
+    seconds: u64 = 0
+    limit: u64 = 0
+    code: u64 = 0
+}
+
+/// A guest or kernel answer. `kind` is ready, ask, done or refused.
+/// `patch` is Base64 because Git patches can hold text in any encoding.
+@derive(std.Json)
+priv struct Report {
+    kind: str
+    text: str = ""
+    code: u64 = 0
+    tree: str = ""
+    patch: str = ""
+    steps: u64 = 0
+    asks: u64 = 0
+}
+
+priv fn complete(frame: std.bytes.Bytes) -> bool fails { std.sys.IoError } {
+    if frame.len() > FRAME_LIMIT { fail std.sys.io(.Invalid, "oversized frame") }
+    !frame.is_empty() && frame.view_of()[frame.len() - 1] == '\n'
+}
+
+priv fn decode_order(frame: std.bytes.Bytes) -> Order fails { std.sys.IoError } {
+    let line = frame.to_str() ?? fail std.sys.io(.Invalid, "bad encoding")
+    std.json.decode<Order>(line) ?? fail std.sys.io(.Invalid, "bad order")
+}
+
+priv fn receive() -> Option<Order> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in_max(mut frame, 65536)? == 0 { return .None }
+        if complete(frame)? { return .Some(decode_order(frame)?) }
+    }
+}
+
+priv fn reply(report: Report) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+}

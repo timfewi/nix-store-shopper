@@ -6,7 +6,7 @@ import { sessionTools } from '../build/lib/tools/index.mjs'
 test('the installed allowlist resolves aliases and preserves file arguments', () => {
   const list = listSkills().split('\n').map(line => line.split(' ')[0])
   assert.deepEqual(list, ['ichnora-memory', 'linux-engineer', 'process-debugging',
-    'computer-use', 'nix-native', 'blood', 'sangulum-build', 'sangulum-engine', 'nixos-mcp-rust'])
+    'computer-use', 'nix-native', 'blood', 'sangulum-build', 'sangulum-engine', 'nixos-mcp-rust', 'rlm'])
   const { args, skills } = selectSkills(['--skill', 'sangulum.build', 'README.md',
     '--skill=blood', '--skill=sangulum-build'])
   assert.deepEqual(args, ['README.md'])

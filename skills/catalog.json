@@ -8,7 +8,8 @@
     "blood",
     "sangulum-build",
     "sangulum-engine",
-    "nixos-mcp-rust"
+    "nixos-mcp-rust",
+    "rlm"
   ],
   "aliases": {
     "sangulum.build": "sangulum-build"

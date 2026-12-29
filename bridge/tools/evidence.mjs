@@ -77,6 +77,10 @@ export function inspect(unit, io = host) {
 }
 
 export function recall(unit, execute = run) {
+  return recallContext('NixOS service ' + unit, execute)
+}
+
+export function recallContext(goal, execute = run) {
   const query = (...args) => {
     const bundled = fileURLToPath(new URL('../ichnora', import.meta.url))
     const reply = JSON.parse(execute(existsSync(bundled) ? bundled : 'ichnora', args, memoryEnvironment(process.env)))
@@ -87,7 +91,7 @@ export function recall(unit, execute = run) {
   if (!scope?.project_id || !scope.worktree) {
     return { available: false, reason: scope_gap ?? 'No project scope' }
   }
-  const result = query('context', 'NixOS service ' + unit, '--max-bytes', '3000')
+  const result = query('context', '--max-bytes', '3000', '--', goal)
   if (scope.project_id !== result.scope?.project_id || scope.worktree !== result.scope.worktree) {
     throw new Error('Ichnora scope changed. Discarding context.')
   }

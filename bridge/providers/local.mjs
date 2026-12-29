@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { Agent as SocketAgent, fetch } from 'undici'
+import { normalizeContext } from '@earendil-works/pi-ai'
 import { stream } from '@earendil-works/pi-ai/api/openai-completions'
 
 const model = {
@@ -49,7 +50,11 @@ export async function startLocal() {
   function stop() {
     child.kill('SIGTERM')
   }
-  process.once('exit', stop)
+  function discard() {
+    child.kill('SIGKILL')
+    rmSync(dir, { recursive: true, force: true })
+  }
+  process.once('exit', discard)
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
   process.stdin.once('end', stop)
@@ -60,7 +65,7 @@ export async function startLocal() {
     await closed
     clearTimeout(kill)
     await dispatcher.destroy()
-    process.off('exit', stop)
+    process.off('exit', discard)
     process.off('SIGINT', stop)
     process.off('SIGTERM', stop)
     process.stdin.off('end', stop)
@@ -89,7 +94,7 @@ export async function startLocal() {
   return {
     model, close,
     streamFn(current, context, options) {
-      return stream(current, context, {
+      return stream(current, normalizeContext(context), {
         ...options, apiKey: 'local', temperature: 0, maxTokens: model.maxTokens, maxRetries: 0,
         fetch: (url, init) => fetch(url, { ...init, dispatcher, redirect: 'error' }),
       })

@@ -2,10 +2,24 @@
 let
   blood = pkgs.callPackage ./blood.nix { };
   host = import ./host-tools.nix { inherit pkgs; };
+  guest = import ./guest.nix { inherit pkgs blood; };
+  derivation = package: "${builtins.unsafeDiscardOutputDependency package.drvPath}^out";
+  agent = withGuest: derivation (import ./package.nix { inherit pkgs runtime withGuest; });
+  inherit (pkgs.stdenv.hostPlatform) isx86_64;
+  # Keep the derivation available even when the CLI does not compile yet.
+  launcher = pkgs.writeShellScriptBin "shopper" ''
+    set -e
+    agent="${agent false}"
+    if [[ " $* " == *" --shell "* || " $* " == *" --blood "* ]]; then agent="${agent isx86_64}"; fi
+    package=$(nix --extra-experimental-features nix-command build --no-link --print-out-paths "$agent")
+    exec "$package/bin/shopper" "$@"
+  '';
 in
 {
   packages = [
     blood
+    pkgs.tmux
+    launcher
     runtime.flyctl
     runtime.llama-cpp
   ]
@@ -26,10 +40,25 @@ in
     BLOOD_CC = "${pkgs.clang}/bin/clang";
     BLOOD_STD_STORE = "${blood}/libexec/blood/std-store";
     BLOOD_TOOLCHAIN_AUTO = "0";
+    SANGULUM_BLOOD_V1_PATH = pkgs.lib.makeBinPath (
+      [ blood ]
+      ++ (with pkgs; [
+        clang
+        bash
+        coreutils
+        findutils
+        gawk
+        git
+        gnugrep
+        gnused
+        gnutar
+      ])
+    );
     SHOPPER_PI_MODULES = "${runtime.pi-coding-agent}/lib/node_modules/pi-monorepo/node_modules";
     SHOPPER_LLAMA_SERVER = "${runtime.llama-cpp}/bin/llama-server";
     SHOPPER_MCP_NIXOS = "${host.mcp-nixos}/bin/mcp-nixos";
     SHOPPER_ICHNORA = if host ? ichnora then "${host.ichnora}/bin/ichnora" else "";
+    SHOPPER_GUEST = if isx86_64 then derivation guest else "";
     SHOPPER_FLYCTL = "${runtime.flyctl}/bin/flyctl";
   };
 }

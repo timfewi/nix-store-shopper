@@ -1,0 +1,65 @@
+namespace session
+
+/// The result of a shell command. The text holds both output streams.
+@derive(std.Json)
+pub struct Run {
+    code: u64,
+    text: str,
+}
+
+/// Print one line for the model.
+pub fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+/// Run a command with bash and return its status and output.
+pub fn bash(command: str) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    invoke(["-c", command.clone()])?
+}
+
+/// Read a file as text. Invalid bytes are replaced.
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?.into_str_lossy()
+}
+
+/// Ask a fresh model without tools about one text. Each call costs a sub-query.
+pub fn ask(question: str, text: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let path = "/tmp/question.${std.sys.Process.pid()}"
+    std.sys.write_text(path, text)?
+    let answer = invoke(["-c", "ask \"$$1\" < \"$$2\"", "ask", question.clone(), path.clone()])?
+    std.sys.Fs.remove(path)?
+    if answer.code != 0 { fail std.sys.io(.Invalid, answer.text.trim()) }
+    answer.text.trim()
+}
+
+/// Keep a typed value for later cells.
+pub fn save<T: std.Json>(name: str, value: T) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.write_text(variable(name)?, std.json.encode(value))?
+}
+
+/// Load a value that an earlier cell saved, for example `let hits: Vec<Hit> = load("hits")?`.
+pub fn load<T: std.Json>(name: str) -> T needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.json.decode<T>(read(variable(name)?)?) ?? fail std.sys.io(.Invalid, "$name has another type")
+}
+
+priv fn variable(name: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    if name.is_empty() || name.contains("/") { fail std.sys.io(.Invalid, "variable name") }
+    "${std.sys.Env.var("HOME") ?? "/tmp"}/session/vars/$name.json"
+}
+
+priv fn invoke(args: Vec<str>) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/bash")
+    cmd.args = args.clone()
+    cmd.stderr = .MergeStdout
+    let output = std.sys.Process.run_status(cmd)?
+    let code = match output.status { .Code { code } => code.to_u64(), .Signal { number } => 128 + number.to_u64(), .Unknown => 255 }
+    Run { code, text: output.stdout.clone() }
+}
+
+test "saved values stay in their directory" {
+    provide { std.sys.Host } {
+        assert variable("hits")?.ends_with("/session/vars/hits.json")
+        let outside = try { variable("../hits")? } catch { std.sys.IoError { .. } => "refused" }
+        assert outside == "refused"
+    }
+}

@@ -1,0 +1,39 @@
+namespace nix_store_shopper
+
+priv fn panes(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let model = if args.len() > 1 { args[1].clone() } else { "offline" }
+    if args.len() > 2 || (model != "offline" && model != "local") {
+        std.sys.Stdio.eprintln("Usage: shopper panes [offline|local]")
+        return 2
+    }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("Panes require a terminal. Use shopper chat for piped input.")
+        return 2
+    }
+    let exe = std.sys.Process.self_path()?
+    let cmd = std.sys.command("${library()?}/tmux")
+    cmd.env = .Some(child_environment(["TERM", "COLORTERM", "TERMINFO", "TERMINFO_DIRS", "XDG_DATA_HOME", "SHOPPER_MODEL", "SHOPPER_THREADS", "TMPDIR"]))
+    // A separate server keeps bindings local even when launched inside tmux.
+    cmd.args = [
+        "-u", "-L", "shopper-${std.sys.Process.pid()}", "-f", "/dev/null",
+        "new-session", "-s", "shopper", exe.clone(), "chat", model.clone(), "--skill", "blood",
+        ";", "set", "-s", "exit-unattached", "on",
+        ";", "set", "-g", "remain-on-exit", "failed",
+        ";", "set", "-g", "prefix", "C-g",
+        ";", "bind", "-n", "C-h", "select-pane", "-L",
+        ";", "bind", "-n", "C-l", "select-pane", "-R",
+        ";", "set", "-g", "status-left", " shopper ",
+        ";", "set", "-g", "status-right", "C-h/l switch  C-g z zoom  C-g d exit ",
+        ";", "set", "-g", "status-right-length", "48",
+        ";", "set", "-g", "window-status-current-format", "#T",
+        ";", "select-pane", "-T", "Blood",
+        ";", "split-window", "-h", exe, "chat", model, "--skill", "linux-engineer",
+        ";", "select-pane", "-T", "Linux",
+        ";", "select-pane", "-L",
+    ]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+    if child.wait()? is .Code { code } { return code }
+    1
+}

@@ -27,6 +27,92 @@ Type a message and press Enter. The offline provider reads the first line
 of the first selected file and echoes the prompt. It exercises the real Pi
 tool loop without sending data to a model. Use `/quit` to exit.
 
+## Terminal workspace
+
+Run `nix develop` and type `shopper` for the command prompt. The original
+`nix-store-shopper` executable still works. Use `shopper panes` to try
+two independent offline chats, or `shopper panes local` with a GGUF.
+Each local chat starts its own model server and uses its own memory.
+
+The left pane loads the Blood skill and the right loads Linux engineering.
+Press Ctrl-h or Ctrl-l to switch, Ctrl-g then z to zoom or restore, and
+type `/quit` to close the focused chat. Failed panes stay visible for
+diagnosis. Press Ctrl-g then d to exit the workspace. The bundled tmux runs a separate
+server without loading your tmux configuration. Disconnecting ends the
+workspace. Both chats run as your user in the same directory.
+
+Redirect chat stderr to collect full JSON measurement lines. On a
+terminal, each turn shows compact timing, call and token counts.
+
+## Guest shell
+
+On x86-64 Linux with KVM, `--shell` gives the model a Blood kernel and a
+persistent Bash session in an offline virtual machine. The host checkout
+never changes.
+Try it without a model. The offline provider runs each message as a command.
+
+```sh
+nix run .#with-guest -- chat offline --shell
+nix run .#with-guest -- chat local --blood
+nix run .#with-guest -- chat local --shell --check 'cd cli && blood --frozen test'
+```
+
+The `with-guest` package adds about 4 GiB for Clang, QEMU and nixpkgs. The
+default package omits it. In a checkout run `just guest` once and then
+`build/shopper chat local --shell`.
+
+| In the guest | Purpose |
+| --- | --- |
+| `/work`, `/seed` | Editable copy of the project and the read-only original |
+| `/context` | Startup budget, the skills enabled in the catalog, accepted modules and project memory with `--memory` |
+| `/out/N` | Output of the last 32 commands, up to 8 MiB each |
+| `ask "QUESTION" < FILE` | One question about one text to a fresh model context without tools |
+| `nixr EXPRESSION` | Persistent Nix REPL with the pinned nixpkgs loaded |
+| `blood run FILE.blood` | Typed scripts for repeated or exact computation |
+
+### Blood cells
+
+With `--blood` instead of `--shell`, cells are the only way to act. The model
+has no `bash` tool and calls `bash("COMMAND")?` inside a cell. This follows
+Prime Agent, with compiled Blood in a virtual machine in place of Python.
+
+The `blood` tool runs statements as one cell and `define` keeps a module of
+functions, types and tests for later cells.
+
+```blood
+let out = bash("cat /work/app.log")?
+let found = hits(out.text, "error")
+save("found", found)?
+say(ask("What is the common cause?", found[0].text)?)?
+```
+
+`say`, `read`, `bash`, `ask`, `save` and `load` are part of every cell. A saved
+value keeps its type. A module is accepted only if the whole session compiles
+and all tests pass. Otherwise the previous version stays. A new cell takes
+about 0.7 seconds, the first one in a new guest about four.
+
+At the end of a turn new modules are tested again in a fresh guest. Those
+that pass are listed with a `cp` command that adds them to your library in
+`~/.local/state/nix-store-shopper/library`. Every later session loads the
+library. Read a module before you add it. Nothing is added automatically.
+
+### Checks and patches
+
+The model also gets `rollback` and, with `--check COMMAND`, `check`. Both
+start a fresh guest, which takes about two seconds. A check rebuilds the
+state there from the original and the patch. Only a state that passes
+becomes a patch. A turn with new edits ends with a `git apply`
+command. Without `--check` the patch is labelled `unchecked`. The model
+can edit test files too, so review the patch before applying it.
+
+The guest receives all tracked files of the current Git checkout with
+their uncommitted edits. Untracked files are left out and counted at
+startup. Use `git add --intent-to-add` to include one. A hosted model can
+read everything in the guest. Each user turn allows 32 commands and 16
+sub-queries. Sub-queries use the same provider and appear in the usage.
+A guest uses half of the free memory up to 4 GiB, and a check briefly runs
+a second one. `--shell` and `--blood` cannot be combined with `--edit` or `--fly`.
+
 ## Local inference
 
 Use a trusted GGUF with a tool-calling chat template. The tested starting
@@ -47,12 +133,13 @@ The pinned llama.cpp runs once per session on a private Unix socket.
 The local provider uses no cloud model key and has no automatic fallback.
 Optional tools such as `--fly` can still contact external services. Local
 chat runs on the current system and has the same file permissions as
-other chat modes. The disposable guest runs the scripted provider.
+other chat modes. With `--shell` its commands run in the guest. The
+separate NixOS guest of `just vm` runs the scripted provider.
 
 Use `SHOPPER_THREADS` to tune CPU usage. The default is six threads or
 fewer on smaller machines. The local profile uses an 8192-token context,
-512 output tokens per call and up to four calls per turn. Start a new
-session for unrelated work. Small models can skip tools or guess answers.
+512 output tokens per call and up to four calls per turn, or 32 with
+`--shell`. Start a new session for unrelated work. Small models can skip tools or guess answers.
 
 Read the [architecture and experiment plan](docs/architecture.md) for
 the execution path, trust boundaries and comparison method.
@@ -66,7 +153,7 @@ account is required.
 ```sh
 nix develop
 just host-test
-build/nix-store-shopper skills
+build/shopper skills
 just local --skill blood cli/package.blood
 just local --plain --skill nixos-mcp-rust --nix
 ```
@@ -74,7 +161,7 @@ just local --plain --skill nixos-mcp-rust --nix
 The host test runs the native probes, an offline tool call, skill selection,
 a real Rust MCP lockfile query and a Linux Ichnora client check. To exercise
 inference with the local GGUF, run `just bench-local`. Pipe one prompt per
-line to `build/nix-store-shopper chat local` for headless use.
+line to `build/shopper chat local` for headless use.
 
 The [skill catalog](skills/catalog.json) is the allowlist. Only requested
 skills enter the model prompt. Repeat `--skill NAME` to combine them.
@@ -90,6 +177,7 @@ Rebuild after editing. No home-directory skill search is performed.
 | `computer-use` | Interaction planning only. No desktop driver is installed. |
 | `ichnora-memory` | Add `--memory` to enable service history for the current worktree. |
 | `nixos-mcp-rust` | Add `--nix` to enable `nix_inputs` for the current flake.lock. |
+| `rlm` | Large inputs with slices, sub-queries and snapshots. Add `--shell` for the tools. |
 
 Selecting guidance never enables tools. A cloud model can receive selected
 tool results, including lockfile metadata or retrieved memory. Check the
@@ -106,7 +194,7 @@ memory requires an independently installed compatible client.
 
 | Platform | Capabilities | Verification |
 | --- | --- | --- |
-| NixOS on x86-64 | Chat, Linux probes, service and store inspection, KVM guest | Built and tested |
+| NixOS on x86-64 | Chat, Linux probes, service and store inspection, guest shell, KVM guest | Built and tested |
 | Other x86-64 Linux | Chat and local probes, systemd and Nix when available | Native CLI smoke-tested on Ubuntu |
 | ARM64 Linux | Same flake package and development shell | Evaluated only |
 | Apple Silicon macOS | Chat, files, basic platform and interface queries, Fly.io CLI | Evaluated only |
@@ -122,7 +210,7 @@ build instructions on every platform.
 nix develop
 just build
 just check
-build/nix-store-shopper
+build/shopper
 ```
 
 `devenv shell` is an alternative to `nix develop`. Both provide the same
@@ -137,8 +225,15 @@ pinned nixpkgs package.
 | `just bench-local` | Three local sessions with checked answers and tool calls |
 | `nix flake check` | Build and smoke-test the local target |
 | `nix-build nix/package.nix --arg withPi false` | Native probes without the JavaScript bridge |
+| `just shell-test` | Check the guest shell with real virtual machines |
+| `just sangulum CHECKOUT` | Build and test the Blood program with [Sangulum Build](https://github.com/timfewi/sangulum.build) |
 | `just vm-test` | Boot the isolated guest and check two offline sessions |
 | `just vm` | Open the guest on the terminal |
+
+`just sangulum` needs a checkout of Sangulum Build after `just build` there.
+It compiles in separate workspaces that contain only the files declared in
+[BUILD.sangulum](cli/BUILD.sangulum), so add new source files to that list. It takes
+about five seconds each time. `just build` is faster because it reuses results.
 
 Keep `build/lib` beside the development binary. Each chat starts one Node
 process for [Pi](https://github.com/earendil-works/pi), model calls and
@@ -163,7 +258,8 @@ in the desired host configuration.
 ```
 
 The example assumes the host passes `inputs` through `specialArgs`.
-The module installs the program. The optional CLI setting also puts
+The module installs the program. Set `withGuest = true` to include the
+guest shell on x86-64. The optional CLI setting also puts
 `flyctl` on PATH. The module creates no user, daemon or credentials.
 
 ## Use a cloud model
@@ -193,7 +289,7 @@ OpenAI profile with a locally configured SOPS provider.
   CLI for service history. Retrieval checks project and worktree scope.
 - **Share deliberately.** Live providers can receive prompts, selected
   code, resource estimates, service paths and enabled tool results. The
-  model has no unrestricted shell, build or deployment tool.
+  model has no shell, build or deployment tool on the host.
 
 ## Fly.io
 

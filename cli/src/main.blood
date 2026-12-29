@@ -1,6 +1,6 @@
 namespace nix_store_shopper
 
-priv const HELP: str = "nix-store-shopper  |  Linux coding lab\n  /system    /cluster    /network    /inference    /budget\n  /inspect UNIT.service    /help    /quit\nCLI: skills | inspect UNIT.service | budget | system | cluster | inference | network\n     chat MODEL [--plain] [--edit] [--memory] [--fly] [--nix] [--skill NAME] [FILE ...]\n     MODEL: local | offline | provider model ID\n     demo UNIT.service [--memory] | ask UNIT.service MODEL [--memory]"
+priv const HELP: str = "shopper  |  Linux coding lab\n  /system    /cluster    /network    /inference    /budget\n  /inspect UNIT.service    /help    /quit\nCLI: panes [offline|local]\n     skills | inspect UNIT.service | budget | system | cluster | inference | network\n     chat MODEL [--plain] [--edit] [--memory] [--fly] [--nix] [--skill NAME] [FILE ...]\n     chat MODEL --shell | --blood [--check COMMAND]\n     MODEL: local | offline | provider model ID\n     demo UNIT.service [--memory] | ask UNIT.service MODEL [--memory]"
 
 priv fn local_action(input: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     if input.starts_with("/inspect ") { return inspect((std.text.strip_prefix(input, "/inspect ") ?? "").trim()) }
@@ -48,7 +48,7 @@ priv fn prompt(label: str) -> Option<str> needs { std.sys.Stdio, std.sys.Process
     }
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     if args.is_empty() {
         std.sys.Stdio.write_out("$HELP\nLocal mode  ·  no model  ·  type /help for commands\n${budget()}\n")?
         loop {
@@ -60,6 +60,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.S
             }
         }
     }
+    if args[0] == "panes" { return panes(args)? }
+    if args.len() == 1 && args[0] == "guest" { return guest()? }
+    if args.len() == 3 && args[0] == "kernel" { return kernel(args[1], args[2])? }
     if args[0] == "chat" && args.len() >= 2 { return chat(args)? }
     if args[0] == "demo" || args[0] == "ask" || args[0] == "skills" {
         let cmd = bridge(args)?
@@ -82,7 +85,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.S
     2
 }
 
-pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     std.sys.Process.ignore_sigpipe()
     run(std.os.args()) catch {
         std.sys.IoError { kind, path } => {

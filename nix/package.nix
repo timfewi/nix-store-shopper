@@ -1,6 +1,7 @@
 {
   pkgs ? import ./pkgs.nix,
   withPi ? true,
+  withGuest ? false,
   runtime ? import ./runtime.nix,
   pi ? runtime.pi-coding-agent,
 }:
@@ -11,6 +12,7 @@ let
     root = ../skills;
     fileset = pkgs.lib.fileset.fileFilter (file: file.name == "SKILL.md" || file.name == "catalog.json") ../skills;
   };
+  guest = import ./guest.nix { inherit pkgs blood; };
   bridge = pkgs.lib.fileset.toSource {
     root = ../bridge;
     fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "mjs") ../bridge;
@@ -18,6 +20,7 @@ let
 in
 pkgs.stdenvNoCC.mkDerivation {
   pname = "nix-store-shopper";
+  meta.mainProgram = "shopper";
   version = "0.1.0";
   dontUnpack = true;
   nativeBuildInputs = [
@@ -38,13 +41,16 @@ pkgs.stdenvNoCC.mkDerivation {
   '';
   installPhase = ''
     install -Dm755 "$TMPDIR/source/nix-store-shopper" "$out/bin/nix-store-shopper"
+    ln -s nix-store-shopper "$out/bin/shopper"
   ''
   + pkgs.lib.optionalString withPi ''
     mkdir "$out/lib"
+    ln -s ${pkgs.tmux}/bin/tmux "$out/lib/tmux"
     cp -r ${bridge}/* "$out/lib/"
     ln -s ${skills} "$out/lib/skills"
     ln -s ${host.mcp-nixos}/bin/mcp-nixos "$out/lib/mcp-nixos"
     ${pkgs.lib.optionalString (host ? ichnora) ''ln -s ${host.ichnora}/bin/ichnora "$out/lib/ichnora"''}
+    ${pkgs.lib.optionalString withGuest ''ln -s ${guest} "$out/lib/guest"''}
     ln -s ${pi}/lib/node_modules/pi-monorepo "$out/lib/pi"
     ln -s ${runtime.llama-cpp}/bin/llama-server "$out/lib/llama-server"
     ln -s ${pi}/lib/node_modules/pi-monorepo/node_modules "$out/lib/node_modules"

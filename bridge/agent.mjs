@@ -5,8 +5,8 @@ import { Type } from 'typebox'
 import { inspect, recall } from './tools/evidence.mjs'
 
 const usage = `Usage:
-  nix-store-shopper demo UNIT.service [--memory]
-  nix-store-shopper ask UNIT.service MODEL [--memory]
+  shopper demo UNIT.service [--memory]
+  shopper ask UNIT.service MODEL [--memory]
 
 Demo scripts the model locally. Ask sends service evidence to OpenAI.
 --memory includes Ichnora context from the current directory.`

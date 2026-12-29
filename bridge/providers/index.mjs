@@ -25,9 +25,17 @@ export async function connect(modelId) {
   return {
     model,
     streamFn: (...params) => models.streamSimple(...params),
-    prepare(message, files, plain) {
+    ...(fake && { complete: prompt => 'Offline answer · ' + prompt.length + ' characters' }),
+    prepare(message, files, plain, shell) {
       if (!fake) return
       turn++
+      if (shell) {
+        fake.setResponses([
+          fauxAssistantMessage(fauxToolCall(shell, { [shell === 'bash' ? 'command' : 'code']: message }), { stopReason: 'toolUse' }),
+          ({ messages }) => fauxAssistantMessage(messages.at(-1).content.map(part => part.text).join('')),
+        ])
+        return
+      }
       const responses = []
       if (files.length) {
         responses.push(fauxAssistantMessage(fauxToolCall('read', { path: files[0], limit: 1 }), { stopReason: 'toolUse' }))

@@ -18,7 +18,8 @@ weights, provider account, memory service or KVM. Include new source files
 in Git so Nix sees them.
 
 For trusted local changes, use `just host-test` to check host integration,
-`just vm-test` for the disposable NixOS guest or `just bench-local` for
+`just shell-test` for the guest shell with KVM, `just vm-test` for the
+disposable NixOS guest or `just bench-local` for
 a real GGUF benchmark in the development shell. Report which checks ran.
 For performance changes include the model, settings, trial count, latency
 and verified success count. Include failed trials.

@@ -44,8 +44,8 @@ priv fn cgroup_paths(line: str) -> Vec<str> {
     paths
 }
 
-priv fn budget() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    if !std.os.linux() { return "Linux cgroup and PSI guidance unavailable on this platform" }
+/// CPU ceiling, memory headroom in MiB and full-stall pressure for this process.
+priv fn resources() -> (u64, u64, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let cpu = std.num.parse_u64(command("nproc", [])) ?? 1
     let mib: u64 = 0
     for line in read_metric("/proc/meminfo").lines() {
@@ -66,6 +66,12 @@ priv fn budget() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
             if stalled(read_metric("$dir/memory.pressure")) || stalled(read_metric("$dir/io.pressure")) { pressure = true }
         }
     }
+    (cpu, mib, pressure)
+}
+
+priv fn budget() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !std.os.linux() { return "Linux cgroup and PSI guidance unavailable on this platform" }
+    let (cpu, mib, pressure) = resources()
     let n = jobs(cpu, mib, pressure)
     "CPU ceiling  $cpu   headroom  $mib MiB   PSI full >= 1%  $pressure\nSuggested  BLOOD_JOBS=$n   cargo build -j $n   go build -p $n\nNix daemon  --max-jobs 1 --cores $n"
 }

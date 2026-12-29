@@ -1,0 +1,8 @@
+#!/bin/bash
+exec 3<&0 4>&1 < /dev/null > /dev/null 2>&1
+trap 'printf "exit %s %s\n" "$SHOPPER_OUTPUT" "$?" >&4' EXIT
+nixr() { source /boot/nixr; nixr "$@"; }
+while IFS= read -r -d '' -u 3 SHOPPER_OUTPUT && IFS= read -r -d '' -u 3 SHOPPER_COMMAND; do
+  eval "$SHOPPER_COMMAND" >| "$SHOPPER_OUTPUT" 2>&1 3<&-
+  printf 'done %s %s\n' "$SHOPPER_OUTPUT" "$?" >&4
+done

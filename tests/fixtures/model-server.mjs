@@ -15,6 +15,7 @@ const server = createServer(async (req, res) => {
   const { messages, stream } = JSON.parse(body)
   assert.equal(stream, true)
   assert.match(messages[0].content, /Skill blood\n/)
+  assert.doesNotMatch(messages[0].content, /\n\nFiles available/)
   const repeat = messages.some(m => m.role === 'user' && JSON.stringify(m.content).includes('loop'))
   const last = messages.at(-1)
   res.writeHead(200, { 'Content-Type': 'text/event-stream' })

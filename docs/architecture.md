@@ -13,7 +13,8 @@ a model that skipped the work.
 | `bridge/` | Pi session, prompt, turn limits, tool events and per-turn measurements |
 | `bridge/providers/` | Scripted, local and hosted inference, including process lifetime for llama.cpp |
 | `bridge/tools/` | Selected-file permissions, service evidence, project memory, Rust MCP lock inspection and Fly.io queries |
-| `nix/` | Reproducible package, development dependencies, NixOS module and disposable guest |
+| `guest/` | Init, Bash loop, `ask` and `nixr` inside the shell guest |
+| `nix/` | Reproducible package, development dependencies, NixOS module, shell guest and disposable NixOS guest |
 | `skills/` | Declarative catalog and per-task guidance. A skill changes the prompt only. |
 | `tests/` | Offline integration checks and the host smoke test. Blood unit tests live beside the functions they cover. |
 | `benchmarks/` | Real-model experiments with independently checked outcomes |
@@ -56,8 +57,8 @@ flowchart TD
    lines and 4096 characters of source per request. A service observation
    checks for changes across the query before reporting a store relation.
 4. **Bound the loop.** Return tool results to the same session until the
-   model answers or hits its call limit. The limit is four for local chat
-   and twelve for other chat providers. Tool errors are counted separately.
+   model answers or hits its call limit. The limit is four for local chat,
+   twelve for other chat providers and 32 with a guest shell. Tool errors are counted separately.
    A completed response can still be incorrect.
 5. **Present and measure.** Each JSON line from the bridge has `ok`, `text`
    and `more`. Local text and tool names arrive incrementally. A final frame
@@ -66,9 +67,109 @@ flowchart TD
    model and remove the private socket.
 
 File checks assume a trusted, stable checkout. Local inference by itself
-provides no filesystem isolation. There is no model-operated shell or
-deployment command. The current MicroVM uses a disposable project seed
-and the scripted provider. The host model has no connection to the guest.
+provides no filesystem isolation. No model-operated shell or deployment
+command runs on the host. The NixOS guest of `just vm` uses a disposable
+project seed and the scripted provider.
+
+## Guest shell
+
+`--shell` follows the [Recursive Language Model](https://alexzhang13.github.io/blog/2025/rlm/)
+idea. Context, resources and memory are files in a REPL. The model reads
+slices of them and can put a question about a slice to a fresh context
+with `ask`. The depth is one. A sub-query has no tools, as in the
+published experiments.
+
+```mermaid
+flowchart LR
+    Model[Model] <--> Bridge[Pi bridge]
+    Bridge <-->|JSON lines| Kernel[Blood kernel on the host]
+    Kernel <-->|virtio serial| Agent[Blood agent in the guest]
+    Agent <--> Bash[Persistent Bash]
+    Bash -->|ask| Agent
+    Agent -->|Git tree and patch| Kernel
+    Kernel -->|Original and patch| Fresh[Check in a fresh guest]
+    Fresh -->|Verdict and tree| Kernel
+```
+
+The hybrid keeps each part small. The model computes in Blood cells and
+uses Bash for single commands. The Blood kernel on the host owns everything
+the model must not decide, namely budgets, deadlines and the accepted snapshot.
+
+A cell is the body of a `main` function in a Blood package that lives as long
+as the guest. Blood compiles it, so state between cells is explicit. Functions
+and types live in modules, values in typed JSON files. A new module replaces
+the old one only after the package compiled and all its tests passed. The
+bridge copies accepted modules to `/context/modules`, from where every new
+guest loads them. The model controls its shell and could fake this result.
+A module is therefore offered to the user only after the same tests passed in
+a fresh guest. The library is never written by the program.
+
+The design follows [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent),
+which runs Python cells with the permissions of the user. Child agents with
+tools, saved prompts and background sessions are not part of this version.
+
+The host sends text through a read-only inbox share and announces it with a
+small frame, so a stalled guest cannot block the kernel. Patches travel as
+Base64 because source files can use any encoding.
+
+### Trust boundary
+
+QEMU runs in bubblewrap with only its Nix closure, the project seed and
+the context directory. All shares are read-only. The guest has no network
+adapter and no host environment. Its writes live in guest memory. Model
+commands run as an unprivileged guest user. The guest agent runs as root
+in the guest and the host treats its frames as untrusted text. Frames are
+limited to 16 MiB. The live shell reports its own completion. A command can
+fake that report, which has the same effect as starting a background job. It
+changes neither budgets nor the accepted snapshot. Patches are written to
+the state directory and never applied by the program. The kernel removes the
+session directory when the chat ends or the bridge dies. Only when both are
+killed at once does the directory stay behind, readable by its owner alone.
+
+Two assumptions remain. The checkout is trusted and stable while the seed is
+copied, as for the other file tools. The guest agent follows the protocol. A
+model command that became root in the guest could stall the chat, but it would
+still face the same read-only shares and the checked export.
+
+A snapshot is a Git tree of the workspace, stored as a patch against the
+original. It holds the files of the original and every new file that no
+ignore rule matches. It depends on the workspace alone and not on earlier
+snapshots. A check, a rollback and a lost guest all use
+the same operation. The kernel boots a new guest, applies the patch and
+compares the tree hash. Nothing else survives, including background
+processes, temporary files and store paths built by the model. The check
+command comes from the user. A patch is limited to 8 MiB.
+
+The guest uses virtio over PCI. With virtio-mmio about three percent of
+430 stress boots stopped answering 9p requests. With PCI none of 201 did. The
+cause inside QEMU is unknown.
+
+### What is formally covered
+
+`cli/src/ledger.blood` models a turn as a state machine with the phases
+Idle, Running, Asking and Checking. With `s` steps, `q` sub-queries and
+the open work `w` (0 when Idle, 2 when Asking, otherwise 1), let
+
+```text
+μ = 3s + 2q + w
+```
+
+| Property | Argument |
+| --- | --- |
+| Every event except a new user turn lowers μ | Starting costs 3 and opens 1. `ask` costs 2 and opens 1. Every other event closes work. |
+| A turn has at most 3·35 + 2·16 = 137 kernel events | μ is a natural number and strictly decreases. The longest sequence has 102. |
+| The host can always close a turn | Three of the 35 steps are reserved for the final snapshot, its check and the check of new modules. |
+| The accepted snapshot changes only through a passed check | It is the only transition that assigns it. |
+
+`successor` is the only transition function. Its `ensures` clause checks
+these properties on every call at runtime. A unit test enumerates all states
+with up to four steps and four sub-queries against every event and counts the
+enabled transitions. This is a bounded exhaustive check with a short case
+argument. It is not a machine-checked proof. The I/O code, Git, QEMU and the
+quality of the check command are outside the model. Each command has an
+absolute deadline. Only a budgeted `ask` extends it. The bridge limits that wait
+to 120 seconds. The kernel trusts the bridge as its parent process and stops
+when the bridge closes the channel.
 
 ## How to measure speed
 
@@ -98,8 +199,9 @@ Count cloud spend separately. Local estimated USD is null.
 | --- | --- | --- |
 | 1 | Compare model-selected reads with a bounded automatic read for a single explicitly selected file. | Correct answers on unseen files with fewer model calls and lower median latency. Include tasks where the file is irrelevant. |
 | 2 | Compare plain chat with Linux service and budget tools on the same disposable guest seed. | Reproduce the active unit and store relation, including a wrapper and a restarted service. Reject unsupported restart advice. |
-| 3 | Run an allowlisted build and test in a disposable guest. Export a reviewed patch only after the checks pass. | No host writes or secrets in the guest. Repeat from the original seed and obtain the same verified result. |
-| 4 | Compare local-only and explicitly authorized cloud runs on the same tasks. | Report verified tasks per minute and cost per success including failures. Keep cloud access opt-in. |
+| 3 | Compare `--shell --check` with selected-file editing on the same tasks. The mechanism exists. Its benefit is unmeasured. | More verified patches per minute on held-out checks. Repeat the exported patch from the original seed and obtain the same verdict. |
+| 4 | Compare `ask` on slices with one long prompt and with search only. | Higher accuracy on inputs beyond the context window, including the cost of all sub-queries. |
+| 5 | Compare local-only and explicitly authorized cloud runs on the same tasks. | Report verified tasks per minute and cost per success including failures. Keep cloud access opt-in. |
 
 Start with one worker. Add parallel workers only after a single task can be
 replayed from a clean seed. Measure CPU, memory and I/O pressure alongside

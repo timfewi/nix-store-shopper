@@ -1,0 +1,29 @@
+nixr_read() {
+  local line status=0
+  printf '"%s"\n' "$1" >&"${NIX_REPL[1]}"
+  while IFS= read -r line <&"${NIX_REPL[0]}"; do
+    while [[ $line =~ $'\e['[0-9\;]*m ]]; do line=${line/"${BASH_REMATCH[0]}"/}; done
+    if [[ $line == "\"$1\"" ]]; then return "$status"; fi
+    if [[ $line == error:* ]]; then status=1; fi
+    if [[ -n $line ]]; then printf '%s\n' "$line"; fi
+  done
+  return 1
+}
+
+nixr_parse() { nix-instantiate --parse --expr "with { }; $1" 2>&1 > /dev/null; }
+
+nixr() {
+  local expression=${1:?usage: nixr EXPRESSION} problem marker=nixr-$SRANDOM-$SRANDOM
+  expression=${expression//$'\n'/ }
+  if [[ $expression != :* ]] && ! problem=$(nixr_parse "$expression") \
+    && ! nixr_parse "{ $expression; }" > /dev/null; then
+    printf '%s\n' "$problem" >&2
+    return 1
+  fi
+  if [[ -z ${NIX_REPL_PID-} ]]; then
+    coproc NIX_REPL { exec nix repl --quiet --file '<nixpkgs>' 2>&1; }
+    nixr_read "$marker" > /dev/null
+  fi
+  printf '%s\n' "$expression" >&"${NIX_REPL[1]}"
+  nixr_read "next-$marker"
+}

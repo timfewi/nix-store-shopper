@@ -1,0 +1,22 @@
+#!/bin/bash
+set -eu
+question=${1:?usage: ask QUESTION < TEXT}
+if ! { true >&4; } 2> /dev/null; then
+  echo 'ask: available in the interactive shell only' >&2
+  exit 1
+fi
+prompt=$(mktemp /tmp/ask.XXXXXXXXXX)
+id=${prompt##*.}
+trap 'rm -f "$prompt"' EXIT
+printf '%s\n' "$question" > "$prompt"
+if [[ ! /dev/stdin -ef /dev/null ]]; then
+  { printf '\n'; cat; } >> "$prompt"
+fi
+printf 'ask %s\n' "$id" >&4
+until [[ -e /run/ask/$id ]]; do sleep 0.05; done
+{
+  read -r status
+  cat
+} < "/run/ask/$id"
+printf '\n'
+exit "$status"

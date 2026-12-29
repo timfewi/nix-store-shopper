@@ -1,0 +1,28 @@
+// The Blood part of the agent for Sangulum Build. It holds the command line, the host kernel and the guest agent.
+// Nix builds the JavaScript bridge and the virtual machine, see nix/package.nix and nix/guest.nix.
+target nix-store-shopper {
+    rule "blood-program"
+    entry "nix_store_shopper.main"
+    inputs [
+        "package.blood",
+        "package.lock",
+        "src/bridge.blood",
+        "src/budget.blood",
+        "src/guest.blood",
+        "src/kernel.blood",
+        "src/ledger.blood",
+        "src/main.blood",
+        "src/panes.blood",
+        "src/probes.blood",
+        "src/wire.blood",
+    ]
+    tests [
+        "src/budget.blood",
+        "src/guest.blood",
+        "src/kernel.blood",
+        "src/ledger.blood",
+        "src/main.blood",
+    ]
+    outputs ["build/nix-store-shopper"]
+    needs []
+}
