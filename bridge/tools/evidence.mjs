@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { readlinkSync, realpathSync } from 'node:fs'
+import { existsSync, readlinkSync, realpathSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 
 export function helperEnvironment(source) {
   const keys = ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'XDG_RUNTIME_DIR',
@@ -7,9 +8,15 @@ export function helperEnvironment(source) {
   return Object.fromEntries(keys.filter(k => source[k] !== undefined).map(k => [k, source[k]]))
 }
 
-function run(program, args) {
+export function memoryEnvironment(source) {
+  const env = helperEnvironment(source)
+  if (source.ICHNORA_SOCKET) env.ICHNORA_SOCKET = source.ICHNORA_SOCKET
+  return env
+}
+
+function run(program, args, env = helperEnvironment(process.env)) {
   return execFileSync(program, args, {
-    env: helperEnvironment(process.env),
+    env,
     encoding: 'utf8', timeout: 5000, maxBuffer: 256 * 1024,
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim()
@@ -71,7 +78,8 @@ export function inspect(unit, io = host) {
 
 export function recall(unit, execute = run) {
   const query = (...args) => {
-    const reply = JSON.parse(execute('ichnora', args))
+    const bundled = fileURLToPath(new URL('../ichnora', import.meta.url))
+    const reply = JSON.parse(execute(existsSync(bundled) ? bundled : 'ichnora', args, memoryEnvironment(process.env)))
     if (!reply.ok) throw new Error('Ichnora request failed')
     return reply.result
   }

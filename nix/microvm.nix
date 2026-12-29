@@ -17,7 +17,7 @@ let
     rev = "1e69be93f90631933f1b6cb823bc985c152d2575";
     narHash = "sha256-HMxPvn+E8xe2pPmMSAfY5wTMsLiTMo8adcwFCTZ0T9A=";
   };
-  shopper = import ./default.nix { withPi = true; };
+  shopper = import ./package.nix { withPi = true; };
   guest = import "${nixpkgs}/nixos" {
     configuration = { pkgs, lib, ... }: {
       imports = [ "${source}/nixos-modules/microvm" ];
@@ -90,7 +90,7 @@ let
         };
         environment.HOME = "/var/lib/shopper";
         script = ''
-          cp ${./src/budget.blood} budget.blood
+          cp ${../cli/src/budget.blood} budget.blood
           chmod u+w budget.blood
         ''
         + (

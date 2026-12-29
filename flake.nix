@@ -28,13 +28,13 @@
             inherit pkgs;
             runtime = tools;
           };
-          agent = import ./default.nix {
+          agent = import ./nix/package.nix {
             inherit pkgs;
             runtime = tools;
           };
         in
         {
-          packages = {
+          packages = (import ./nix/host-tools.nix { inherit pkgs; }) // {
             default = agent;
             nix-store-shopper = agent;
             inherit (tools) flyctl;
@@ -73,25 +73,6 @@
           program = "${self.packages.${system}.flyctl}/bin/flyctl";
         };
       });
-      nixosModules.default =
-        {
-          config,
-          lib,
-          pkgs,
-          ...
-        }:
-        let
-          cfg = config.programs.nix-store-shopper;
-          packages = self.packages.${pkgs.stdenv.hostPlatform.system};
-        in
-        {
-          options.programs.nix-store-shopper = {
-            enable = lib.mkEnableOption "Nix Store Shopper";
-            withFlyctl = lib.mkEnableOption "the standalone Fly.io CLI";
-          };
-          config = lib.mkIf cfg.enable {
-            environment.systemPackages = [ packages.default ] ++ lib.optional cfg.withFlyctl packages.flyctl;
-          };
-        };
+      nixosModules.default = import ./nix/module.nix self;
     };
 }

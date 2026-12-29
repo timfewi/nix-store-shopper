@@ -11,7 +11,7 @@ function invoke(args) {
     if (process.env[key]) env[key] = process.env[key]
   }
   try {
-    return execFileSync(fileURLToPath(new URL('./flyctl', import.meta.url)), args, {
+    return execFileSync(fileURLToPath(new URL('../flyctl', import.meta.url)), args, {
       env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000, maxBuffer: 256 * 1024,
     })
   } catch {

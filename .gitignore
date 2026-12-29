@@ -19,3 +19,7 @@
 /.cache/
 /.secrets/
 /secretspec.local.toml
+/devenv.local.nix
+/devenv.local.yaml
+*.gguf
+/models/

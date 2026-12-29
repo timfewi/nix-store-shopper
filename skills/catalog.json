@@ -1,0 +1,16 @@
+{
+  "enabled": [
+    "ichnora-memory",
+    "linux-engineer",
+    "process-debugging",
+    "computer-use",
+    "nix-native",
+    "blood",
+    "sangulum-build",
+    "sangulum-engine",
+    "nixos-mcp-rust"
+  ],
+  "aliases": {
+    "sangulum.build": "sangulum-build"
+  }
+}

@@ -1,11 +1,20 @@
 {
-  pkgs ? import ./nix/pkgs.nix,
+  pkgs ? import ./pkgs.nix,
   withPi ? true,
-  runtime ? import ./nix/runtime.nix,
+  runtime ? import ./runtime.nix,
   pi ? runtime.pi-coding-agent,
 }:
 let
-  blood = pkgs.callPackage ./nix/blood.nix { };
+  blood = pkgs.callPackage ./blood.nix { };
+  host = import ./host-tools.nix { inherit pkgs; };
+  skills = pkgs.lib.fileset.toSource {
+    root = ../skills;
+    fileset = pkgs.lib.fileset.fileFilter (file: file.name == "SKILL.md" || file.name == "catalog.json") ../skills;
+  };
+  bridge = pkgs.lib.fileset.toSource {
+    root = ../bridge;
+    fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "mjs") ../bridge;
+  };
 in
 pkgs.stdenvNoCC.mkDerivation {
   pname = "nix-store-shopper";
@@ -22,9 +31,9 @@ pkgs.stdenvNoCC.mkDerivation {
     export HOME="$TMPDIR"
     mkdir source
     cd source
-    cp ${./package.blood} package.blood
-    cp ${./package.lock} package.lock
-    cp -r ${./src} src
+    cp ${../cli/package.blood} package.blood
+    cp ${../cli/package.lock} package.lock
+    cp -r ${../cli/src} src
     blood --frozen build -o nix-store-shopper
   '';
   installPhase = ''
@@ -32,11 +41,12 @@ pkgs.stdenvNoCC.mkDerivation {
   ''
   + pkgs.lib.optionalString withPi ''
     mkdir "$out/lib"
-    cp ${./agent.mjs} "$out/lib/agent.mjs"
-    cp ${./chat.mjs} "$out/lib/chat.mjs"
-    cp ${./fly.mjs} "$out/lib/fly.mjs"
+    cp -r ${bridge}/* "$out/lib/"
+    ln -s ${skills} "$out/lib/skills"
+    ln -s ${host.mcp-nixos}/bin/mcp-nixos "$out/lib/mcp-nixos"
+    ${pkgs.lib.optionalString (host ? ichnora) ''ln -s ${host.ichnora}/bin/ichnora "$out/lib/ichnora"''}
     ln -s ${pi}/lib/node_modules/pi-monorepo "$out/lib/pi"
-    cp ${./evidence.mjs} "$out/lib/evidence.mjs"
+    ln -s ${runtime.llama-cpp}/bin/llama-server "$out/lib/llama-server"
     ln -s ${pi}/lib/node_modules/pi-monorepo/node_modules "$out/lib/node_modules"
     ln -s ${pkgs.nodejs}/bin/node "$out/lib/node"
     ln -s ${runtime.flyctl}/bin/flyctl "$out/lib/flyctl"

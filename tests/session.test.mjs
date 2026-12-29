@@ -2,8 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, symlinkSync, rmSync } from 'node:fs'
-import { restrict } from './build/lib/chat.mjs'
-import { createEditTool } from './build/lib/pi/dist/core/tools/index.js'
+import { restrict } from '../build/lib/tools/files.mjs'
+import { createEditTool } from '../build/lib/pi/dist/core/tools/index.js'
 
 test('two turns use Pi read tools and report separate usage without live credentials', () => {
   for (const flags of [[], ['--plain']]) {
@@ -37,11 +37,17 @@ test('bridge reports failed turns at EOF and only receives selected credentials'
     let ready = false
     for await (const line of createInterface({ input: process.stdin })) {
       if (!ready) {
-        console.log(JSON.stringify({ ok: true, text: 'Ready ' + names.join(',') }))
+        console.log(JSON.stringify({ ok: true, more: false, text: 'Ready ' + names.join(',') }))
         ready = true
       } else {
+        if (JSON.parse(line) === 'stream') {
+          const parts = ['first', ' second', ' last'].map((text, i) =>
+            JSON.stringify({ ok: true, text, more: i < 2 }))
+          console.log(parts.join('\\n'))
+          continue
+        }
         const ok = JSON.parse(line) === 'success'
-        console.log(JSON.stringify({ ok, text: ok ? 'Error: sample text' : 'failed turn' }))
+        console.log(JSON.stringify({ ok, more: false, text: ok ? 'Error: sample text' : 'failed turn' }))
         if (!ok) break
       }
     }
@@ -59,6 +65,9 @@ test('bridge reports failed turns at EOF and only receives selected credentials'
   assert.equal(success.status, 0, success.stderr)
   assert.equal(success.stdout, 'Ready ANTHROPIC_API_KEY,SPRITE_TOKEN\nError: sample text\n')
   assert.equal(invoke(['example'], '').stdout, 'Ready OPENAI_API_KEY\n')
+  const local = invoke(['local'], 'stream\n')
+  assert.equal(local.status, 0, local.stderr)
+  assert.equal(local.stdout, 'Ready \nfirst second last\n')
 })
 
 test('real Pi edits are limited to explicitly selected files', async t => {
@@ -77,7 +86,7 @@ test('real Pi edits are limited to explicitly selected files', async t => {
 })
 
 test('Fly.io topics use fixed read-only commands and filter unrelated names', async () => {
-  const { flyTool } = await import('./build/lib/fly.mjs')
+  const { flyTool } = await import('../build/lib/tools/fly.mjs')
   const seen = []
   const tool = flyTool(args => {
     seen.push(args)

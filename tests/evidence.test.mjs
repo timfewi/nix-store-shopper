@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { helperEnvironment, inspect, recall } from './evidence.mjs'
+import { helperEnvironment, inspect, recall } from '../bridge/tools/evidence.mjs'
 
 test('local evidence helpers receive no cloud or model credentials', () => {
   const env = { PATH: '/bin', HOME: '/tmp', SPRITE_TOKEN: 'test', FLY_API_TOKEN: 'test',

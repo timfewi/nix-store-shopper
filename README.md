@@ -1,5 +1,7 @@
 # Nix Store Shopper
 
+[MIT License](LICENSE) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Architecture](docs/architecture.md)
+
 A terminal coding agent that can check what Linux is running before suggesting
 a code change. The native [Blood](https://github.com/anomalyco/blood) CLI
 reads systemd state, follows Nix store references and estimates build
@@ -18,12 +20,89 @@ without a model account.
 ```sh
 nix run . -- budget
 nix run . -- inspect systemd-journald.service
-nix run . -- chat offline src/budget.blood
+nix run . -- chat offline cli/src/budget.blood
 ```
 
 Type a message and press Enter. The offline provider reads the first line
 of the first selected file and echoes the prompt. It exercises the real Pi
 tool loop without sending data to a model. Use `/quit` to exit.
+
+## Local inference
+
+Use a trusted GGUF with a tool-calling chat template. The tested starting
+point is [Qwen3.5 0.8B Q8_0](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/blob/main/Qwen3.5-0.8B-Q8_0.gguf).
+Place it at `$XDG_DATA_HOME/nix-store-shopper/model.gguf` (default
+`~/.local/share/nix-store-shopper/model.gguf`) or set `SHOPPER_MODEL` to the file.
+Keep weights outside the checkout. The build downloads no model.
+
+```sh
+nix run . -- chat local cli/package.blood
+```
+
+Try asking “Use the read tool on cli/package.blood. What value is set
+for toolchain?” A successful read displays `[read]`. The answer streams as
+it is generated. Keep the chat open to reuse the model and prompt cache.
+
+The pinned llama.cpp runs once per session on a private Unix socket.
+The local provider uses no cloud model key and has no automatic fallback.
+Optional tools such as `--fly` can still contact external services. Local
+chat runs on the current system and has the same file permissions as
+other chat modes. The disposable guest runs the scripted provider.
+
+Use `SHOPPER_THREADS` to tune CPU usage. The default is six threads or
+fewer on smaller machines. The local profile uses an 8192-token context,
+512 output tokens per call and up to four calls per turn. Start a new
+session for unrelated work. Small models can skip tools or guess answers.
+
+Read the [architecture and experiment plan](docs/architecture.md) for
+the execution path, trust boundaries and comparison method.
+
+## Host testing and skills
+
+Run these commands from a trusted checkout. Host mode uses the current
+user's permissions. No machine rebuild, service installation or model
+account is required.
+
+```sh
+nix develop
+just host-test
+build/nix-store-shopper skills
+just local --skill blood cli/package.blood
+just local --plain --skill nixos-mcp-rust --nix
+```
+
+The host test runs the native probes, an offline tool call, skill selection,
+a real Rust MCP lockfile query and a Linux Ichnora client check. To exercise
+inference with the local GGUF, run `just bench-local`. Pipe one prompt per
+line to `build/nix-store-shopper chat local` for headless use.
+
+The [skill catalog](skills/catalog.json) is the allowlist. Only requested
+skills enter the model prompt. Repeat `--skill NAME` to combine them.
+`sangulum.build` is an alias for `sangulum-build`. Add a skill by creating
+`skills/NAME/SKILL.md` with a name and a one-line description and including
+the name in the catalog. The installed package uses its bundled catalog.
+Rebuild after editing. No home-directory skill search is performed.
+
+| Guidance | Capabilities |
+| --- | --- |
+| `linux-engineer`, `process-debugging`, `nix-native` | Linux evidence, process diagnosis and Nix build reasoning |
+| `blood`, `sangulum-build`, `sangulum-engine` | Blood development, affected targets and workspace forks |
+| `computer-use` | Interaction planning only. No desktop driver is installed. |
+| `ichnora-memory` | Add `--memory` to enable service history for the current worktree. |
+| `nixos-mcp-rust` | Add `--nix` to enable `nix_inputs` for the current flake.lock. |
+
+Selecting guidance never enables tools. A cloud model can receive selected
+tool results, including lockfile metadata or retrieved memory. Check the
+checkout before enabling either tool. The Rust MCP adapter accepts one
+fixed local operation. It passes no model-selected paths or commands.
+
+The Linux package pins the [Ichnora 0.33.0 CLI](https://github.com/timfewi/ichnora/releases/tag/v0.33.0).
+An existing memory service and a matching project scope are required for
+retrieval. The host test reports their availability and never enrolls a
+checkout. It leaves the host daemon and database untouched. On macOS,
+memory requires an independently installed compatible client.
+
+## Platforms
 
 | Platform | Capabilities | Verification |
 | --- | --- | --- |
@@ -47,22 +126,24 @@ build/nix-store-shopper
 ```
 
 `devenv shell` is an alternative to `nix develop`. Both provide the same
-project tools, including Blood, Clang, Node, SecretSpec and Fly.io's
+project tools, including Blood, Clang, Node, llama.cpp, SecretSpec, mcp-nixos and Fly.io's
 `flyctl`. No npm install is required. The Pi SDK uses the layout of the
 pinned nixpkgs package.
 
 | Command | Result |
 | --- | --- |
 | `nix build` | Packaged CLI with the Pi bridge |
+| `just local cli/package.blood` | Interactive local model session |
+| `just bench-local` | Three local sessions with checked answers and tool calls |
 | `nix flake check` | Build and smoke-test the local target |
-| `nix-build --arg withPi false` | Native probes without the JavaScript bridge |
+| `nix-build nix/package.nix --arg withPi false` | Native probes without the JavaScript bridge |
 | `just vm-test` | Boot the isolated guest and check two offline sessions |
 | `just vm` | Open the guest on the terminal |
 
 Keep `build/lib` beside the development binary. Each chat starts one Node
 process for [Pi](https://github.com/earendil-works/pi), model calls and
 coding tools. Blood sends JSON strings and receives one JSON object per
-line with a success flag and text. Failed turns exit with a nonzero status.
+line with success, text and a continuation flag. Failed turns exit with a nonzero status.
 For unattended runs set a deadline in the calling process.
 
 ## NixOS module
@@ -85,7 +166,7 @@ The example assumes the host passes `inputs` through `specialArgs`.
 The module installs the program. The optional CLI setting also puts
 `flyctl` on PATH. The module creates no user, daemon or credentials.
 
-## Use a live model
+## Use a cloud model
 
 Run the following inside the development shell in a trusted checkout.
 Enter the key at the hidden prompt. The [SecretSpec keyring provider](https://secretspec.dev/providers/keyring/)
@@ -94,14 +175,14 @@ stores it outside the repository.
 ```sh
 secretspec set --profile anthropic --provider keyring --reason "Model setup" ANTHROPIC_API_KEY
 secretspec check --profile anthropic --reason "Check model access" --no-prompt
-just sonnet src/budget.blood
+just sonnet cli/src/budget.blood
 ```
 
 The first free-form message can incur charges. `just sonnet` selects
 `claude-sonnet-5-6`. The separate `just chat MODEL FILE` recipe uses the
 OpenAI profile with a locally configured SOPS provider.
 
-- **Read** selected regular files by passing paths such as `src/main.blood`.
+- **Read** selected regular files by passing paths such as `cli/src/main.blood`.
   Add `--edit` to allow changes to those files. Review the diff afterward.
   Path checks assume a trusted, stable directory. They are not a sandbox.
 - **Inspect** with `/system`, `/budget`, `/cluster`, `/network`, `/inference`
@@ -123,7 +204,7 @@ nix run .#flyctl -- version
 nix run .#flyctl -- tokens create sprites --help
 ```
 
-Inside the development shell, `just sonnet --fly src/main.blood` enables
+Inside the development shell, `just sonnet --fly cli/src/main.blood` enables
 the optional `fly_read` tool. It exposes selected help topics and names
 of Sprites starting with `nix-store-shopper-`. The organization defaults
 to `personal`. Set `FLY_ORG` to choose another. Help for a command does
@@ -145,7 +226,7 @@ an existing Fly.io login or an explicitly supplied `SPRITE_TOKEN`.
 
 On x86-64 Linux with KVM, `just vm` boots a NixOS MicroVM with a read-only
 store image, a temporary writable overlay and its own Nix database. An
-unprivileged service copies `src/budget.blood` to a guest working directory.
+unprivileged service copies `cli/src/budget.blood` to a guest working directory.
 Try `/inspect shopper-sample.service`, enter a message and use `/quit` to
 power off. The guest has no network adapter, host directory mount, API
 key or persistent disk. Every boot starts from the same image. There is
@@ -161,8 +242,8 @@ None of these observations alone justifies restarting a service.
 Compare fresh sessions with identical files, tasks, models and limits.
 
 ```sh
-just sonnet --plain src/budget.blood
-just sonnet src/budget.blood
+just sonnet --plain cli/src/budget.blood
+just sonnet cli/src/budget.blood
 ```
 
 The baseline omits the startup budget and service tool. The second variant

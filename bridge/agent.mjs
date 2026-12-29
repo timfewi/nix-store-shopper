@@ -2,7 +2,7 @@ import { Agent } from '@earendil-works/pi-agent-core'
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai'
 import { openaiProvider } from '@earendil-works/pi-ai/providers/openai'
 import { Type } from 'typebox'
-import { inspect, recall } from './evidence.mjs'
+import { inspect, recall } from './tools/evidence.mjs'
 
 const usage = `Usage:
   nix-store-shopper demo UNIT.service [--memory]
@@ -22,6 +22,10 @@ function tool(name, description, read) {
 }
 
 async function main(args) {
+  if (args[0] === 'skills') {
+    const { listSkills } = await import('./skills.mjs')
+    return console.log(listSkills())
+  }
   if (args[0] === "chat") return (await import("./chat.mjs")).chat(args.slice(1))
   if (args.length === 0 || args[0] === '--help') return console.log(usage)
   const memory = args.at(-1) === '--memory'
@@ -85,7 +89,7 @@ Current observations take precedence over historical memory. Cite the paths you 
 }
 
 main(process.argv.slice(2)).catch(error => {
-  if (process.argv[2] === 'chat') console.log(JSON.stringify({ ok: false, text: 'Error: ' + error.message }))
+  if (process.argv[2] === 'chat') console.log(JSON.stringify({ ok: false, more: false, text: 'Error: ' + error.message }))
   else console.error(error.message)
   process.exitCode = 1
 })
