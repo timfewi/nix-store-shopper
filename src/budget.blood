@@ -1,0 +1,92 @@
+namespace nix_store_shopper
+
+priv fn read_metric(path: str) -> str needs { std.sys.Fs } {
+    (std.sys.Fs.read_text(path) ?? "").trim()
+}
+
+priv fn cpu_limit(value: str, current: u64) -> u64 {
+    let parts = value.split(" ")
+    if parts.len() != 2 || parts[0] == "max" { return current }
+    let quota = std.num.parse_u64(parts[0]) ?? return current
+    let period = std.num.parse_u64(parts[1]) ?? return current
+    if period == 0 { return current }
+    std.num.min(current, std.num.max(1, quota / period))
+}
+
+priv fn stalled(psi: str) -> bool {
+    for line in psi.lines() {
+        if line.starts_with("full avg10=") {
+            let percent = std.text.strip_prefix(line.split(" ")[1], "avg10=") ?? ""
+            return (std.num.parse_f64(percent) ?? 0.0) >= 1.0
+        }
+    }
+    false
+}
+
+priv fn jobs(cpu: u64, mib: u64, pressure: bool) -> u64 {
+    if pressure { return 1 }
+    // Reserve 40% of headroom and estimate 1 GiB per compiler worker.
+    std.num.max(1, std.num.min(cpu, (mib / 5 * 3) / 1024))
+}
+
+priv fn cgroup_paths(line: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    let relative = std.text.strip_prefix(line, "0::/") ?? return paths
+    // Inside a cgroup namespace the visible root can itself have limits.
+    let dir = "/sys/fs/cgroup"
+    paths.push(dir.clone())
+    for part in relative.split("/") {
+        if part.is_empty() { continue }
+        if part == ".." || part == "." { return [] }
+        dir.push("/$part")
+        paths.push(dir.clone())
+    }
+    paths
+}
+
+priv fn budget() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !std.os.linux() { return "Linux cgroup and PSI guidance unavailable on this platform" }
+    let cpu = std.num.parse_u64(command("nproc", [])) ?? 1
+    let mib: u64 = 0
+    for line in read_metric("/proc/meminfo").lines() {
+        if line.starts_with("MemAvailable:") {
+            let rest = std.text.strip_prefix(line, "MemAvailable:") ?? ""
+            mib = (std.num.parse_u64(rest.trim().split(" ")[0]) ?? 0) / 1024
+        }
+    }
+    let pressure = stalled(read_metric("/proc/pressure/memory")) || stalled(read_metric("/proc/pressure/io"))
+    for line in read_metric("/proc/self/cgroup").lines() {
+        for dir in cgroup_paths(line) {
+            cpu = cpu_limit(read_metric("$dir/cpu.max"), cpu)
+            let cap = std.num.parse_u64(read_metric("$dir/memory.max")) ?? std.u64.MAX
+            if cap != std.u64.MAX {
+                let current = std.num.parse_u64(read_metric("$dir/memory.current")) ?? cap
+                mib = std.num.min(mib, std.u64.saturating_sub(cap, current) / 1048576)
+            }
+            if stalled(read_metric("$dir/memory.pressure")) || stalled(read_metric("$dir/io.pressure")) { pressure = true }
+        }
+    }
+    let n = jobs(cpu, mib, pressure)
+    "CPU ceiling  $cpu   headroom  $mib MiB   PSI full >= 1%  $pressure\nSuggested  BLOOD_JOBS=$n   cargo build -j $n   go build -p $n\nNix daemon  --max-jobs 1 --cores $n"
+}
+
+test "cgroup limits include the namespace root and every ancestor" {
+    let root = cgroup_paths("0::/")
+    assert root.len() == 1 && root[0] == "/sys/fs/cgroup"
+    let nested = cgroup_paths("0::/parent/worker")
+    assert nested.len() == 3 && nested[0] == root[0]
+    assert nested[1] == "/sys/fs/cgroup/parent"
+    assert nested[2] == "/sys/fs/cgroup/parent/worker"
+    assert cgroup_paths("0::/../other").is_empty()
+    assert cgroup_paths("1:cpu:/worker").is_empty()
+}
+
+test "fractional quota, memory headroom and full stalls limit parallelism" {
+    assert cpu_limit("250000 100000", 8) == 2
+    assert cpu_limit("50000 100000", 8) == 1
+    assert cpu_limit("max 100000", 3) == 3
+    assert jobs(16, 4096, false) == 2
+    assert jobs(16, 32768, true) == 1
+    assert !stalled("some avg10=91.0 avg60=2.4")
+    assert stalled("full avg10=1.01 avg60=0.1")
+}

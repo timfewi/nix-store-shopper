@@ -1,0 +1,166 @@
+namespace nix_store_shopper
+
+priv const HELP: str = "nix-store-shopper  |  Linux coding lab\n  /system    /cluster    /network    /inference    /budget\n  /inspect UNIT.service    /help    /quit\nCLI: inspect UNIT.service | budget | system | cluster | inference | network\n     chat MODEL [--plain] [--edit] [--memory] [--fly] [FILE ...]\n     demo UNIT.service [--memory] | ask UNIT.service MODEL [--memory]"
+
+priv fn local_action(input: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if input.starts_with("/inspect ") { return inspect((std.text.strip_prefix(input, "/inspect ") ?? "").trim()) }
+    if input == "/budget" { return budget() }
+    for topic in ["system", "network", "cluster", "inference"] {
+        if input == "/$topic" { return summary(topic) }
+    }
+    HELP.clone()
+}
+
+priv fn safe_output(text: str) -> str {
+    let output = ""
+    for c in text.chars() {
+        if c == 10 || c == 9 || (c >= 32 && (c < 127 || c > 159)) {
+            output.push(std.text.from_scalar(c))
+        }
+    }
+    output
+}
+
+priv fn next_line() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in_max(mut bytes, 1)? == 0 {
+            if bytes.is_empty() { return .None }
+            break
+        }
+        if bytes.view_of()[bytes.len() - 1] == 10 { break }
+        if bytes.len() > 16384 { fail std.sys.io(.Invalid, "prompt too long") }
+    }
+    .Some((bytes.to_str() ?? "").trim())
+}
+
+priv fn prompt(label: str) -> Option<str> needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    loop {
+        if std.sys.Stdio.is_tty(1) {
+            let esc = std.text.from_scalar(27)
+            std.sys.Stdio.write_out("\n${esc}[1;36mshopper${esc}[0m  $label  › ")?
+        }
+        let .Some(line) = next_line()? else { return .None }
+        if line == "/quit" || line == "/exit" { return .None }
+        if line.is_empty() { continue }
+        if !line.starts_with("/") { return .Some(line) }
+        std.sys.Stdio.write_out("${safe_output(local_action(line))}\n")?
+    }
+}
+
+priv fn bridge(args: Vec<str>) -> std.sys.Command needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let bin = std.path.parent(std.sys.Process.self_path()?) ?? "."
+    let lib = if std.sys.Fs.exists("$bin/lib/agent.mjs")? { "$bin/lib" } else { "$bin/../lib" }
+    if !std.sys.Fs.exists("$lib/agent.mjs")? { fail std.sys.io(.NotFound, "Pi bridge") }
+    let cmd = std.sys.command("$lib/node")
+    let keys: Vec<str> = ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"]
+    if args[0] == "ask" { keys.push("OPENAI_API_KEY") }
+    if args[0] == "chat" {
+        if args[1] != "offline" {
+            keys.push(if args[1].starts_with("claude-") { "ANTHROPIC_API_KEY" } else { "OPENAI_API_KEY" })
+        }
+        if args.contains("--fly") {
+            keys.push("SPRITE_TOKEN")
+            keys.push("FLY_ORG")
+        }
+    }
+    cmd.env = .Some(child_environment(keys))
+    std.sys.arg(mut cmd, "$lib/agent.mjs")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd
+}
+
+@derive(std.Json)
+priv struct Reply {
+    ok: bool,
+    text: str,
+}
+
+priv fn exchange(mut child: std.sys.IoChild, message: str) -> Reply fails { std.sys.IoError } {
+    child.write_all("${std.json.encode(message)}\n")?
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if child.read_stdout_some(mut bytes)? == 0 || bytes.len() > 1048576 {
+            fail std.sys.io(.Invalid, "missing or oversized response")
+        }
+        if bytes.view_of()[bytes.len() - 1] == 10 { break }
+    }
+    let reply = bytes.to_str() ?? fail std.sys.io(.Invalid, "bad encoding")
+    std.json.decode<Reply>(reply) ?? fail std.sys.io(.Invalid, "bad response")
+}
+
+priv fn display(reply: Reply) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !reply.ok {
+        std.sys.Stdio.eprintln(safe_output(reply.text))
+        return false
+    }
+    std.sys.Stdio.write_out("${safe_output(reply.text)}\n")?
+    true
+}
+
+priv fn chat(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = bridge(args)?
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+    defer std.sys.IoChild.abort(move child)
+    let context = if args.contains("--plain") { "" } else { budget() }
+    let ready = exchange(mut child, context)?
+    if !display(ready)? { return 1 }
+    loop {
+        let .Some(line) = prompt(args[1])? else { return 0 }
+        let answer = exchange(mut child, line)?
+        if !display(answer)? { return 1 }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.write_out("$HELP\nLocal mode  ·  no model  ·  type /help for commands\n${budget()}\n")?
+        loop {
+            let .Some(line) = prompt("local")? else { return 0 }
+            if service_name(line) {
+                std.sys.Stdio.write_out("${safe_output(inspect(line))}\n")?
+            } else {
+                std.sys.Stdio.write_out("Start chat MODEL for free-form prompts. Local commands begin with /.\n")?
+            }
+        }
+    }
+    if args[0] == "chat" && args.len() >= 2 { return chat(args)? }
+    if args[0] == "demo" || args[0] == "ask" {
+        let cmd = bridge(args)?
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        let result = std.sys.Process.run_status(cmd)?
+        if result.status is .Code { code } { return code }
+        return 1
+    }
+    if args.len() == 2 && args[0] == "inspect" && service_name(args[1]) {
+        std.sys.Stdio.write_out("${safe_output(inspect(args[1]))}\n")?
+        return 0
+    }
+    let topics: Vec<str> = ["--help", "budget", "system", "cluster", "network", "inference"]
+    if args.len() == 1 && topics.contains(args[0]) {
+        std.sys.Stdio.write_out("${safe_output(local_action("/${args[0]}"))}\n")?
+        return 0
+    }
+    std.sys.Stdio.eprintln(HELP)
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    run(std.os.args()) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("I/O failure: $path (${kind.message()})")
+            1
+        }
+    }
+}
+
+test "reject patterns and strip terminal control characters" {
+    assert service_name("db@1.service")
+    assert !service_name("--all.service")
+    assert !service_name("*.service")
+    assert safe_output("hello${std.text.from_scalar(27)}[2J") == "hello[2J"
+}

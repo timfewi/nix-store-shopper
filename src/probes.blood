@@ -1,0 +1,105 @@
+namespace nix_store_shopper
+
+priv fn child_environment(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let keys: Vec<str> = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "DBUS_SESSION_BUS_ADDRESS"]
+    for key in extra { keys.push(key.clone()) }
+    let entries: Vec<str> = []
+    for key in keys {
+        if std.sys.Env.var(key) is .Some(value) { entries.push("$key=$value") }
+    }
+    entries
+}
+
+priv fn command(program: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command(program)
+    cmd.env = .Some(child_environment([]))
+    cmd.args = args.clone()
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let result = std.sys.Process.run(cmd) ?? return ""
+    result.stdout.trim()
+}
+
+priv fn field(text: str, key: str) -> str {
+    for line in text.lines() {
+        if line.starts_with("$key=") { return std.text.strip_prefix(line, "$key=") ?? "" }
+    }
+    ""
+}
+
+priv fn service_name(name: str) -> bool {
+    if name.len() <= 8 || name.len() > 255 || !name.ends_with(".service") || name.starts_with("-") { return false }
+    for c in name.chars() {
+        if !"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@.:-".contains(std.text.from_scalar(c)) { return false }
+    }
+    true
+}
+
+priv fn store_root(path: str) -> str {
+    if !path.starts_with("/nix/store/") { return "" }
+    let parts = path.split("/")
+    if parts.len() < 4 || parts[3].len() < 34 || parts[3].byte(32) != 45 { return "" }
+    "/nix/store/${parts[3]}"
+}
+
+priv fn show(unit: str) -> str needs { std.sys.Process, std.sys.Env } {
+    command("systemctl", ["show", "-p", "LoadState,ActiveState,MainPID,InvocationID,FragmentPath,NeedDaemonReload", "--", unit.clone()])
+}
+
+priv fn inspect(unit: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !service_name(unit) { return "Expected a service name such as nix-daemon.service" }
+    let state = show(unit)
+    if state.is_empty() { return "systemd unavailable" }
+    let pid = field(state, "MainPID")
+    let path = field(state, "FragmentPath")
+    let fragment = std.sys.Fs.resolve(path) ?? ""
+    let root = store_root(fragment)
+    let exe = std.sys.Fs.read_link("/proc/$pid/exe") ?? ""
+    let live = store_root(exe)
+    let edge = "unknown"
+    if !live.is_empty() && !root.is_empty() {
+        let refs = command("nix-store", ["--query", "--references", root])
+        if !refs.is_empty() {
+            edge = if refs.lines().contains(live) { "direct" } else { "no-direct-reference" }
+        }
+    }
+    if state != show(unit) || (std.sys.Fs.resolve(path) ?? "") != fragment ||
+        (std.sys.Fs.read_link("/proc/$pid/exe") ?? "") != exe {
+        return "Service changed during inspection. Retry."
+    }
+    let active = field(state, "ActiveState")
+    let loaded = field(state, "LoadState")
+    let reload = field(state, "NeedDaemonReload")
+    let location = if exe.is_empty() { "unavailable" } else { exe }
+    "$unit  $loaded / $active  pid=$pid  needs-reload=$reload\nUnit     $fragment\nProcess  $location\nStore    $edge"
+}
+
+priv fn summary(topic: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if std.os.macos() {
+        if topic == "network" { return command("/sbin/ifconfig", ["-l"]) }
+        if topic == "inference" { return "Linux accelerator probes unavailable on macOS" }
+        return command("uname", ["-smr"])
+    }
+    if topic == "network" {
+        let links = command("ip", ["-brief", "link", "show"])
+        let route = command("ip", ["route", "show", "default"])
+        if links.is_empty() { return "Network links unavailable (iproute2 required)" }
+        return "$links\nDefault route  $route"
+    }
+    if topic == "cluster" {
+        let node = command("uname", ["-n"])
+        let arch = command("uname", ["-m"])
+        let cpu = command("nproc", [])
+        let cgroup = std.sys.Fs.read_text("/sys/fs/cgroup/cpu.max") ?? "unknown"
+        return "Local node  $node  $arch\nCPUs  $cpu   cgroup cpu.max  ${cgroup.trim()}"
+    }
+    if topic == "inference" {
+        let gpu = command("nvidia-smi", ["--query-gpu=name,memory.free,memory.total", "--format=csv,noheader"])
+        let render = std.sys.Fs.exists("/dev/dri/renderD128") ?? false
+        let kfd = std.sys.Fs.exists("/dev/kfd") ?? false
+        let available = if gpu.is_empty() { "unavailable" } else { gpu }
+        return "NVIDIA  $available\nDRM renderD128  $render   KFD  $kfd"
+    }
+    let generation = std.sys.Fs.read_link("/run/current-system") ?? "unavailable"
+    let manager = std.sys.Fs.read_text("/proc/1/comm") ?? "unknown"
+    "Generation  $generation\nPID 1       ${manager.trim()}"
+}
