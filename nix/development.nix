@@ -6,6 +6,15 @@ let
   outputOf = package: "${builtins.unsafeDiscardOutputDependency package.drvPath}^out";
   agent = withGuest: outputOf (import ./package.nix { inherit pkgs runtime withGuest; });
   inherit (pkgs.stdenv.hostPlatform) isx86_64;
+  packages = import ./blood-packages.nix { inherit pkgs blood; };
+  # Sangulum Build gives every action an empty package cache, and Blood refuses one of another user.
+  isolatedBlood = pkgs.writeShellScriptBin "blood" ''
+    if [ -n "$BLOOD_PKG_CACHE" ] && [ -z "$(ls -A "$BLOOD_PKG_CACHE" 2>/dev/null)" ]; then
+      mkdir -p "$BLOOD_PKG_CACHE"
+      cp -r --no-preserve=mode ${packages}/. "$BLOOD_PKG_CACHE"
+    fi
+    exec ${blood}/bin/blood "$@"
+  '';
   # Keep the derivation available even when the CLI does not compile yet.
   launcher = pkgs.writeShellScriptBin "shopper" ''
     set -e
@@ -39,11 +48,11 @@ in
   ])
   ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.iproute2;
   env = {
-    BLOOD_CC = "${pkgs.clang}/bin/clang";
+    BLOOD_CC = "${import ./blood-cc.nix { inherit pkgs; }}";
     BLOOD_STD_STORE = "${blood}/libexec/blood/std-store";
     BLOOD_TOOLCHAIN_AUTO = "0";
     SANGULUM_BLOOD_V1_PATH = pkgs.lib.makeBinPath (
-      [ blood ]
+      [ isolatedBlood ]
       ++ (with pkgs; [
         clang
         bash

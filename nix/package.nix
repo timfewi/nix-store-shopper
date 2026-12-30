@@ -15,6 +15,7 @@ let
     ) ../skills;
   };
   guest = import ./guest.nix { inherit pkgs blood; };
+  packages = import ./blood-packages.nix { inherit pkgs blood; };
   bridge = pkgs.lib.fileset.toSource {
     root = ../bridge;
     fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "mjs") ../bridge;
@@ -25,25 +26,26 @@ pkgs.stdenvNoCC.mkDerivation {
   meta.mainProgram = "shopper";
   version = "0.1.0";
   dontUnpack = true;
-  nativeBuildInputs = [
-    blood
-    pkgs.clang
-  ];
-  BLOOD_CC = "${pkgs.clang}/bin/clang";
+  nativeBuildInputs = [ blood ];
+  BLOOD_CC = "${import ./blood-cc.nix { inherit pkgs; }}";
   BLOOD_STD_STORE = "${blood}/libexec/blood/std-store";
   BLOOD_TOOLCHAIN_AUTO = "0";
   buildPhase = ''
     export HOME="$TMPDIR"
-    mkdir source
+    mkdir -p "$HOME/.cache/blood/v1" source
+    cp -r --no-preserve=mode ${packages} "$HOME/.cache/blood/v1/pkgs"
     cd source
     cp ${../cli/package.blood} package.blood
     cp ${../cli/package.lock} package.lock
+    cp -r ${../cli/openssl} openssl
     cp -r ${../cli/src} src
     blood --frozen build -o nix-store-shopper
   '';
   installPhase = ''
     install -Dm755 "$TMPDIR/source/nix-store-shopper" "$out/bin/nix-store-shopper"
     ln -s nix-store-shopper "$out/bin/shopper"
+    install -Dm644 ${../LICENSE} "$out/share/licenses/nix-store-shopper/LICENSE"
+    install -Dm644 ${../cli/openssl/LICENSE} "$out/share/licenses/nix-store-shopper/LICENSE.blood"
   ''
   + pkgs.lib.optionalString withPi ''
     mkdir "$out/lib"

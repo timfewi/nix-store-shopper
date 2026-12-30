@@ -36,6 +36,7 @@ let
       tools
       pkgs.path
       cellCache
+      (lib.getLib pkgs.openssl)
     ];
   };
   modules = pkgs.makeModulesClosure {
