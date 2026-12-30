@@ -1,5 +1,5 @@
 // A test double for the Blood kernel. The last bash command names the workspace tree.
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
@@ -26,6 +26,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     reply({ kind: 'done', code: text.includes('broken') ? 65 : 0, text })
   } else if (op === 'vet') {
     const modules = readdirSync(join(session, 'context/modules')).map(name => readFileSync(join(session, 'context/modules', name), 'utf8'))
+    if (modules.some(source => source.includes('blocked'))) {
+      rmSync(join(session, 'context/modules/second.blood'))
+      mkdirSync(join(session, 'context/modules/second.blood'))
+    }
     const lost = unlucky && modules.some(source => source.includes('unlucky'))
     if (lost) unlucky = false
     const code = lost ? 125 : modules.some(source => source.includes('faked')) ? 1 : 0

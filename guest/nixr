@@ -1,4 +1,7 @@
-nixr_parse() { nix-instantiate --parse --expr "with { }; $1" 2>&1 > /dev/null; }
+# shellcheck shell=bash
+nixr_home='' NIXR_IN='' NIXR_OUT=''
+
+nixr_parse() { { nix-instantiate --parse --expr "with { }; $1" > /dev/null; } 2>&1; }
 
 nixr_binds() { nixr_parse "{$1"$'\n}' > /dev/null && nixr_parse "let $1"$'\nin 0' > /dev/null; }
 
@@ -16,7 +19,7 @@ nixr_send() {
     if [[ $line == error:* ]]; then status=1; fi
     if [[ -n $line ]]; then printf '%s\n' "$line"; fi
   done
-  touch "$HOME/nixr-ended"
+  touch "$nixr_home/ended"
   echo 'The Nix REPL ended. The next cell starts a new one without the earlier names.'
   return 1
 }
@@ -36,14 +39,21 @@ nixr_value() {
 }
 
 nixr_start() {
-  if [[ -n ${NIXR_IN-} && ! -e $HOME/nixr-ended ]]; then return; fi
+  if [[ -n $NIXR_IN && ! -e $nixr_home/ended ]]; then return; fi
   if [[ $BASHPID != "$$" ]]; then
     echo 'nixr: start the REPL with a plain call before using it in a pipeline or subshell' >&2
     return 1
   fi
-  if [[ -n ${NIXR_IN-} ]]; then exec {NIXR_OUT}<&- {NIXR_IN}>&-; fi
-  rm -f "$HOME/nixr-ended"
-  coproc NIX_REPL { exec nix repl --quiet --option allow-unsafe-native-code-during-evaluation true --file '<nixpkgs>' 2>&1; }
+  if [[ -n $NIXR_IN ]]; then
+    exec {NIXR_OUT}<&- {NIXR_IN}>&-
+    NIXR_IN='' NIXR_OUT=''
+  fi
+  if ! nixr_home=$(mktemp -d "$HOME/.nixr-XXXXXXXX"); then
+    nixr_home=''
+    echo 'nixr: the REPL needs a private directory in the home and did not start' >&2
+    return 1
+  fi
+  coproc NIX_REPL { export NIXR_RESULT=$nixr_home/result; exec nix repl --quiet --option allow-unsafe-native-code-during-evaluation true --file '<nixpkgs>' 2>&1; }
   exec {NIXR_OUT}<&"${NIX_REPL[0]}" {NIXR_IN}>&"${NIX_REPL[1]}"
   nixr_send ':a import /boot/rlm.nix lib' > /dev/null
 }
@@ -80,7 +90,7 @@ nixr_show() {
     *) nixr_send _ ;;
   esac
   # The value is known here. Errors inside a list or set are part of the shown text.
-  [[ ! -e $HOME/nixr-ended ]]
+  [[ ! -e $nixr_home/ended ]]
 }
 
 nixr_blank() {

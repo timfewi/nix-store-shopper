@@ -284,6 +284,25 @@ test('a checked patch that could not be saved keeps its verdict and is offered a
   assert.deepEqual([saved.verificationPassed, saved.patchExported, saved.exportFailed], [true, true, false])
 })
 
+test('a failed restoration affects one module and never offers a rejected one', async t => {
+  const { shell, state, run } = await open(t)
+  const define = (name, source) => run('define', { name, source })
+  for (const name of ['first', 'second', 'third']) await define(name, 'fn old() {}')
+  assert.equal((await shell.finish()).text.match(/^Module · /gm).length, 3)
+  await define('first', 'faked')
+  await define('second', 'blocked')
+  await define('third', 'faked')
+  const refused = await shell.finish()
+  assert.match(refused.text, /not offered\..*\nThe previous version of second could not be restored\. Define it again\.[^\n]*$/)
+  assert.equal(refused.modulesAccepted, false)
+  const [session] = readdirSync(state).filter(name => name.startsWith('session-'))
+  const modules = join(state, session, 'context/modules')
+  assert.deepEqual(['first', 'third'].map(name => readFileSync(join(modules, name + '.blood'), 'utf8')), ['fn old() {}\n', 'fn old() {}\n'])
+  rmSync(join(modules, 'second.blood'), { recursive: true })
+  await define('second', 'fn new() {}')
+  assert.match((await shell.finish()).text, /^Module · compiles, no tests · second · [^\n]*$/)
+})
+
 test('a new version replaces a read-only library module before it is tested', async t => {
   const { shell, run } = await open(t, '', { library: { shared: 'fn shared() {}' }, readOnly: true })
   await run('define', { name: 'shared', source: 'faked' })

@@ -1,8 +1,8 @@
 #!/bin/bash
 set -u
-rm -f "$HOME"/.nix-call-*
-output=$(mktemp "$HOME/.nix-call-XXXXXXXXXX")
-cd /work
+output=$NIXR_RESULT
+unset NIXR_RESULT
+cd /work || exit 1
 case $1 in
   bash) bash "$2" 2>&1 | tr -d '\0'; code=${PIPESTATUS[0]} ;;
   ask)

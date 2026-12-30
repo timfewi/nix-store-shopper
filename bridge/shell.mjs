@@ -358,15 +358,18 @@ export async function openShell({ check, mode = '--shell', plain = false, memory
       const verdict = await kernel.request({ op: 'vet', text: [...defined.keys()].join(' '), seconds: DEFINE_SECONDS, limit }).catch(error => ({ code: 125, interrupted: true, text: error.message }))
       const sources = [...defined]
       if (verdict.code !== 0) {
+        defined.clear()
+        let warning = ''
         for (const [name, { previous }] of sources) {
           const path = join(modules, name + '.blood')
-          if (previous) replace(path, previous)
-          else rmSync(path, { force: true })
+          try {
+            rmSync(path, { force: true })
+            if (previous) replace(path, previous)
+          } catch (error) { warning += `\nThe previous version of ${name} could not be restored. Define it again. ${error.message}` }
         }
-        defined.clear()
         const reason = verdict.interrupted ? 'could not be tested' : 'did not pass'
         return {
-          text: `${verdict.text}\nThe new modules ${reason} in a fresh guest and are not offered. This session uses them until the next rollback.`,
+          text: `${verdict.text}\nThe new modules ${reason} in a fresh guest and are not offered. This session uses them until the next rollback.${warning}`,
           accepted: verdict.interrupted ? null : false, interrupted: Boolean(verdict.interrupted),
         }
       }

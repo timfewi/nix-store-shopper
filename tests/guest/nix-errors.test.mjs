@@ -38,7 +38,7 @@ test('refused or failed Nix cells have no effect and an ended REPL starts again'
   assert.equal(await nix('k'), '4\n[0]')
 
   await send('turn')
-  assert.equal((await bash('ls -d ~/.nix-call-* | wc -l')).text.split('\n')[0], '1')
+  assert.match((await bash('echo keep > ~/.nixr-note; nixr \'(bash "cat ~/.nixr-note").text\'; ls ~/.nixr-*/')).text, /^keep\nresult\n/)
   assert.match(await nix('traced = builtins.trace "note\\nerror: diagnostic" 42;'), /error: diagnostic\ndefined traced\n\[0\]$/)
   assert.equal(await nix('traced'), '42\n[0]')
   assert.match(await nix('builtins.trace "note\\nerror: diagnostic" "text"'), /error: diagnostic\ntext\n\[0\]$/)
@@ -53,4 +53,7 @@ test('refused or failed Nix cells have no effect and an ended REPL starts again'
   assert.match((await bash('cmp /tmp/late /tmp/copy; nixr :q; nixr k')).text, /^The Nix REPL ended[^\n]*\n[^]*undefined variable 'k'[^]*\[exit 1/)
   assert.equal(await nix('1 + 1'), '2\n[0]')
   assert.equal(await nix('builtins = 1;\n"still " + "shown"'), 'still shown\n[0]')
+  assert.match((await bash('nixr :q; HOME=/missing nixr 1')).text, /nixr: the REPL needs a private directory[^\n]*\n\[exit 1/)
+  assert.equal(await nix('read "/home/shell/.nixr-note"'), 'keep\n[0]')
+  assert.equal(await nix('a = bash "echo first"; b = bash "echo second"; a.text + b.text'), 'first\nsecond\n[0]')
 })
