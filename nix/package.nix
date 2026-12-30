@@ -10,7 +10,9 @@ let
   host = import ./host-tools.nix { inherit pkgs; };
   skills = pkgs.lib.fileset.toSource {
     root = ../skills;
-    fileset = pkgs.lib.fileset.fileFilter (file: file.name == "SKILL.md" || file.name == "catalog.json") ../skills;
+    fileset = pkgs.lib.fileset.fileFilter (
+      file: file.name == "SKILL.md" || file.name == "catalog.json"
+    ) ../skills;
   };
   guest = import ./guest.nix { inherit pkgs blood; };
   bridge = pkgs.lib.fileset.toSource {

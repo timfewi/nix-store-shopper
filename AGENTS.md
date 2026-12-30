@@ -39,11 +39,14 @@ up the language with `blood guide`.
 
 | Command           | Covers                                                    | Needs |
 | ----------------- | --------------------------------------------------------- | ----- |
-| `just check`      | Blood check, lint and tests, Node tests                   |       |
+| `just lint`       | deadnix, statix, ShellCheck and Blood lint                |       |
+| `just check`      | Lint, Blood check and tests, Node tests                   |       |
 | `nix flake check` | The packaged program with the scripted provider           |       |
 | `just host-test`  | Host probes, skills and the MCP server                    | Linux |
 | `just shell-test` | Guest shell, sessions, Blood and Nix cells                | KVM   |
 | `just vm-test`    | The NixOS module in a disposable virtual machine          | KVM   |
+
+The tests with KVM need x86-64 Linux and a systemd user session.
 
 Run `just check` for every change and the guest tests after changes to `guest/`,
 `bridge/shell.mjs`, `cli/src/kernel.blood` or `nix/guest.nix`. Add a regression test for

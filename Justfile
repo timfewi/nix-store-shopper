@@ -30,7 +30,7 @@ sangulum checkout: bridge
     export SANGULUM_BUILD_HOME=${SANGULUM_BUILD_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/sangulum-build}
     mkdir -p -m 700 "$SANGULUM_BUILD_HOME"
     name=shopper-$(date +%s%N)
-    "$1/build/sangulum-build" verify nix-store-shopper --project cli --keep-outputs "$name"
+    "$1/build/sangulum" verify nix-store-shopper --project cli --keep-outputs "$name"
     install -m 755 "$SANGULUM_BUILD_HOME/outputs/$name/build/nix-store-shopper" build/nix-store-shopper
     rm -r "$SANGULUM_BUILD_HOME/outputs/$name"
 
@@ -51,9 +51,16 @@ guest: build
 vm:
     @runner=$(nix-build nix/microvm.nix --arg interactive true --no-out-link --max-jobs 1 --cores 2); exec "$runner/bin/microvm-run"
 
-[doc('Check the CLI and run unit tests.')]
+[doc('Lint the Nix, shell and Blood sources.')]
 [group('Testing')]
-check: build check-cli
+lint: lint-cli
+    deadnix --fail flake.nix guest nix
+    for path in flake.nix guest nix; do statix check "$path"; done
+    shellcheck --severity=warning $(grep -lE '^#(!.*sh$| shellcheck shell=)' guest/*)
+
+[doc('Lint the sources, check the CLI and run unit tests.')]
+[group('Testing')]
+check: build lint check-cli
     node --test tests/*.test.mjs
 
 [doc('Run host integration tests.')]
@@ -80,8 +87,12 @@ bench-local: build
 [working-directory('cli')]
 check-cli:
     blood --frozen check
-    blood --frozen lint
     blood --frozen test
+
+[private]
+[working-directory('cli')]
+lint-cli:
+    blood --frozen lint
 
 [private]
 bridge:

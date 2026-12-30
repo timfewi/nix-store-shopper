@@ -3,8 +3,8 @@ let
   blood = pkgs.callPackage ./blood.nix { };
   host = import ./host-tools.nix { inherit pkgs; };
   guest = import ./guest.nix { inherit pkgs blood; };
-  derivation = package: "${builtins.unsafeDiscardOutputDependency package.drvPath}^out";
-  agent = withGuest: derivation (import ./package.nix { inherit pkgs runtime withGuest; });
+  outputOf = package: "${builtins.unsafeDiscardOutputDependency package.drvPath}^out";
+  agent = withGuest: outputOf (import ./package.nix { inherit pkgs runtime withGuest; });
   inherit (pkgs.stdenv.hostPlatform) isx86_64;
   # Keep the derivation available even when the CLI does not compile yet.
   launcher = pkgs.writeShellScriptBin "shopper" ''
@@ -32,6 +32,9 @@ in
     nodejs
     jq
     nixfmt
+    deadnix
+    statix
+    shellcheck
     coreutils
   ])
   ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.iproute2;
@@ -57,7 +60,7 @@ in
     SHOPPER_LLAMA_SERVER = "${runtime.llama-cpp}/bin/llama-server";
     SHOPPER_MCP_NIXOS = "${host.mcp-nixos}/bin/mcp-nixos";
     SHOPPER_ICHNORA = if host ? ichnora then "${host.ichnora}/bin/ichnora" else "";
-    SHOPPER_GUEST = if isx86_64 then derivation guest else "";
+    SHOPPER_GUEST = if isx86_64 then outputOf guest else "";
     SHOPPER_FLYCTL = "${runtime.flyctl}/bin/flyctl";
   };
 }
