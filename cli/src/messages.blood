@@ -1,0 +1,211 @@
+/// The Messages API of Anthropic and of compatible servers.
+namespace nix_store_shopper
+
+priv const CACHED: str = "{\"type\":\"ephemeral\"}"
+priv const MESSAGES_LIMIT: u64 = 64000
+
+priv fn text_block(text: str, cached: bool) -> str {
+    object([("type", quote("text")), ("text", quote(text)), ("cache_control", if cached { CACHED } else { "" })])
+}
+
+priv fn messages_input(input: Input, cached: bool) -> str {
+    let blocks: Vec<str> = []
+    match input {
+        .Prompt { text } => blocks.push(text_block(text, cached))
+        .Results { results } => {
+            for i in 0..results.len() {
+                let result = results[i]
+                blocks.push(object([
+                    ("type", quote("tool_result")), ("tool_use_id", quote(result.id)), ("content", quote(result.text)),
+                    ("is_error", if result.failed { "true" } else { "" }),
+                    ("cache_control", if cached && i + 1 == results.len() { CACHED } else { "" }),
+                ]))
+            }
+        }
+    }
+    object([("role", quote("user")), ("content", array(blocks))])
+}
+
+priv fn messages_tool(tool: Tool) -> str {
+    object([("name", quote(tool.name)), ("description", quote(tool.about)), ("input_schema", tool.schema.clone())])
+}
+
+/// The two marks cache the instructions with the tools and the conversation up to the new input.
+priv fn messages_request(outline: Outline, history: Vec<str>, input: Input) -> str {
+    let turns = history.clone()
+    turns.push(messages_input(input, true))
+    let thinks = !outline.effort.is_empty()
+    object([
+        ("model", quote(outline.model)),
+        ("max_tokens", "${if outline.limit == 0 { MESSAGES_LIMIT } else { outline.limit }}"),
+        ("stream", "true"),
+        ("thinking", if thinks { "{\"type\":\"adaptive\"}" } else { "" }),
+        ("output_config", if thinks { object([("effort", quote(outline.effort))]) } else { "" }),
+        ("system", array([text_block(outline.system, true)])),
+        ("tools", tool_list(outline, messages_tool)),
+        ("messages", array(turns)),
+    ])
+}
+
+/// Every count is a total. Servers differ in the event that carries it.
+priv fn messages_usage(mut usage: Usage, count: str -> u64) {
+    usage.input = std.num.max(usage.input, count("input_tokens"))
+    usage.output = std.num.max(usage.output, count("output_tokens"))
+    usage.cached = std.num.max(usage.cached, count("cache_read_input_tokens"))
+    usage.stored = std.num.max(usage.stored, count("cache_creation_input_tokens"))
+}
+
+/// The block that an event belongs to. An event for an unknown one breaks the response.
+priv fn block_at(mut draft: Draft, root: std.json.DocNode) -> Option<u64> {
+    let at = std.num.parse_u64(raw_at(root, ["index"])) ?? std.u64.MAX
+    if at < draft.pieces.len() { return .Some(at) }
+    draft.error = "The provider sent an unknown content block."
+    .None
+}
+
+priv fn messages_event(mut draft: Draft, root: std.json.DocNode) -> str {
+    let kind = text_at(root, ["type"])
+    if kind == "message_start" {
+        messages_usage(mut draft.usage, { name => count_at(root, ["message", "usage", name.clone()]) })
+    } else if kind == "content_block_start" {
+        if raw_at(root, ["index"]) != "${draft.pieces.len()}" {
+            draft.error = "The provider sent an unknown content block."
+            return ""
+        }
+        draft.pieces.push(Piece {
+            kind: text_at(root, ["content_block", "type"]), id: text_at(root, ["content_block", "id"]),
+            name: text_at(root, ["content_block", "name"]), seal: text_at(root, ["content_block", "signature"]),
+            text: "${text_at(root, ["content_block", "text"])}${text_at(root, ["content_block", "thinking"])}", raw: raw_at(root, ["content_block"]),
+        })
+        return text_at(root, ["content_block", "text"])
+    } else if kind == "content_block_delta" {
+        let .Some(at) = block_at(mut draft, root) else { return "" }
+        if !raw_at(root, ["delta"]).starts_with("{") { draft.partial = true }
+        let shown = text_at(root, ["delta", "text"])
+        draft.pieces[at].text.push(shown)
+        draft.pieces[at].text.push(text_at(root, ["delta", "thinking"]))
+        let part = part_at(mut draft, root, ["delta", "partial_json"])
+        draft.pieces[at].text.push(part)
+        draft.pieces[at].seal.push(text_at(root, ["delta", "signature"]))
+        return shown
+    } else if kind == "content_block_stop" {
+        if block_at(mut draft, root) is .Some(at) { draft.pieces[at].closed = true }
+    } else if kind == "message_delta" {
+        note_reason(mut draft, text_at(root, ["delta", "stop_reason"]))
+        messages_usage(mut draft.usage, { name => count_at(root, ["usage", name.clone()]) })
+    } else if kind == "message_stop" {
+        for piece in draft.pieces { if piece.kind == "tool_use" && !piece.closed { draft.partial = true } }
+        draft.ended = true
+    } else if kind == "error" {
+        draft.error = "${text_at(root, ["error", "type"])}: ${text_at(root, ["error", "message"])}"
+    }
+    ""
+}
+
+/// The arguments of a call. Some servers send them with the start of the block instead of in parts.
+priv fn messages_arguments(piece: Piece) -> str {
+    if !piece.text.is_empty() { return piece.text.clone() }
+    let block = std.json.Doc.parse(piece.raw) ?? return ""
+    raw_at(block.root(), ["input"])
+}
+
+priv fn messages_answer(draft: Draft) -> Answer {
+    let blocks: Vec<str> = []
+    let calls: Vec<Call> = []
+    for piece in draft.pieces {
+        if piece.kind == "text" {
+            if !piece.text.is_empty() { blocks.push(text_block(piece.text, false)) }
+        } else if piece.kind == "thinking" {
+            blocks.push(object([("type", quote("thinking")), ("thinking", quote(piece.text)), ("signature", quote(piece.seal))]))
+        } else if piece.kind == "tool_use" {
+            let input = messages_arguments(piece)
+            blocks.push(object([
+                ("type", quote("tool_use")), ("id", quote(piece.id)), ("name", quote(piece.name)), ("input", arguments(input)),
+            ]))
+            calls.push(Call { id: piece.id.clone(), name: piece.name.clone(), input })
+        } else {
+            blocks.push(piece.raw.clone())
+        }
+    }
+    let (stop, error) = ending(draft.reason, !calls.is_empty())
+    Answer {
+        raw: if blocks.is_empty() { "" } else { object([("role", quote("assistant")), ("content", array(blocks))]) },
+        text: draft.text.clone(), calls, stop, error,
+    }
+}
+
+test "usage counts wherever a server reports it" {
+    let answer = replay(.Messages, [
+        "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":5}}}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":1000,\"output_tokens\":10}}",
+        "{\"type\":\"message_stop\"}",
+    ])
+    assert answer.usage == Usage { input: 1000, output: 10, cached: 5 }
+    let large = replay(.Messages, ["{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":18446744073709551615}}}"]).usage
+    assert add_usage(large, large).input == 2 * COUNT_LIMIT
+}
+
+test "a content block out of order breaks the response" {
+    for at in ["1", "7"] {
+        let answer = replay(.Messages, ["{\"type\":\"content_block_start\",\"index\":$at,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"])
+        assert answer.error == "The provider sent an unknown content block."
+    }
+}
+
+test "a Messages response keeps its signed reasoning and its order" {
+    let answer = replay(.Messages, [
+        "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":5,\"cache_creation_input_tokens\":3}}}",
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"c2ln\"}}",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"eA\"}}",
+        "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"Look\"}}",
+        "{\"type\":\"ping\"}",
+        "{\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"ls\\\"}\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":3}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":11}}",
+        "{\"type\":\"message_stop\"}",
+    ])
+    assert answer.raw == "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"plan\",\"signature\":\"c2ln\"},{\"type\":\"redacted_thinking\",\"data\":\"eA\"},{\"type\":\"text\",\"text\":\"Look\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{\"command\":\"ls\"}}]}"
+    assert answer.stop == Stop.Calls && answer.text == "Look" && answer.error.is_empty()
+    assert answer.calls == [Call { id: "t1", name: "bash", input: "{\"command\":\"ls\"}" }]
+    assert answer.usage == Usage { input: 7, output: 11, cached: 5, stored: 3 }
+}
+
+test "a Messages block can arrive whole" {
+    let answer = replay(.Messages, [
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"plan\",\"signature\":\"c2ln\"}}",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{\"command\":\"ls\"}}}",
+        "{\"type\":\"content_block_stop\",\"index\":1}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}",
+        "{\"type\":\"message_stop\"}",
+    ])
+    assert answer.calls == [Call { id: "t1", name: "bash", input: "{\"command\":\"ls\"}" }]
+    assert answer.raw == "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"plan\",\"signature\":\"c2ln\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{\"command\":\"ls\"}}]}"
+}
+
+test "a Messages request marks the instructions and the newest input for the cache" {
+    let outline = Outline { model: "m", system: "s", tools: [Tool { name: "t", about: "d", schema: "{}", place: .Guest }], effort: "low" }
+    let results = Input.Results { results: [ToolResult { id: "1", text: "a" }, ToolResult { id: "2", text: "b", failed: true }] }
+    let body = messages_request(outline, ["{\"role\":\"user\"}"], results)
+    assert body.contains("\"system\":[{\"type\":\"text\",\"text\":\"s\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"tools\":[{\"name\":\"t\",\"description\":\"d\",\"input_schema\":{}}]")
+    assert body.contains("\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"low\"}")
+    assert body.ends_with("\"messages\":[{\"role\":\"user\"},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\",\"content\":\"a\"},{\"type\":\"tool_result\",\"tool_use_id\":\"2\",\"content\":\"b\",\"is_error\":true,\"cache_control\":{\"type\":\"ephemeral\"}}]}]}")
+    assert !messages_input(results, false).contains("cache_control")
+    let plain = messages_request(Outline { effort: "", tools: [], ..outline }, [], .Prompt { text: "hi" })
+    assert !plain.contains("thinking") && !plain.contains("tools")
+}
+
+test "a refusal, a full response and a provider error end a turn differently" {
+    let ended: fn(str) -> Answer = { reason =>
+        replay(.Messages, ["{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"}}", "{\"type\":\"message_stop\"}"])
+    }
+    assert ended("refusal").error == "The model declined the request."
+    assert ended("max_tokens").stop == Stop.Length
+    assert ended("end_turn").stop == Stop.Done && ended("end_turn").raw.is_empty()
+    let failed = replay(.Messages, ["{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}"])
+    assert failed.stop == Stop.Error && failed.error == "overloaded_error: busy"
+}

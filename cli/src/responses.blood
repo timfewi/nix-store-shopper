@@ -1,0 +1,238 @@
+/// The Responses API of OpenAI, of the ChatGPT subscription and of compatible servers.
+namespace nix_store_shopper
+
+priv fn responses_input(input: Input) -> str {
+    match input {
+        .Prompt { text } => object([
+            ("role", quote("user")), ("content", array([object([("type", quote("input_text")), ("text", quote(text))])])),
+        ])
+        .Results { results } => {
+            let items: Vec<str> = []
+            for result in results {
+                items.push(object([
+                    ("type", quote("function_call_output")), ("call_id", quote(result.id)), ("output", quote(result.text)),
+                ]))
+            }
+            std.text.join(items, ",")
+        }
+    }
+}
+
+priv fn responses_tool(tool: Tool) -> str {
+    object([
+        ("type", quote("function")), ("name", quote(tool.name)), ("description", quote(tool.about)),
+        ("parameters", tool.schema.clone()), ("strict", "false"),
+    ])
+}
+
+/// Models without reasoning refuse a request for its encrypted form.
+priv fn reasons(model: str) -> bool { !model.starts_with("gpt-4") && !model.starts_with("gpt-3") }
+
+/// Nothing is stored at the provider. The encrypted reasoning comes back with every request instead.
+priv fn responses_request(outline: Outline, history: Vec<str>, input: Input) -> str {
+    let turns = history.clone()
+    turns.push(responses_input(input))
+    object([
+        ("model", quote(outline.model)),
+        ("stream", "true"),
+        ("store", "false"),
+        ("instructions", quote(outline.system)),
+        ("include", if reasons(outline.model) { "[\"reasoning.encrypted_content\"]" } else { "" }),
+        ("reasoning", if outline.effort.is_empty() { "" } else { object([("effort", quote(outline.effort))]) }),
+        ("prompt_cache_key", if outline.session.is_empty() { "" } else { quote(outline.session) }),
+        ("tools", tool_list(outline, responses_tool)),
+        ("input", array(turns)),
+    ])
+}
+
+/// A server can tell only in its last event that a call is incomplete.
+priv fn cut_call(item: std.json.DocNode) -> bool {
+    let status = text_at(item, ["status"])
+    text_at(item, ["type"]) == "function_call" && !status.is_empty() && status != "completed"
+}
+
+priv fn responses_item(mut draft: Draft, item: std.json.DocNode, place: u64) {
+    if cut_call(item) { draft.partial = true }
+    if !item_text(item, "refusal", "refusal").is_empty() { draft.refused = true }
+    let kind = text_at(item, ["type"])
+    let input = part_at(mut draft, item, ["arguments"])
+    let at = draft.pieces.len()
+    while at > 0 && draft.pieces[at - 1].place > place { at -= 1 }
+    draft.pieces.insert(at, Piece {
+        place, id: text_at(item, ["call_id"]), name: text_at(item, ["name"]),
+        text: if kind == "message" { "${item_text(item, "output_text", "text")}${item_text(item, "refusal", "refusal")}" } else { input }, kind, raw: item.encode(),
+    }) ?? ()
+}
+
+/// All parts of a message that have this type.
+priv fn item_text(item: std.json.DocNode, kind: str, field: str) -> str {
+    let out = ""
+    if item.get("content") is .Some(content) {
+        for i in 0..content.len() { if content.at(i) is .Some(part) && text_at(part, ["type"]) == kind { out.push(text_at(part, [field.clone()])) } }
+    }
+    out
+}
+
+/// The end of a message that did not arrive in parts.
+priv fn message_rest(mut draft: Draft, item: std.json.DocNode) -> str {
+    if text_at(item, ["type"]) != "message" { return "" }
+    let whole_text = "${item_text(item, "output_text", "text")}${item_text(item, "refusal", "refusal")}"
+    let rest = std.text.strip_prefix(whole_text, draft.text[draft.settled..draft.text.len()]) ?? ""
+    draft.settled = draft.text.len() + rest.len()
+    rest
+}
+
+priv fn failed_response(root: std.json.DocNode) -> str {
+    let message = text_at(root, ["response", "error", "message"])
+    if message.is_empty() { "The provider reported a failed response." } else { message }
+}
+
+/// The items of the last event replace the earlier ones. Some servers send nothing there, others only there.
+/// Returns the text that nobody has seen yet.
+priv fn responses_output(mut draft: Draft, root: std.json.DocNode) -> str {
+    if root.get("response") is .Some(response) && response.get("output") is .Some(output) {
+        let whole_list = output.len() >= draft.pieces.len()
+        if whole_list { draft.pieces.clear() }
+        for i in 0..output.len() {
+            let .Some(item) = output.at(i) else { continue }
+            if whole_list { responses_item(mut draft, item, i) } else if cut_call(item) { draft.partial = true }
+        }
+    }
+    let full = ""
+    for piece in draft.pieces { if piece.kind == "message" { full.push(piece.text) } }
+    std.text.strip_prefix(full, draft.text) ?? ""
+}
+
+priv fn responses_event(mut draft: Draft, root: std.json.DocNode) -> str {
+    let kind = text_at(root, ["type"])
+    if kind == "response.refusal.delta" { draft.refused = true }
+    if kind == "response.output_text.delta" || kind == "response.refusal.delta" { return text_at(root, ["delta"]) }
+    if kind == "response.output_item.done" {
+        if root.get("item") is .Some(item) {
+            responses_item(mut draft, item, count_at(root, ["output_index"]))
+            return message_rest(mut draft, item)
+        }
+    } else if kind == "response.completed" || kind == "response.done" || kind == "response.incomplete" {
+        let cached = count_at(root, ["response", "usage", "input_tokens_details", "cached_tokens"])
+        let stored = count_at(root, ["response", "usage", "input_tokens_details", "cache_write_tokens"])
+        draft.usage.input = std.u64.saturating_sub(count_at(root, ["response", "usage", "input_tokens"]), cached + stored)
+        draft.usage.output = count_at(root, ["response", "usage", "output_tokens"])
+        draft.usage.cached = cached
+        draft.usage.stored = stored
+        let status = if kind == "response.incomplete" { "incomplete" } else { text_at(root, ["response", "status"]) }
+        let named = text_at(root, ["response", "incomplete_details", "reason"])
+        let silent = kind == "response.completed" && status.is_empty()
+        let why = if !named.is_empty() { named.clone() } else if status.is_empty() { "no status" } else { status.clone() }
+        let complete = named.is_empty() && (silent || status == "completed")
+        draft.reason = if complete { "stop" } else if ending(why, true).0 == Stop.Calls { "incomplete" } else { why }
+        if !raw_at(root, ["response", "error"]).is_empty() { draft.error = failed_response(root) }
+        draft.ended = true
+        return responses_output(mut draft, root)
+    } else if kind == "response.failed" {
+        draft.error = failed_response(root)
+    } else if kind == "error" {
+        let nested = text_at(root, ["error", "message"])
+        draft.error = if nested.is_empty() { text_at(root, ["message"]) } else { nested }
+        if draft.error.is_empty() { draft.error = "The provider reported an error." }
+    }
+    ""
+}
+
+priv fn responses_answer(draft: Draft) -> Answer {
+    let items: Vec<str> = []
+    let calls: Vec<Call> = []
+    for piece in draft.pieces {
+        items.push(piece.raw.clone())
+        if piece.kind == "function_call" { calls.push(Call { id: piece.id.clone(), name: piece.name.clone(), input: piece.text.clone() }) }
+    }
+    let (stop, error) = ending(draft.reason, !calls.is_empty())
+    Answer { raw: std.text.join(items, ","), text: draft.text.clone(), calls, stop, error }
+}
+
+test "an incomplete Responses answer never counts as an answer" {
+    let call = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"bash\",\"arguments\":\"{}\"}}"
+    for (last, stop) in [
+        ("{\"type\":\"response.incomplete\",\"response\":{}}", Stop.Error),
+        ("{\"type\":\"response.done\",\"response\":{\"error\":{\"message\":\"failed\"}}}", Stop.Error),
+        ("{\"type\":\"response.done\",\"response\":{}}", Stop.Error),
+        ("{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"stop\"}}}", Stop.Error),
+        ("{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"tool_calls\"}}}", Stop.Error),
+        ("{\"type\":\"response.done\",\"response\":{\"status\":\"cancelled\"}}", Stop.Error),
+        ("{\"type\":\"response.done\",\"response\":{\"status\":\"tool_calls\"}}", Stop.Error),
+        ("{\"type\":\"response.done\",\"response\":{\"status\":\"stop\"}}", Stop.Error),
+        ("{\"type\":\"response.done\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}", Stop.Length),
+        ("{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}", Stop.Error),
+        ("{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}", Stop.Length),
+    ] {
+        assert replay(.Responses, [last.clone()]).stop == stop && replay(.Responses, [call.clone(), last.clone()]).stop == stop
+    }
+    assert replay(.Responses, ["{\"type\":\"response.done\",\"response\":{\"status\":\"completed\"}}"]).stop == Stop.Done
+}
+
+test "a Responses answer returns every item unchanged" {
+    let answer = replay(.Responses, [
+        "{\"type\":\"response.created\",\"response\":{}}",
+        "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"abc\"}}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}",
+        "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}",
+        "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"{}\"}}",
+        "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":4},\"output_tokens\":3},\"incomplete_details\":null}}",
+    ])
+    assert answer.raw == "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"abc\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]},{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"{}\"}"
+    assert answer.text == "Hello" && answer.stop == Stop.Calls
+    assert answer.calls == [Call { id: "call_1", name: "bash", input: "{}" }]
+    assert answer.usage == Usage { input: 6, output: 3, cached: 4 }
+}
+
+test "items that come only with the last event count once" {
+    let output = "[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi\"}]},{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"bash\",\"arguments\":\"{}\"}]"
+    let done = "{\"type\":\"response.completed\",\"response\":{\"output\":$output}}"
+    let late = replay(.Responses, [done.clone()])
+    assert late.text == "Hi" && late.calls.len() == 1 && "[${late.raw}]" == output
+    let seen = replay(.Responses, ["{\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}", done.clone()])
+    assert seen.text == "Hi" && seen.calls.len() == 1
+    let item = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"bash\",\"arguments\":\"{}\"}}"
+    let both = replay(.Responses, [item.clone(), done])
+    assert both.calls.len() == 1 && both.text == "Hi" && "[${both.raw}]" == output
+    let cut: fn(str) -> str = { text => text.replace("\"name\"", "\"status\":\"incomplete\",\"name\"") }
+    let ended = "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}"
+    for events in [[cut(item), ended.clone()], [item.clone(), cut("{\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"name\":\"bash\"}]}}")]] {
+        let broken = replay(.Responses, [events[0].clone(), events[1].clone()])
+        assert broken.calls.is_empty() && broken.error == "The provider sent an incomplete tool call."
+    }
+    let changed = replay(.Responses, ["{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"bash\",\"arguments\":\"\"}}", "{\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"name\":\"bash\",\"arguments\":\"[]\"}]}}"])
+    assert changed.calls.len() == 1 && changed.calls[0].input == "[]" && changed.raw.contains("[]")
+    let declined = replay(.Responses, ["{\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"I cannot help\"}]}]}}"])
+    assert declined.stop == Stop.Error && declined.error == "The model declined the request." && declined.text == "I cannot help"
+    let message = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi all\"}]}}"
+    for start in ["", "Hi"] {
+        let whole_text = replay(.Responses, ["{\"type\":\"response.output_text.delta\",\"delta\":\"$start\"}", message.clone(), ended.clone()])
+        assert whole_text.text == "Hi all" && whole_text.stop == Stop.Done
+    }
+    let both_messages = "{\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi all\"}]},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\" again\"}]}]}}"
+    assert replay(.Responses, [message, "{\"type\":\"response.output_text.delta\",\"delta\":\" ag\"}", both_messages]).text == "Hi all again"
+}
+
+test "items keep the order of the provider when they end in another one" {
+    let item: fn(u64, str) -> str = { at, id => "{\"type\":\"response.output_item.done\",\"output_index\":$at,\"item\":{\"type\":\"function_call\",\"call_id\":\"$id\",\"name\":\"bash\",\"arguments\":\"{}\"}}" }
+    let calls = replay(.Responses, [item(2, "c"), item(0, "a"), item(1, "b"), "{\"type\":\"response.completed\",\"response\":{}}"]).calls
+    assert calls.len() == 3 && calls[0].id == "a" && calls[1].id == "b" && calls[2].id == "c"
+}
+
+test "a Responses request is stateless and asks for reasoning only where it exists" {
+    let outline = Outline { model: "gpt-5.4", system: "s", tools: [], effort: "high", session: "k" }
+    let body = responses_request(outline, [], .Results { results: [ToolResult { id: "1", text: "a" }, ToolResult { id: "2", text: "b" }] })
+    assert body == "{\"model\":\"gpt-5.4\",\"stream\":true,\"store\":false,\"instructions\":\"s\",\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"high\"},\"prompt_cache_key\":\"k\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"1\",\"output\":\"a\"},{\"type\":\"function_call_output\",\"call_id\":\"2\",\"output\":\"b\"}]}"
+    assert !responses_request(Outline { model: "gpt-4.1", ..outline }, [], .Prompt { text: "x" }).contains("include")
+}
+
+test "a Responses answer can be cut off, filtered or fail" {
+    let ended: fn(str) -> Answer = { reason =>
+        replay(.Responses, ["{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"$reason\"}}}"])
+    }
+    assert ended("max_output_tokens").stop == Stop.Length
+    assert ended("content_filter").error == "The provider stopped the response: content_filter."
+    assert replay(.Responses, ["{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"down\"}}}"]).error == "down"
+    assert replay(.Responses, ["{\"type\":\"error\",\"message\":\"rate\"}"]).error == "rate"
+}
