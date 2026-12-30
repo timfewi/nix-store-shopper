@@ -2,7 +2,6 @@
 /result
 /result-*
 /secrets*.yaml
-/node_modules/
 .env
 .env.*
 *.pem
@@ -13,7 +12,6 @@
 *.enc.json
 .DS_Store
 /.fly/
-/.pi/
 /.cache/
 /.secrets/
 *.gguf
