@@ -63,10 +63,10 @@ test('real Pi uses the private socket for tools and text and bounds repeated cal
   const answer = run('read')
   assert.equal(answer.status, 0, answer.stderr)
   assert.match(answer.stdout, /\[read\] socket verified\n$/)
-  assert.match(answer.stderr, /"calls":2/)
+  assert.match(answer.stderr, /"modelCalls":2/)
   const loop = run('loop')
   assert.equal(loop.status, 1)
-  assert.match(loop.stderr, /"calls":4/)
+  assert.match(loop.stderr, /"modelCalls":4/)
   assert.match(loop.stderr, /model call limit/)
 })
 

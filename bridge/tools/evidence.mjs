@@ -54,8 +54,10 @@ export function inspect(unit, io = host) {
   }
   if (state.LoadState !== 'loaded') return report
   const fragment = path && io.fragment(path)
+  report.unitFile = fragment
   report.unitStore = storeRoot(fragment)
   if (report.unitStore) report.references = io.references(report.unitStore)
+  else if (fragment) report.relation = 'unit-outside-store'
   if (!/^[1-9][0-9]*$/.test(pid)) return report
   try {
     report.executable = io.executable(pid)

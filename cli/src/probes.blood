@@ -55,7 +55,7 @@ priv fn inspect(unit: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.E
     let root = store_root(fragment)
     let exe = std.sys.Fs.read_link("/proc/$pid/exe") ?? ""
     let live = store_root(exe)
-    let edge = "unknown"
+    let edge = if !fragment.is_empty() && root.is_empty() { "unit outside the store" } else { "unknown" }
     if !live.is_empty() && !root.is_empty() {
         let refs = command("nix-store", ["--query", "--references", root])
         if !refs.is_empty() {

@@ -15,12 +15,14 @@ priv struct Order {
 }
 
 /// A guest or kernel answer. `kind` is ready, ask, done or refused.
+/// `interrupted` tells a lost guest or an expired limit from a command that failed by itself.
 /// `patch` is Base64 because Git patches can hold text in any encoding.
 @derive(std.Json)
 priv struct Report {
     kind: str
     text: str = ""
     code: u64 = 0
+    interrupted: bool = false
     tree: str = ""
     patch: str = ""
     steps: u64 = 0

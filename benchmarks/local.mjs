@@ -24,8 +24,8 @@ async function trial() {
   const turns = stderr.split('\n').filter(line => line.startsWith('MEASURE '))
     .map(line => JSON.parse(line.slice(8)))
   const [, answer, followup] = stdout.trim().split('\n')
-  const ok = code === 0 && turns.length === 2 && turns.every(t => t.complete && !t.toolErrors)
-    && turns[0].tools.join(',') === 'read' && turns[1].tools.length === 0
+  const ok = code === 0 && turns.length === 2 && turns.every(t => t.modelCompleted && !t.toolFailures)
+    && turns[0].tools.join(',') === 'host/read' && turns[1].tools.length === 0
     && answer?.trim() === '[read] ' + version && followup?.trim() === '8'
   return { ok, readyMs, turns, wallMs: Math.round(performance.now() - started) }
 }

@@ -69,7 +69,7 @@ let
         let lines: Vec<str> = "a b".split(" ")
         if lines.is_empty() {
             save("lines", lines)?
-            let kept: Vec<str> = load("lines")?
+            let kept: Vec<str> = saved("lines")?
             let run = bash(read("x")?)?
             say(ask("''${run.code} ''${kept.len()}", run.text)?)?
         }
@@ -87,6 +87,10 @@ let
       root:x:0:
       shell:x:1000:
       nixbld:x:30000:nixbld1
+    '';
+    "/etc/hosts" = ''
+      127.0.0.1 localhost shopper
+      ::1 localhost
     '';
     "/etc/nix.conf" = ''
       experimental-features = nix-command flakes
@@ -141,7 +145,7 @@ pkgs.writeShellScriptBin "run-guest" ''
   binds=()
   while read -r path; do binds+=(--ro-bind "$path" "$path"); done < ${host}/store-paths
   scripts=()
-  for script in start.sh repl ask enter nixr cell rlm.blood; do scripts+=(--ro-bind "${../guest}/$script" "/boot/$script"); done
+  for script in start.sh repl ask enter nixr nix-call rlm.nix cell rlm.blood; do scripts+=(--ro-bind "${../guest}/$script" "/boot/$script"); done
   shares=()
   for name in store seed context inbox boot; do
     source=/$name

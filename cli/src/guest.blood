@@ -142,7 +142,7 @@ priv fn verify_tree(tree: str, order: Order) -> Report needs { std.sys.Process, 
     let output = read_output(CHECK_LOG, order.limit)?
     let status = match result.status { .Code { code } => code.to_u64(), .Signal { number } => 128 + number.to_u64(), .Unknown => 255 }
     let code = if result.timed_out { 124 } else { status }
-    Report { kind: "done", code, tree: tree.clone(), text: "$output\n[check exit $code · ${since(start)}]" }
+    Report { kind: "done", code, interrupted: result.timed_out, tree: tree.clone(), text: "$output\n[check exit $code · ${since(start)}]" }
 }
 
 priv fn control(mut shell: std.sys.IoChild, mut pending: std.bytes.Bytes, deadline: u64) -> Control needs { std.sys.Clock } fails { std.sys.IoError } {
@@ -205,7 +205,7 @@ priv fn execute(mut shell: std.sys.IoChild, mut pending: std.bytes.Bytes, number
     let exhausted = false
     shell.write_all("$path$nul${order.text}$nul") ?? ()
     loop {
-        let (code, note): (u64, str) = match control(mut shell, mut pending, deadline)? {
+        let (code, interrupted, note): (u64, bool, str) = match control(mut shell, mut pending, deadline)? {
             .Line { text } => {
                 let words = text.split(" ")
                 if words.len() == 2 && words[0] == "ask" && ask_id(words[1]) {
@@ -215,14 +215,14 @@ priv fn execute(mut shell: std.sys.IoChild, mut pending: std.bytes.Bytes, number
                 }
                 if words.len() != 3 || words[1] != path { continue }
                 let status = std.num.parse_u64(words[2]) ?? 255
-                if words[0] == "done" { (status, "") } else { (status, " · shell exited, variables and background jobs were reset") }
+                if words[0] == "done" { (status, false, "") } else { (status, false, " · shell exited, variables and background jobs were reset") }
             }
-            .Expired => (124, " · timed out, shell restarted. Use a larger limit or run it in the background")
-            .Closed => (255, " · shell was replaced and restarted")
+            .Expired => (124, true, " · timed out, shell restarted. Use a larger limit or run it in the background")
+            .Closed => (255, true, " · shell was replaced and restarted")
         }
         let output = read_output(path, order.limit) ?? ""
         let gap = if output.is_empty() || output.ends_with("\n") { "" } else { "\n" }
-        reply(Report { kind: "done", code, text: "$output$gap[exit $code · ${since(start)}$note]" })?
+        reply(Report { kind: "done", code, interrupted, text: "$output$gap[exit $code · ${since(start)}$note]" })?
         return note.is_empty()
     }
 }
@@ -249,7 +249,7 @@ priv fn serve(seed: str, mut number: u64) -> bool needs { std.sys.Process, std.s
             if !execute(mut shell, mut pending, number, order)? { return true }
         } else {
             reply(capture(seed, order) catch {
-                std.sys.IoError { path, .. } => Report { kind: "done", code: 125, text: "The snapshot failed at $path. Look for nested repositories, more than 8 MiB of changes or a full disk." }
+                std.sys.IoError { path, .. } => Report { kind: "done", code: 125, interrupted: true, text: "The snapshot failed at $path. Look for nested repositories, more than 8 MiB of changes or a full disk." }
             })?
         }
     }

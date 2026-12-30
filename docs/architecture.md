@@ -13,7 +13,7 @@ a model that skipped the work.
 | `bridge/` | Pi session, prompt, turn limits, tool events and per-turn measurements |
 | `bridge/providers/` | Scripted, local and hosted inference, including process lifetime for llama.cpp |
 | `bridge/tools/` | Selected-file permissions, service evidence, project memory, Rust MCP lock inspection and Fly.io queries |
-| `guest/` | Init, Bash loop, `ask` and `nixr` inside the shell guest |
+| `guest/` | Init, Bash loop, `ask`, Nix cells and Blood cells inside the guest |
 | `nix/` | Reproducible package, development dependencies, NixOS module, shell guest and disposable NixOS guest |
 | `skills/` | Declarative catalog and per-task guidance. A skill changes the prompt only. |
 | `tests/` | Offline integration checks and the host smoke test. Blood unit tests live beside the functions they cover. |
@@ -97,12 +97,27 @@ the model must not decide, namely budgets, deadlines and the accepted snapshot.
 
 A cell is the body of a `main` function in a Blood package that lives as long
 as the guest. Blood compiles it, so state between cells is explicit. Functions
-and types live in modules, values in typed JSON files. A new module replaces
-the old one only after the package compiled and all its tests passed. The
-bridge copies accepted modules to `/context/modules`, from where every new
-guest loads them. The model controls its shell and could fake this result.
-A module is therefore offered to the user only after the same tests passed in
-a fresh guest. The library is never written by the program.
+and types live in modules, values in typed JSON files. A new module is tested
+in a copy of the package and replaces the old one only after all tests passed.
+The bridge copies accepted modules to `/context/modules`. A new guest tests
+them again before its first cell and loads all or none. The model controls
+its shell and could fake a result. A module is therefore offered to the user
+only after the tests passed in a fresh guest. If they fail there, the bridge
+puts the previous version back. The program never writes to the library.
+
+`--blood` removes the `bash` tool, so every action is a cell. `--nix-rlm`
+offers a single `nix` tool instead. A Nix cell is evaluated like `let` with its
+bindings and an optional body, and the names are added to the scope of a
+persistent `nix repl`. Nix itself parses each cell, so the shell function
+`nixr` only locates the body. `bash`, `ask`, `read` and `write` use
+`builtins.exec`. Nix disables it by default because an expression could then
+run commands. In the guest the model may run any command anyway. Budgets,
+snapshots and checks are the same in all modes.
+
+Every tool declares where it runs. A guest session registers no host tool by
+default. Files listed on the command line, `--nix`, `--memory` and `--host` add
+one, and the ready line then names all tools outside the guest. `--shell --plain`
+leaves only Bash and a short prompt as the baseline for comparisons.
 
 The design follows [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent),
 which runs Python cells with the permissions of the user. Child agents with
@@ -183,9 +198,30 @@ pages across trials.
 | --- | --- |
 | `readyMs` | Spawn to the ready line, including server startup |
 | `firstTextMs` | Prompt submission to the first model text delta, excluding tool markers |
-| `ms` | Prompt submission through the complete turn including tools |
-| `wallMs` | Whole two-turn session including startup and shutdown |
+| `inferenceMs` | Sum of all model requests including sub-queries |
+| `verificationMs` | Final snapshot, check and module tests after the model finished |
+| `totalMs` | Prompt submission through the result that the user sees |
+| `wallMs` | Whole session including startup and shutdown |
 | `msPerSuccess` | Total wall time of all trials divided by verified successes, or null if none passed |
+
+Each turn reports its result after the final verification. `modelCompleted`
+only says that the model stopped normally. `callLimitReached` marks a turn that
+used up its model calls and `stopReason` names why the last response ended.
+`verificationPassed` says whether
+the final workspace passed the project check. It is null without a check, without
+edits and when the check could not finish. `verificationInterrupted` marks that last
+case, for example a lost check guest or an expired limit. `modulesAccepted` is the
+verdict on new Blood modules in a fresh guest. `patchExported` says whether the
+user received a patch and `exportFailed` that an accepted one could not be
+saved. An interrupted turn reports what it cost so far, without
+the request that was still running.
+
+Failures have different kinds. `toolFailures` counts calls that did not run to
+their end, such as refused steps, expired limits or a lost guest.
+`subQueryFailures` counts sub-queries without an answer, even when the command
+around them continued. `commandFailures` counts commands that ran and returned
+an error status. A command that worked without solving the task shows only in the verification.
+`tools` names each call with the place where it ran.
 
 The small benchmark detects regressions in a single workflow. To compare
 thread counts, alternate runs using the same model, prompts, tool set and

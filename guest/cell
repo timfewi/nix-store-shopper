@@ -1,47 +1,79 @@
 #!/bin/bash
 set -eu
 session=$HOME/session
-modules=/context/modules
+candidate=$HOME/candidate
+library=/context/modules
 main='pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed } {'
 
-in_session() { (cd "$session" && "$@") > "$build/log" 2>&1; }
+write_main() { { printf 'namespace session\n%s\n' "$main"; cat; printf '\n    0\n}\n'; } > "$1/src/main.blood"; }
 
-write_main() { { printf 'namespace session\n%s\n' "$main"; cat; printf '\n    0\n}\n'; } > "$session/src/main.blood"; }
+write_module() {
+  if [[ ! $2 =~ ^[a-z][a-z0-9_]*$ || $2 == main || $2 == rlm ]]; then
+    echo 'cell: use a lowercase module name other than main and rlm'
+    exit 64
+  fi
+  local body
+  body=$(grep -v '^namespace ' <<< "$3") || [[ $? == 1 ]] || exit 74
+  if ! printf 'namespace session\n%s\n' "$body" > "$1/$2.new" || ! mv "$1/$2.new" "$1/src/$2.blood"; then
+    echo "cell: could not write the module $2"
+    exit 74
+  fi
+}
+
+new_candidate() {
+  rm -rf "$candidate"
+  mkdir -p "$candidate/src"
+  printf 'Package {\n    name: "session"\n    version: "0.1.0"\n    toolchain: "0.0.26"\n    src: "src"\n    entry: "session.main"\n}\n' > "$candidate/package.blood"
+  cp "$(dirname "$0")/rlm.blood" "$candidate/src/"
+}
+
+test_candidate() {
+  write_main "$candidate" < /dev/null
+  (cd "$candidate" && blood --frozen check && blood --frozen test) > "$build/log" 2>&1
+}
+
+load_library() {
+  local module source
+  if [[ ! -d $library ]]; then return; fi
+  ls "$library" > /dev/null
+  for module in "$library"/*.blood; do
+    if [[ ! -e $module ]]; then continue; fi
+    source=$(cat "$module") || exit 66
+    write_module "$candidate" "$(basename "$module" .blood)" "$source"
+  done
+}
 
 create_session() {
-  mkdir -p "$session/src" "$session/vars"
   if [[ -n $SHOPPER_CELL_CACHE && ! -e $HOME/.cache/blood ]]; then
     mkdir -p "$HOME/.cache"
     cp -r --no-preserve=mode,ownership "$SHOPPER_CELL_CACHE" "$HOME/.cache/blood"
   fi
-  cp "$(dirname "$0")/rlm.blood" "$session/src/"
-  write_main < /dev/null
-  printf 'Package {\n    name: "session"\n    version: "0.1.0"\n    toolchain: "0.0.26"\n    src: "src"\n    entry: "session.main"\n}\n' > "$session/package.blood"
-  local module loaded=0
-  for module in "$modules"/*.blood; do
-    if [[ -e $module ]]; then add_module "$(basename "$module" .blood)" < "$module"; loaded=1; fi
-  done
-  if [[ $loaded == 1 && $1 != vet ]] && ! in_session blood --frozen check; then
-    cat "$build/log"
-    echo 'The modules from the library do not compile together and were left out.'
-    find "$session/src" -name '*.blood' ! -name main.blood ! -name rlm.blood -delete
+  new_candidate
+  load_library
+  if [[ $(ls "$candidate/src") != rlm.blood ]]; then
+    if test_candidate; then
+      new_candidate
+      load_library
+    else
+      cat "$build/log"
+      echo 'The stored modules do not pass together and were left out.'
+      new_candidate
+    fi
   fi
+  mkdir "$candidate/vars"
+  mv "$candidate" "$session"
 }
-
-add_module() { { printf 'namespace session\n'; grep -v '^namespace ' || true; } > "$session/src/$1.blood"; }
-
-test_session() { in_session blood --frozen check && in_session blood --frozen test; }
 
 exec 9> "$HOME/session.lock"
 flock 9
 build=$(mktemp -d /tmp/cell.XXXXXX)
 trap 'rm -rf "$build"' EXIT
-if [[ ! -e $session/package.blood ]]; then create_session "${1-}"; fi
 
 case ${1-} in
   run)
-    write_main
-    if ! in_session blood --frozen build --dev -o "$build/cell"; then
+    if [[ ! -e $session ]]; then create_session; fi
+    write_main "$session"
+    if ! (cd "$session" && blood --frozen build --dev -o "$build/cell") > "$build/log" 2>&1; then
       cat "$build/log"
       exit 65
     fi
@@ -49,25 +81,29 @@ case ${1-} in
     "$build/cell"
     ;;
   define)
-    name=${2-}
-    if [[ ! $name =~ ^[a-z][a-z0-9_]*$ || $name == main || $name == rlm ]]; then
-      echo 'define: use a lowercase module name other than main and rlm'
-      exit 64
-    fi
-    module=$session/src/$name.blood
-    if [[ -e $module ]]; then cp "$module" "$build/previous"; fi
-    add_module "$name"
-    write_main < /dev/null
-    if ! test_session; then
+    name=${2-} source=$(cat)
+    if [[ ! -e $session ]]; then create_session; fi
+    new_candidate
+    cp -f "$session/src/"*.blood "$candidate/src/"
+    write_module "$candidate" "$name" "$source"
+    if ! test_candidate; then
       cat "$build/log"
-      if [[ -e $build/previous ]]; then cp "$build/previous" "$module"; else rm "$module"; fi
       echo "The module $name was not accepted. The session keeps its previous state."
       exit 65
     fi
+    write_module "$session" "$name" "$source"
     tail -n 1 "$build/log"
     ;;
   vet)
-    if ! test_session; then
+    new_candidate
+    load_library
+    for name in "${@:2}"; do
+      if [[ ! -s $candidate/src/$name.blood ]]; then
+        echo "The module $name could not be loaded."
+        exit 66
+      fi
+    done
+    if ! test_candidate; then
       cat "$build/log"
       exit 65
     fi

@@ -10,7 +10,9 @@ let
   launcher = pkgs.writeShellScriptBin "shopper" ''
     set -e
     agent="${agent false}"
-    if [[ " $* " == *" --shell "* || " $* " == *" --blood "* ]]; then agent="${agent isx86_64}"; fi
+    case " $* " in
+      *" --shell "* | *" --blood "* | *" --nix-rlm "*) agent="${agent isx86_64}" ;;
+    esac
     package=$(nix --extra-experimental-features nix-command build --no-link --print-out-paths "$agent")
     exec "$package/bin/shopper" "$@"
   '';

@@ -27,9 +27,9 @@ test('two turns use Pi read tools and report separate usage without live credent
     const records = run.stderr.trim().split('\n').map(line => JSON.parse(line.slice('MEASURE '.length)))
     assert.equal(records.length, 2)
     for (const record of records) {
-      assert.equal(record.complete, true)
-      assert.equal(record.toolErrors, 0)
-      assert.deepEqual(record.tools, ['read'])
+      assert.equal(record.modelCompleted, true)
+      assert.equal(record.toolFailures, 0)
+      assert.deepEqual(record.tools, ['host/read'])
       assert.equal(record.baseline, flags.length > 0)
       assert.equal(record.estimatedUSD, null)
     }

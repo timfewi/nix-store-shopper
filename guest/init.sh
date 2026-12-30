@@ -28,7 +28,7 @@ chmod 0666 out/*
 chmod 1775 nix/store
 ln -s "$tools/bin" bin
 ln -s "$tools/bin/env" usr/bin/env
-cp /etc/passwd /etc/group /etc/environment etc/
+cp /etc/passwd /etc/group /etc/environment /etc/hosts etc/
 cp /etc/nix.conf etc/nix/
 mkdir -p home/shell
 chown shell:shell home/shell

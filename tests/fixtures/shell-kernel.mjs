@@ -9,7 +9,7 @@ const patch = tree => Buffer.from(tree === 'seed' ? '' : 'diff --git a/value b/v
 let tree = 'seed'
 let accepted = 'seed'
 let checks = 0
-let vets = 0
+let unlucky = true
 reply({ kind: 'ready', tree })
 for await (const line of createInterface({ input: process.stdin })) {
   const { op, text } = JSON.parse(line)
@@ -22,30 +22,31 @@ for await (const line of createInterface({ input: process.stdin })) {
     reply({ kind: 'done', text: existsSync(memory) ? readFileSync(memory, 'utf8') : 'none' })
   } else if (op === 'bash' && text === 'stop') {
     process.exit(1)
-  } else if (op === 'bash' && text.startsWith('cell ')) {
+  } else if (op === 'bash' && /^(cell|nixr) /.test(text)) {
     reply({ kind: 'done', code: text.includes('broken') ? 65 : 0, text })
   } else if (op === 'vet') {
     const modules = readdirSync(join(session, 'context/modules')).map(name => readFileSync(join(session, 'context/modules', name), 'utf8'))
-    vets++
-    const code = modules.some(source => source.includes('unlucky')) && vets % 2 ? 125 : modules.some(source => source.includes('faked')) ? 1 : 0
-    reply({ kind: 'done', code, text: 'vetted ' + modules.length })
+    const lost = unlucky && modules.some(source => source.includes('unlucky'))
+    if (lost) unlucky = false
+    const code = lost ? 125 : modules.some(source => source.includes('faked')) ? 1 : 0
+    reply({ kind: 'done', code, interrupted: lost, text: 'vetted ' + modules.length })
   } else if (op === 'bash') {
     tree = text
     reply({ kind: 'done' })
   } else if (op === 'check' || op === 'verify') {
     checks++
     if (tree === 'unlucky' && checks % 2) {
-      reply({ kind: 'done', code: 125, tree, text: 'no check guest' })
+      reply({ kind: 'done', code: 125, interrupted: true, tree, text: 'no check guest' })
       continue
     }
     if (tree.startsWith('moving')) tree = tree.slice(7) || 'moved'
-    const passed = tree.startsWith(check) || tree === 'unlucky'
+    const passed = (tree.startsWith(check) || tree === 'unlucky') && !(tree.endsWith('flaky') && checks % 2 === 0)
     if (passed) accepted = tree
     reply({ kind: 'done', code: passed ? 0 : 1, tree, patch: patch(tree), text: 'check run ' + checks })
   } else {
     if (op === 'restore') tree = accepted
     if (tree === 'unreadable') {
-      reply({ kind: 'done', code: 125, text: 'snapshot failed' })
+      reply({ kind: 'done', code: 125, interrupted: true, text: 'snapshot failed' })
       continue
     }
     reply({ kind: 'done', tree, patch: patch(tree) })

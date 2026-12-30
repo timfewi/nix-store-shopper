@@ -37,8 +37,8 @@ pub fn save<T: std.Json>(name: str, value: T) needs { std.sys.Fs, std.sys.Env } 
     std.sys.write_text(variable(name)?, std.json.encode(value))?
 }
 
-/// Load a value that an earlier cell saved, for example `let hits: Vec<Hit> = load("hits")?`.
-pub fn load<T: std.Json>(name: str) -> T needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+/// Return a value that an earlier cell saved, for example `let hits: Vec<Hit> = saved("hits")?`.
+pub fn saved<T: std.Json>(name: str) -> T needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     std.json.decode<T>(read(variable(name)?)?) ?? fail std.sys.io(.Invalid, "$name has another type")
 }
 

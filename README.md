@@ -53,28 +53,65 @@ Try it without a model. The offline provider runs each message as a command.
 
 ```sh
 nix run .#with-guest -- chat offline --shell
+nix run .#with-guest -- chat local --nix-rlm
 nix run .#with-guest -- chat local --blood
 nix run .#with-guest -- chat local --shell --check 'cd cli && blood --frozen test'
 ```
+
+| Mode        | The model acts through       | State between steps                  |
+| ----------- | ---------------------------- | ------------------------------------ |
+| `--shell`   | Bash, Blood cells and `nixr` | Shell variables, files, saved values |
+| `--nix-rlm` | A persistent Nix REPL        | Every name                           |
+| `--blood`   | Compiled Blood cells         | Saved values and tested modules      |
 
 The `with-guest` package adds about 4 GiB for Clang, QEMU and nixpkgs. The
 default package omits it. In a checkout run `just guest` once and then
 `build/shopper chat local --shell`.
 
-| In the guest | Purpose |
-| --- | --- |
-| `/work`, `/seed` | Editable copy of the project and the read-only original |
-| `/context` | Startup budget, the skills enabled in the catalog, accepted modules and project memory with `--memory` |
-| `/out/N` | Output of the last 32 commands, up to 8 MiB each |
-| `ask "QUESTION" < FILE` | One question about one text to a fresh model context without tools |
-| `nixr EXPRESSION` | Persistent Nix REPL with the pinned nixpkgs loaded |
-| `blood run FILE.blood` | Typed scripts for repeated or exact computation |
+`--effort low|medium|high|xhigh|max` sets the thinking effort of a chat with
+or without a guest. Without it Pi's default for the model applies.
+
+| In the guest            | Purpose                                                                                                |
+| ----------------------- | ------------------------------------------------------------------------------------------------------ |
+| `/work`, `/seed`        | Editable copy of the project and the read-only original                                                |
+| `/context`              | Startup budget, the skills enabled in the catalog, accepted modules and project memory with `--memory` |
+| `/out/N`                | Output of the last 32 commands, up to 8 MiB each                                                       |
+| `ask "QUESTION" < FILE` | One question about one text to a fresh model context without tools                                     |
+| `nixr CELL`             | Persistent Nix REPL with the pinned nixpkgs loaded                                                     |
+| `blood run FILE.blood`  | Typed scripts for repeated or exact computation                                                        |
+
+### Nix cells
+
+With `--nix-rlm` the model has one language, a persistent Nix REPL. A cell
+holds bindings and an optional expression at the end. All names stay
+available, without a compile step.
+
+```nix
+lines = lib.splitString "\n" (read "/work/app.log");
+errors = builtins.filter (lib.hasInfix "error") lines;
+map (ask "What is the likely cause?") (lib.take 3 errors)
+```
+
+`read PATH`, `write PATH TEXT`, `ask QUESTION TEXT` and `bash COMMAND` act on
+the guest. `bash` returns `{ code, text }` and `slices LINES TEXT` cuts a long
+text. Bindings see each other as in `let`, so `x = f x` is an infinite
+recursion. They run once and in order, unlike in plain Nix, where an unused
+`write` would never run. A binding that an earlier one uses runs at that point.
+A cell with a syntax error does not run at all.
+An error in a binding stops the cell and leaves no new names. An earlier binding
+that catches it with `tryEval` still finishes, and the cell stops where the
+failed binding stands. An error in the final expression keeps the names,
+because their work is done. Elements of lists and
+sets stay lazy. Names that start with `_` belong to the REPL. REPL commands
+such as `:a` and `:l` are refused, because they would add names outside this order.
+The names are lost when a cell exceeds its time limit, after a rollback and at
+the end of the chat. Use `bash "rg ..."` for large files, because Nix splits
+text far more slowly.
 
 ### Blood cells
 
-With `--blood` instead of `--shell`, cells are the only way to act. The model
-has no `bash` tool and calls `bash("COMMAND")?` inside a cell. This follows
-Prime Agent, with compiled Blood in a virtual machine in place of Python.
+With `--blood`, compiled cells are the only way to act. The model calls
+`bash("COMMAND")?` inside a cell.
 
 The `blood` tool runs statements as one cell and `define` keeps a module of
 functions, types and tests for later cells.
@@ -86,7 +123,7 @@ save("found", found)?
 say(ask("What is the common cause?", found[0].text)?)?
 ```
 
-`say`, `read`, `bash`, `ask`, `save` and `load` are part of every cell. A saved
+`say`, `read`, `bash`, `ask`, `save` and `saved` are part of every cell. A saved
 value keeps its type. A module is accepted only if the whole session compiles
 and all tests pass. Otherwise the previous version stays. A new cell takes
 about 0.7 seconds, the first one in a new guest about four.
@@ -105,13 +142,17 @@ becomes a patch. A turn with new edits ends with a `git apply`
 command. Without `--check` the patch is labelled `unchecked`. The model
 can edit test files too, so review the patch before applying it.
 
+A guest session has no tools on the host. `--host` adds the read-only
+`service_snapshot`, and files listed on the command line are read on the host.
+The ready line names every tool outside the guest.
+
 The guest receives all tracked files of the current Git checkout with
 their uncommitted edits. Untracked files are left out and counted at
 startup. Use `git add --intent-to-add` to include one. A hosted model can
 read everything in the guest. Each user turn allows 32 commands and 16
 sub-queries. Sub-queries use the same provider and appear in the usage.
 A guest uses half of the free memory up to 4 GiB, and a check briefly runs
-a second one. `--shell` and `--blood` cannot be combined with `--edit` or `--fly`.
+a second one. The guest modes cannot be combined with each other, `--edit` or `--fly`.
 
 ## Local inference
 
@@ -133,7 +174,7 @@ The pinned llama.cpp runs once per session on a private Unix socket.
 The local provider uses no cloud model key and has no automatic fallback.
 Optional tools such as `--fly` can still contact external services. Local
 chat runs on the current system and has the same file permissions as
-other chat modes. With `--shell` its commands run in the guest. The
+other chat modes. In a guest mode its commands run in the guest. The
 separate NixOS guest of `just vm` runs the scripted provider.
 
 Use `SHOPPER_THREADS` to tune CPU usage. The default is six threads or
@@ -170,14 +211,13 @@ skills enter the model prompt. Repeat `--skill NAME` to combine them.
 the name in the catalog. The installed package uses its bundled catalog.
 Rebuild after editing. No home-directory skill search is performed.
 
-| Guidance | Capabilities |
-| --- | --- |
-| `linux-engineer`, `process-debugging`, `nix-native` | Linux evidence, process diagnosis and Nix build reasoning |
-| `blood`, `sangulum-build`, `sangulum-engine` | Blood development, affected targets and workspace forks |
-| `computer-use` | Interaction planning only. No desktop driver is installed. |
-| `ichnora-memory` | Add `--memory` to enable service history for the current worktree. |
-| `nixos-mcp-rust` | Add `--nix` to enable `nix_inputs` for the current flake.lock. |
-| `rlm` | Large inputs with slices, sub-queries and snapshots. Add `--shell` for the tools. |
+| Guidance                                            | Capabilities                                                                                                |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `linux-engineer`, `process-debugging`, `nix-native` | Linux evidence, process diagnosis and Nix build reasoning                                                   |
+| `blood`, `sangulum-build`, `sangulum-engine`        | Blood development, affected targets and workspace forks                                                     |
+| `ichnora-memory`                                    | Add `--memory` to enable service history for the current worktree.                                          |
+| `nixos-mcp-rust`                                    | Add `--nix` to enable `nix_inputs` for the current flake.lock.                                              |
+| `rlm`                                               | Large inputs with slices, sub-queries and snapshots. Add `--shell`, `--nix-rlm` or `--blood` for the tools. |
 
 Selecting guidance never enables tools. A cloud model can receive selected
 tool results, including lockfile metadata or retrieved memory. Check the
@@ -192,12 +232,12 @@ memory requires an independently installed compatible client.
 
 ## Platforms
 
-| Platform | Capabilities | Verification |
-| --- | --- | --- |
-| NixOS on x86-64 | Chat, Linux probes, service and store inspection, guest shell, KVM guest | Built and tested |
-| Other x86-64 Linux | Chat and local probes, systemd and Nix when available | Native CLI smoke-tested on Ubuntu |
-| ARM64 Linux | Same flake package and development shell | Evaluated only |
-| Apple Silicon macOS | Chat, files, basic platform and interface queries, Fly.io CLI | Evaluated only |
+| Platform            | Capabilities                                                             | Verification                      |
+| ------------------- | ------------------------------------------------------------------------ | --------------------------------- |
+| NixOS on x86-64     | Chat, Linux probes, service and store inspection, guest shell, KVM guest | Built and tested                  |
+| Other x86-64 Linux  | Chat and local probes, systemd and Nix when available                    | Native CLI smoke-tested on Ubuntu |
+| ARM64 Linux         | Same flake package and development shell                                 | Evaluated only                    |
+| Apple Silicon macOS | Chat, files, basic platform and interface queries, Fly.io CLI            | Evaluated only                    |
 
 The build uses Blood 0.0.26. Its x86-64 release targets x86-64-v3.
 Use macOS 15 or newer on Apple Silicon. Linux pressure, systemd and GPU
@@ -218,17 +258,17 @@ project tools, including Blood, Clang, Node, llama.cpp, SecretSpec, mcp-nixos an
 `flyctl`. No npm install is required. The Pi SDK uses the layout of the
 pinned nixpkgs package.
 
-| Command | Result |
-| --- | --- |
-| `nix build` | Packaged CLI with the Pi bridge |
-| `just local cli/package.blood` | Interactive local model session |
-| `just bench-local` | Three local sessions with checked answers and tool calls |
-| `nix flake check` | Build and smoke-test the local target |
-| `nix-build nix/package.nix --arg withPi false` | Native probes without the JavaScript bridge |
-| `just shell-test` | Check the guest shell with real virtual machines |
-| `just sangulum CHECKOUT` | Build and test the Blood program with [Sangulum Build](https://github.com/timfewi/sangulum.build) |
-| `just vm-test` | Boot the isolated guest and check two offline sessions |
-| `just vm` | Open the guest on the terminal |
+| Command                                        | Result                                                                                            |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `nix build`                                    | Packaged CLI with the Pi bridge                                                                   |
+| `just local cli/package.blood`                 | Interactive local model session                                                                   |
+| `just bench-local`                             | Three local sessions with checked answers and tool calls                                          |
+| `nix flake check`                              | Build and smoke-test the local target                                                             |
+| `nix-build nix/package.nix --arg withPi false` | Native probes without the JavaScript bridge                                                       |
+| `just shell-test`                              | Check the guest shell with real virtual machines                                                  |
+| `just sangulum CHECKOUT`                       | Build and test the Blood program with [Sangulum Build](https://github.com/timfewi/sangulum.build) |
+| `just vm-test`                                 | Boot the isolated guest and check two offline sessions                                            |
+| `just vm`                                      | Open the guest on the terminal                                                                    |
 
 `just sangulum` needs a checkout of Sangulum Build after `just build` there.
 It compiles in separate workspaces that contain only the files declared in
@@ -343,8 +383,10 @@ just sonnet cli/src/budget.blood
 ```
 
 The baseline omits the startup budget and service tool. The second variant
-adds both. Lines prefixed with `MEASURE` on stderr record calls, tools,
-elapsed time, token categories, tool errors and estimated USD per turn.
+adds both. Lines prefixed with `MEASURE` on stderr record calls, tools with
+their place, times, token categories, failures, the verification result and
+estimated USD per turn. The
+[architecture guide](docs/architecture.md#how-to-measure-speed) defines each value.
 Check estimates against billing. Offline counts are synthetic. Include
 failed attempts in total cost and score results with held-out checks.
 Report pass rate and cost per verified success. Alternate trial order and

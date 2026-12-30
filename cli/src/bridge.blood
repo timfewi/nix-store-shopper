@@ -28,7 +28,7 @@ priv fn bridge(args: Vec<str>) -> std.sys.Command needs { std.sys.Process, std.s
         }
     }
     let env = child_environment(keys)
-    if args.contains("--shell") || args.contains("--blood") { env.push("SHOPPER_KERNEL=${std.sys.Process.self_path()?}") }
+    if args.contains("--shell") || args.contains("--blood") || args.contains("--nix-rlm") { env.push("SHOPPER_KERNEL=${std.sys.Process.self_path()?}") }
     cmd.env = .Some(move env)
     std.sys.arg(mut cmd, "$lib/agent.mjs")
     for arg in args { std.sys.arg(mut cmd, arg) }

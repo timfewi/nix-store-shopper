@@ -41,7 +41,10 @@ test('inaccessible, inactive and absent processes give no verdict', () => {
 
 test('a fragment outside the Nix store skips store queries', () => {
   const plain = { ...host, fragment: path => path, references: assert.fail }
-  assert.equal(inspect(unit, plain).relation, 'unknown')
+  const report = inspect(unit, plain)
+  assert.equal(report.relation, 'unit-outside-store')
+  assert.equal(report.unitFile, state.FragmentPath)
+  assert.equal(report.unitStore, null)
 })
 
 test('discard mixed observations across service restarts', () => {

@@ -18,9 +18,15 @@ priv fn parent() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     fail std.sys.io(.NotFound, "parent process")
 }
 
-priv fn discard(session: str) needs { std.sys.Fs } {
-    if (std.path.file_name(session) ?? "").starts_with("session-") { std.sys.Fs.remove_tree(session) ?? () }
+/// The bridge names itself as the owner of the session directory that it prepared for this kernel.
+priv fn require_owner(session: str, parent: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let owner = std.sys.Fs.read_text("$session/owner") ?? ""
+    let parts = session.split("/")
+    let named = parts[parts.len() - 1].starts_with("session-")
+    if !named || owner.is_empty() || !parent.ends_with("\t$owner") { fail std.sys.io(.Denied, session) }
 }
+
+priv fn discard(session: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(session) ?? () }
 
 /// Half of the headroom up to 4 GiB. QEMU's microvm machine never boots with exactly 2048 MiB.
 priv fn guest_memory(mib: u64) -> u64 {
@@ -117,25 +123,35 @@ priv fn rebuild(mut vm: std.sys.IoChild, place: Place, patch: str) -> str needs 
     report.tree
 }
 
+/// The live guest may add files to its patch that an ignore rule hides from the tree.
+/// Only a patch that the fresh guest writes identically counts.
+priv fn reproduces(claimed: Report, fresh: Report) -> bool { claimed.tree == fresh.tree && claimed.patch == fresh.patch }
+
+/// A result for other bytes than the snapshot is no result, whatever the check returned.
+priv fn verdict(state: Report, tree: str, report: Report) -> Report {
+    let differs = !report.interrupted && (tree != state.tree || !reproduces(state, report))
+    let code = if differs { 125 } else { report.code }
+    let text = if differs { "The patch does not reproduce the snapshot." } else { report.text.clone() }
+    let interrupted = report.interrupted || differs
+    Report { kind: "done", code, interrupted, text, tree: state.tree.clone(), patch: state.patch.clone() }
+}
+
 /// Run the check in a guest that the model never touched.
 priv fn verify(main: Place, mut ledger: Ledger, state: Report, order: Order) -> Report needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let place = Place { dir: "${main.session}/check", ..main.clone() }
     let vm = start_guest(place)?
     defer std.sys.IoChild.abort(move vm)
     let tree = rebuild(mut vm, place, state.patch)?
-    let lost = Report { kind: "done", code: 125, text: "The check stopped its guest or exceeded the time limit." }
+    let lost = Report { kind: "done", code: 125, interrupted: true, text: "The check stopped its guest or exceeded the time limit." }
     let report = drive(mut vm, place, mut ledger, order)? ?? lost
-    let same = tree == state.tree && report.tree == state.tree
-    let code = if report.code == 0 && !same { 125 } else { report.code }
-    let text = if same || report.code != 0 { report.text.clone() } else { "The patch does not reproduce the snapshot." }
-    Report { kind: "done", code, text, tree: state.tree.clone(), patch: state.patch.clone() }
+    verdict(state, tree, report)
 }
 
 /// Report a check guest that fails to start like any other failed check.
 priv fn attempt(place: Place, mut ledger: Ledger, state: Report, order: Order) -> Report needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     verify(place, mut ledger, state, order) catch {
         std.sys.IoError { path, .. } => Report {
-            kind: "done", code: 125, tree: state.tree.clone(), text: "The check guest failed at $path.",
+            kind: "done", code: 125, interrupted: true, tree: state.tree.clone(), text: "The check guest failed at $path.",
         }
     }
 }
@@ -175,14 +191,14 @@ priv fn session_with(mut vm: std.sys.IoChild, place: Place, mut ledger: Ledger, 
             judge(mut vm, place, mut ledger, Order { op: "check", text: check.clone(), ..order.clone() })?
         } else if order.op == "vet" {
             let state = Report { kind: "done", tree: ledger.accepted.clone(), patch: patch.clone() }
-            .Some(attempt(place, mut ledger, state, Order { op: "check", text: "cell vet", ..order.clone() }))
+            .Some(attempt(place, mut ledger, state, Order { op: "check", text: "cell vet ${order.text}", ..order.clone() }))
         } else {
             drive(mut vm, place, mut ledger, order)?
         }
         let .Some(report) = result else {
             let _ = advance(mut ledger, .Lost)
             let text = "The guest stopped and was replaced. The workspace is back at the last accepted snapshot."
-            return .Some(Report { kind: "done", code: 125, text, tree: ledger.accepted.clone(), patch: patch.clone() })
+            return .Some(Report { kind: "done", code: 125, interrupted: true, text, tree: ledger.accepted.clone(), patch: patch.clone() })
         }
         let passed = report.code == 0
         let finished: Event = if checking { .Verdict { tree: report.tree.clone(), passed } } else { .Done }
@@ -214,6 +230,7 @@ priv fn kernel(session: str, check: str) -> u8 needs { std.sys.Process, std.sys.
     let ledger = Ledger { phase: .Idle, steps: 0, asks: 0, accepted: "" }
     let patch = ""
     let place = Place { session: session.clone(), dir: "$session/main", parent: parent()? }
+    require_owner(session, place.parent)?
     defer discard(session)
     let pending = Report { kind: "ready" }
     let attempts: u64 = 0
@@ -232,6 +249,25 @@ priv fn kernel(session: str, check: str) -> u8 needs { std.sys.Process, std.sys.
         let .Some(next) = session_with(mut vm, place, mut ledger, mut patch, check)? else { return 0 }
         pending = next
     }
+}
+
+test "a patch with more than the checked tree is rejected" {
+    let checked = Report { kind: "done", tree: "t", patch: "p" }
+    assert reproduces(checked, checked)
+    assert !reproduces(Report { patch: "p and an ignored file", ..checked.clone() }, checked)
+    assert !reproduces(Report { tree: "other", ..checked.clone() }, checked)
+}
+
+test "a failed check of other bytes is an interruption and no verdict" {
+    let state = Report { kind: "done", tree: "t", patch: "p" }
+    let failed = Report { code: 1, text: "failed", ..state.clone() }
+    assert verdict(state, "t", failed).code == 1
+    assert !verdict(state, "t", failed).interrupted
+    let other = verdict(state, "t", Report { patch: "q", ..failed.clone() })
+    assert other.code == 125 && other.interrupted
+    assert verdict(state, "other", failed).interrupted
+    let stopped = Report { kind: "done", code: 124, interrupted: true }
+    assert verdict(state, "t", stopped).code == 124
 }
 
 test "the guest gets half of the headroom and never the size that QEMU cannot boot" {
