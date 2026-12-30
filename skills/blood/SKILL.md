@@ -1,6 +1,6 @@
 ---
 name: blood
-description: Write and debug Blood packages, effects, ownership, tests, native builds and reusable Shopper cells.
+description: Write and debug Blood packages, effects, ownership, tests and native builds.
 ---
 
 ## Locate the package

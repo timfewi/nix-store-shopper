@@ -95,3 +95,36 @@ test "the kernel keeps its text over a new shell and starts again after a time l
         assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":1}")?.code == 1
     }
 }
+
+@tag("vm") @timeout(ms: 240000)
+test "the examples of the rlm-blood skill give the results that it names" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let guide = std.sys.Fs.read_text("${std.path.parent(m.bench.program) ?? "."}/lib/skills/rlm-blood/SKILL.md")?
+        let _ = shell(mut m, "printf '✓\\nERR disk\\nok\\n' > app.log")?
+        assert rlm_call(mut m, "load", "/work/app.log")?.text.starts_with("Loaded 16 bytes in 3 lines.")
+        let parts = guide.split("```blood\n")
+        assert parts.len() == 5
+        let results: Vec<(u64, str)> = [(1, "4"), (2, "12"), (3, "1")]
+        for (at, result) in results {
+            let cell = parts[at].split("\n```")[0].clone()
+            assert rlm_call(mut m, "execute", object([("code", quote(cell))]))?.text.starts_with("$result\n[exit 0")
+        }
+        let second = parts[4].split("\n```")[0].clone()
+        for (last, result) in [("3", "1"), ("4", "0")] {
+            let cell = second.replace("999999", last)
+            assert rlm_call(mut m, "execute", object([("code", quote(cell))]))?.text.starts_with("$result\n[exit 0")
+        }
+        let _ = shell(mut m, "printf 'aaa\\nERR x\\n' > short")?
+        assert rlm_call(mut m, "load", "short")?.code == 0
+        for cell in [parts[3].split("\n```")[0].clone(), second.replace("999999", "3")] {
+            assert rlm_call(mut m, "execute", object([("code", quote(cell))]))?.text.starts_with("0\n[exit 0")
+        }
+        let _ = shell(mut m, "{ yes '' | head -c 1000000; printf 'ERR disk\\n'; } > long")?
+        assert rlm_call(mut m, "load", "long")?.code == 0
+        assert rlm_call(mut m, "execute", object([("code", quote(second))]))?.text.starts_with("1\n[exit 0")
+        let script = guide.split("```sh\n")[1].split("\n```")[0].clone()
+        assert shell(mut m, script)?.text.starts_with("load 16\nfind 4\nend 12\nquote ERR disk\nlines 3\n[exit 0")
+    }
+}

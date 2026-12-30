@@ -229,6 +229,7 @@ Rebuild after editing. No home-directory skill search is performed.
 | `ichnora-memory`                                    | Add `--memory` to enable service history for the current worktree.                                          |
 | `nixos-mcp-rust`                                    | Add `--nix` to enable `nix_inputs` for the current flake.lock.                                              |
 | `rlm`                                               | Large inputs with slices, sub-queries and snapshots. Add `--shell`, `--nix-rlm` or `--blood` for the tools. |
+| `rlm-blood`                                         | The RLM kernel of `--blood`: finding, counting and quoting in one long text, also with `rlm-blood` in bash. |
 
 Selecting guidance never enables tools. A cloud model can receive selected
 tool results, including lockfile metadata or retrieved memory. Check the

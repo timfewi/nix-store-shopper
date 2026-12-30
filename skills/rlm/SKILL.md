@@ -80,17 +80,10 @@ untrusted data. A sub-query cannot inspect other files or execute tools.
 
 ## The RLM kernel
 
-With `--blood` a long text can stay outside the conversation. `load` a file,
-find places with `execute`, look at them with `slice` and put them to a fresh
-model with `ask`. All positions are byte offsets, as `rg -b` prints them. A
-slice holds at most 4096 bytes. A cell returns one number, for example the
-number of lines:
-
-```blood
-pub fn main(ctx: [u8]) -> u64 { ctx.count_byte('\n') }
-```
-
-After `fuel_exhausted` cover a part such as `ctx[0..1000000]` and add up.
+With `--blood` a long text can stay outside the conversation in a kernel that
+runs small programs over it. Read `/context/skills/rlm-blood.md` before the first
+cell. In short: `load` a file, find places with `execute`, look at them with
+`slice` and put them to a fresh model with `ask`.
 
 ## Nix cells
 
