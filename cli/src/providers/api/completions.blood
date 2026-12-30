@@ -1,0 +1,364 @@
+/// The Chat Completions API, spoken by OpenRouter, opencode, llama.cpp, vLLM, Ollama and many others.
+namespace nix_store_shopper
+
+/// OpenRouter passes cache marks on to Anthropic models. Other providers cache on their own.
+priv fn marks(outline: Outline) -> bool { outline.provider == "openrouter" && outline.model.starts_with("anthropic/") }
+
+priv fn completions_message(role: str, id: str, text: str, cached: bool) -> str {
+    object([
+        ("role", quote(role)), ("tool_call_id", if id.is_empty() { "" } else { quote(id) }),
+        ("content", if cached { array([text_block(text, true)]) } else { quote(text) }),
+    ])
+}
+
+priv fn completions_input(input: Input, cached: bool) -> str {
+    match input {
+        .Prompt { text } => completions_message("user", "", text, cached)
+        .Results { results } => {
+            let items: Vec<str> = []
+            for i in 0..results.len() {
+                let text = if results[i].text.is_empty() { "(no output)" } else { results[i].text.clone() }
+                items.push(completions_message("tool", results[i].id, text, cached && i + 1 == results.len()))
+            }
+            std.text.join(items, ",")
+        }
+    }
+}
+
+priv fn completions_tool(tool: Tool) -> str {
+    object([("type", quote("function")), ("function", object([
+        ("name", quote(tool.name)), ("description", quote(tool.about)), ("parameters", tool.schema.clone()),
+    ]))])
+}
+
+/// A local model gets a small response limit and no randomness, so its answers stay comparable.
+priv fn completions_request(outline: Outline, history: Vec<str>, input: Input) -> str {
+    let cached = marks(outline)
+    let turns: Vec<str> = [completions_message("system", "", outline.system, cached)]
+    for turn in history { turns.push(turn.clone()) }
+    turns.push(completions_input(input, cached))
+    let effort = if outline.effort.is_empty() { "" } else { quote(outline.effort) }
+    let routed = outline.provider == "openrouter" && !effort.is_empty()
+    object([
+        ("model", quote(outline.model)),
+        ("stream", "true"),
+        ("stream_options", "{\"include_usage\":true}"),
+        ("temperature", if outline.provider == "local" { "0" } else { "" }),
+        ("max_tokens", if outline.limit == 0 { "" } else { "${outline.limit}" }),
+        ("reasoning", if routed { object([("effort", effort.clone())]) } else { "" }),
+        ("reasoning_effort", if routed { "" } else { effort }),
+        ("tools", tool_list(outline, completions_tool)),
+        ("messages", array(turns)),
+    ])
+}
+
+/// The reasoning detail that a part goes on with. Not every router sends an index or repeats the ID, and some send the
+/// ID late.
+/// A part without an index belongs to the last detail until its signature came. With a new ID it starts a detail,
+/// unless it only completes one that has no ID yet.
+priv fn detail_place(draft: Draft, kind: str, node: std.json.DocNode) -> Option<u64> {
+    let id = text_at(node, ["id"])
+    let indexed = node.get("index").is_some()
+    let completes = indexed || (text_at(node, ["text"]).is_empty() && text_at(node, ["summary"]).is_empty())
+    for back in 0..draft.details.len() {
+        let at = draft.details.len() - 1 - back
+        let known = draft.details[at]
+        let same = if indexed { known.place == count_at(node, ["index"]) } else { back == 0 && known.seal.is_empty() }
+        if same && known.kind == kind && (id.is_empty() || id == known.id || (completes && known.id.is_empty())) { return .Some(at) }
+    }
+    .None
+}
+
+/// Parts of the same reasoning detail belong together. Encrypted parts stay as they are.
+priv fn completions_detail(mut draft: Draft, node: std.json.DocNode) {
+    let kind = text_at(node, ["type"])
+    let field = if kind == "reasoning.text" { "text" } else if kind == "reasoning.summary" { "summary" } else { "" }
+    let id = text_at(node, ["id"])
+    if !field.is_empty() && detail_place(draft, kind, node) is .Some(at) {
+        if draft.details[at].id.is_empty() { draft.details[at].id = id }
+        draft.details[at].text.push(text_at(node, [field]))
+        draft.details[at].seal.push(text_at(node, ["signature"]))
+        return
+    }
+    draft.details.push(Piece {
+        place: count_at(node, ["index"]), kind, id, name: field.clone(), text: text_at(node, [field]), seal: text_at(node, ["signature"]), raw: node.encode(),
+    })
+}
+
+/// Put the collected text and signature back into the first part, which carries the other members.
+priv fn completions_detail_json(piece: Piece) -> str {
+    if piece.name.is_empty() { return piece.raw.clone() }
+    let doc = std.json.Doc.parse(piece.raw) ?? return piece.raw.clone()
+    let members: Vec<(str, str)> = []
+    for name in ["type", "format", "index"] { members.push((name.clone(), raw_at(doc.root(), [name.clone()]))) }
+    members.push(("id", if piece.id.is_empty() { "" } else { quote(piece.id) }))
+    members.push((piece.name.clone(), quote(piece.text)))
+    members.push(("signature", if piece.seal.is_empty() { "" } else { quote(piece.seal) }))
+    object(members)
+}
+
+priv fn completions_usage(mut draft: Draft, usage: std.json.DocNode) {
+    if !usage.is_object() { return }
+    draft.usage.cached = count_at(usage, ["prompt_tokens_details", "cached_tokens"])
+    draft.usage.stored = count_at(usage, ["prompt_tokens_details", "cache_write_tokens"])
+    draft.usage.input = std.u64.saturating_sub(count_at(usage, ["prompt_tokens"]), draft.usage.cached + draft.usage.stored)
+    draft.usage.output = count_at(usage, ["completion_tokens"])
+    if usage.get("cost") is .Some(cost) { draft.usage.usd = cost.as_f64() }
+}
+
+/// The position of the call that a part belongs to. Some servers count from one, others send no index and a new ID instead.
+priv fn call_place(draft: Draft, call: std.json.DocNode) -> Option<u64> {
+    let index = raw_at(call, ["index"])
+    if !index.is_empty() { return .Some(std.num.parse_u64(index) ?? return .None) }
+    if draft.pieces.is_empty() { return .Some(0) }
+    let last = draft.pieces[draft.pieces.len() - 1]
+    let id = text_at(call, ["id"])
+    .Some(if id.is_empty() || id == last.id { last.place } else { std.u64.saturating_add(last.place, 1) })
+}
+
+priv fn extend_call(mut piece: Piece, call: std.json.DocNode, name: str, text: str) {
+    if piece.raw.is_empty() { piece.raw = raw_at(call, ["extra_content"]) }
+    piece.name.push(name)
+    piece.text.push(text)
+}
+
+/// Servers that give all calls the same index start each one with its own ID and name.
+/// Gemini signs a call in `extra_content` and refuses the next request without it.
+priv fn completions_call(mut draft: Draft, call: std.json.DocNode) {
+    expect_shape(mut draft, call, ["function"], "{")
+    let id = part_at(mut draft, call, ["id"])
+    let name = part_at(mut draft, call, ["function", "name"])
+    let text = part_at(mut draft, call, ["function", "arguments"])
+    let .Some(place) = call_place(draft, call) else {
+        draft.partial = true
+        return
+    }
+    for i in 0..draft.pieces.len() {
+        if !id.is_empty() && draft.pieces[i].id == id && (raw_at(call, ["index"]).is_empty() || draft.pieces[i].place == place) {
+            extend_call(mut draft.pieces[i], call, name, text)
+            return
+        }
+    }
+    let at: u64 = 0
+    while at < draft.pieces.len() && draft.pieces[at].place <= place { at += 1 }
+    let known = at > 0 && draft.pieces[at - 1].place == place
+    let another = known && !name.is_empty() && !id.is_empty() && !draft.pieces[at - 1].id.is_empty() && draft.pieces[at - 1].id != id
+    if known && !another { at -= 1 } else { draft.pieces.insert(at, Piece { place }) ?? () }
+    if draft.pieces[at].id.is_empty() { draft.pieces[at].id = id }
+    extend_call(mut draft.pieces[at], call, name, text)
+}
+
+priv fn completions_delta(mut draft: Draft, delta: std.json.DocNode) -> str {
+    for channel in ["reasoning_content", "reasoning", "reasoning_text"] {
+        let thought = text_at(delta, [channel.clone()])
+        if thought.is_empty() { continue }
+        draft.channel = channel.clone()
+        draft.thought.push(thought)
+        break
+    }
+    if delta.get("reasoning_details") is .Some(details) {
+        for i in 0..details.len() {
+            if details.at(i) is .Some(detail) { completions_detail(mut draft, detail) }
+        }
+    }
+    expect_shape(mut draft, delta, ["tool_calls"], "[")
+    if delta.get("tool_calls") is .Some(calls) {
+        for i in 0..calls.len() {
+            let .Some(call) = calls.at(i) else { continue }
+            if call.is_object() { completions_call(mut draft, call) } else { draft.partial = true }
+        }
+    }
+    let refusal = text_at(delta, ["refusal"])
+    if !refusal.is_empty() { draft.refused = true }
+    "${text_at(delta, ["content"])}$refusal"
+}
+
+/// A request asks for one answer. Parts of any other one do not count. After the end of an answer a call
+/// needs an end of its own.
+priv fn completions_event(mut draft: Draft, root: std.json.DocNode) -> str {
+    let failure = raw_at(root, ["error"])
+    if !failure.is_empty() {
+        let message = text_at(root, ["error", "message"])
+        draft.error = if message.is_empty() { "The provider reported an error." } else { message }
+        return ""
+    }
+    if root.get("usage") is .Some(usage) { completions_usage(mut draft, usage) }
+    expect_shape(mut draft, root, ["choices"], "[")
+    let .Some(choices) = root.get("choices") else { return "" }
+    let shown = ""
+    for i in 0..choices.len() {
+        let .Some(choice) = choices.at(i) else { continue }
+        let index = raw_at(choice, ["index"])
+        if !index.is_empty() && index != "0" {
+            let other: Option<u64> = try std.num.parse_u64(index)
+            if other.is_none() { draft.partial = true }
+            continue
+        }
+        if text_at(choice, ["finish_reason"]) == "error" || !raw_at(choice, ["error"]).is_empty() {
+            let message = text_at(choice, ["error", "message"])
+            draft.error = if message.is_empty() { "The provider reported an error." } else { message }
+            return ""
+        }
+        let over = !draft.reason.is_empty()
+        note_reason(mut draft, text_at(choice, ["finish_reason"]))
+        expect_shape(mut draft, choice, ["delta"], "{")
+        if choice.get("delta") is .Some(delta) {
+            if over && text_at(choice, ["finish_reason"]).is_empty() && delta.get("tool_calls") is .Some(calls) && calls.len() > 0 { draft.partial = true }
+            shown.push(completions_delta(mut draft, delta))
+        }
+    }
+    shown
+}
+
+priv fn completions_answer(draft: Draft) -> Answer {
+    let calls: Vec<Call> = []
+    let items: Vec<str> = []
+    for i in 0..draft.pieces.len() {
+        let piece = draft.pieces[i]
+        let id = if piece.id.is_empty() { "unnamed_call_$i" } else { piece.id.clone() }
+        items.push(object([("id", quote(id)), ("type", quote("function")), ("function", object([
+            ("name", quote(piece.name)), ("arguments", quote(arguments(piece.text))),
+        ])), ("extra_content", piece.raw.clone())]))
+        calls.push(Call { id, name: piece.name.clone(), input: piece.text.clone() })
+    }
+    let details: Vec<str> = []
+    for detail in draft.details { details.push(completions_detail_json(detail)) }
+    let members: Vec<(str, str)> = [
+        ("role", quote("assistant")),
+        ("content", if draft.text.is_empty() { "null" } else { quote(draft.text) }),
+        ("tool_calls", if items.is_empty() { "" } else { array(items) }),
+    ]
+    if !details.is_empty() {
+        members.push(("reasoning_details", array(details)))
+    } else if !draft.thought.is_empty() {
+        members.push((draft.channel.clone(), quote(draft.thought)))
+    }
+    let (stop, error) = ending(draft.reason, !calls.is_empty())
+    Answer {
+        raw: if draft.text.is_empty() && items.is_empty() { "" } else { object(members) },
+        text: draft.text.clone(), calls, stop, error,
+    }
+}
+
+test "a streamed completion becomes one message with its reasoning" {
+    let answer = replay(.Completions, [
+        "{\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"think \"}}]}",
+        "{\"choices\":[{\"delta\":{\"reasoning_content\":\"twice\"}}]}",
+        "{\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\"\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":\\\"ls\\\"}\"}},{\"index\":1,\"function\":{\"name\":\"check\",\"arguments\":\"\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":4},\"cost\":0.25}}",
+        "[DONE]",
+    ])
+    assert answer.raw == "{\"role\":\"assistant\",\"content\":\"Hi\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}},{\"id\":\"unnamed_call_1\",\"type\":\"function\",\"function\":{\"name\":\"check\",\"arguments\":\"{}\"}}],\"reasoning_content\":\"think twice\"}"
+    assert answer.stop == Stop.Calls && answer.calls.len() == 2 && answer.text == "Hi"
+    assert answer.usage == Usage { input: 5, output: 2, cached: 4, usd: .Some(0.25) }
+}
+
+test "only the first answer of a response counts" {
+    let part: fn(str, str) -> str = { index, rest => "{\"choices\":[{\"index\":$index,$rest}]}" }
+    let call = part("0", "\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"bash\"}}]}")
+    let events: Vec<str> = [call, part("1", "\"delta\":{\"content\":\"other\"},\"finish_reason\":\"stop\""), "[DONE]"]
+    let answer = replay(.Completions, events)
+    assert answer.stop == Stop.Error && answer.calls.is_empty() && answer.text.is_empty()
+}
+
+test "calls with their own ID and name stay apart" {
+    for (first, second) in [("0", "0"), ("1099511627776", "1099511627777")] {
+        let part: fn(str, str) -> str = { index, id => "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":$index,\"id\":\"$id\",\"function\":{\"name\":\"$id\",\"arguments\":\"{}\"}}]}}]}" }
+        let answer = replay(.Completions, [part(first, "a").clone(), part(second, "b").clone(), "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}"])
+        assert answer.calls.len() == 2 && answer.calls[0].name == "a" && answer.calls[1].name == "b" && answer.calls[1].input == "{}"
+    }
+}
+
+test "the signature of a call goes back with it" {
+    let signed = "\"extra_content\":{\"google\":{\"thought_signature\":\"abc\"}}"
+    let answer = replay(.Completions, [
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{$signed,\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}", "[DONE]",
+    ])
+    assert answer.stop == Stop.Calls && answer.raw.contains("\"arguments\":\"{}\"},$signed}]")
+}
+
+test "tool calls keep their order without a common way to count them" {
+    let part: fn(str, str) -> str = { index, id => "{\"choices\":[{\"delta\":{\"tool_calls\":[{$index\"id\":\"$id\",\"function\":{\"name\":\"bash\",\"arguments\":\"$id\"}}]}}]}" }
+    let finish = "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}"
+    for events in [[part("\"index\":2,", "b"), part("\"index\":1,", "a")], [part("", "a"), part("", "b")]] {
+        let answer = replay(.Completions, [events[0].clone(), events[1].clone(), finish.clone()])
+        assert answer.calls == [Call { id: "a", name: "bash", input: "a" }, Call { id: "b", name: "bash", input: "b" }]
+    }
+}
+
+test "reasoning details of a router are merged and keep their signature" {
+    let answer = replay(.Completions, [
+        "{\"choices\":[{\"delta\":{\"reasoning\":\"a\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"a\",\"format\":\"f\",\"index\":0}]}}]}",
+        "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"b\",\"index\":0}]}}]}",
+        "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"x\",\"index\":1},{\"type\":\"reasoning.text\",\"id\":\"r\",\"signature\":\"s\",\"index\":0}]}}]}",
+        "{\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}",
+        "[DONE]",
+    ])
+    assert answer.raw == "{\"role\":\"assistant\",\"content\":\"done\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"format\":\"f\",\"index\":0,\"id\":\"r\",\"text\":\"ab\",\"signature\":\"s\"},{\"type\":\"reasoning.encrypted\",\"data\":\"x\",\"index\":1}]}"
+}
+
+test "reasoning details with their own IDs stay apart" {
+    let part: fn(str, str) -> str = { id, text => "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"id\":$id,\"text\":\"$text\"}]}}]}" }
+    let events: Vec<str> = [part("\"r1\"", "a"), part("null", "b"), part("\"r1\"", "c"), part("\"r2\"", "d")]
+    events.push("{\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}")
+    let raw = replay(.Completions, events).raw
+    assert raw.contains("\"reasoning_details\":[{\"type\":\"reasoning.text\",\"id\":\"r1\",\"text\":\"abc\"},{\"type\":\"reasoning.text\",\"id\":\"r2\",\"text\":\"d\"}]")
+}
+
+test "a signature without an index belongs to the open reasoning detail" {
+    let raw = replay(.Completions, [
+        "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"id\":\"r\",\"index\":1,\"text\":\"plan\"}]}}]}",
+        "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"id\":\"r\",\"signature\":\"s\"}]}}]}",
+        "{\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}",
+    ]).raw
+    assert raw.contains("\"reasoning_details\":[{\"type\":\"reasoning.text\",\"index\":1,\"id\":\"r\",\"text\":\"plan\",\"signature\":\"s\"}]")
+}
+
+test "signed reasoning details without an index stay apart" {
+    let part: fn(str) -> str = { name => "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"$name\",\"signature\":\"s$name\"}]}}]}" }
+    let raw = replay(.Completions, [part("a"), part("b"), "{\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}"]).raw
+    assert raw.contains("\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"a\",\"signature\":\"sa\"},{\"type\":\"reasoning.text\",\"text\":\"b\",\"signature\":\"sb\"}]")
+}
+
+test "cache marks and the form of the effort depend on the provider" {
+    let outline = Outline { model: "anthropic/m", system: "s", tools: [], effort: "low", provider: "openrouter" }
+    let routed = completions_request(outline, [], .Prompt { text: "hi" })
+    assert routed.contains("\"reasoning\":{\"effort\":\"low\"}") && routed.contains("\"text\":\"hi\",\"cache_control\"")
+    let local = completions_request(Outline { model: "local", provider: "local", limit: 512, ..outline }, [], .Prompt { text: "hi" })
+    assert local.contains("\"temperature\":0,\"max_tokens\":512,\"reasoning_effort\":\"low\"")
+    assert local.ends_with("\"messages\":[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":\"hi\"}]}")
+}
+
+test "a signature with a late ID belongs to the open reasoning" {
+    let part: fn(str) -> str = { members => "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",$members}]}}]}" }
+    let ending = "{\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}"
+    let raw = replay(.Completions, [part("\"text\":\"plan\""), part("\"id\":\"r\",\"signature\":\"s\""), ending]).raw
+    assert raw.contains("\"reasoning_details\":[{\"type\":\"reasoning.text\",\"id\":\"r\",\"text\":\"plan\",\"signature\":\"s\"}]")
+}
+
+test "a failed choice shows nothing" {
+    let answer = replay(.Completions, ["{\"choices\":[{\"finish_reason\":\"error\",\"error\":{\"message\":\"broken\"},\"delta\":{\"content\":\"secret\"}}]}"])
+    assert answer.stop == Stop.Error && answer.error == "broken" && answer.text.is_empty()
+}
+
+test "parts of a call find it by its ID and none counts after the end" {
+    let part: fn(str) -> str = { call => "{\"choices\":[{\"delta\":{\"tool_calls\":[$call]}}]}" }
+    let one = part("{\"id\":\"a\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"x\\\":\"}}")
+    let two = part("{\"id\":\"b\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}")
+    let rest = part("{\"id\":\"a\",\"function\":{\"arguments\":\"1}\"}}")
+    let ending: fn(str) -> str = { reason => "{\"choices\":[{\"delta\":{},\"finish_reason\":\"$reason\"}]}" }
+    for index in ["", "\"index\":0,"] {
+        let events: Vec<str> = []
+        for event in [one.clone(), two.clone(), rest.clone()] { events.push(event.replace("{\"id\"", "{$index\"id\"")) }
+        events.push(ending("tool_calls"))
+        let calls = replay(.Completions, events).calls
+        assert calls.len() == 2 && calls[0].input == "{\"x\":1}" && calls[1].input == "{}"
+    }
+    let both = "{\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}},${two[12..two.len()]}"
+    assert replay(.Completions, [both, "[DONE]"]).stop == Stop.Error
+    assert replay(.Completions, [ending("stop").clone(), two]).stop == Stop.Error
+}

@@ -1,0 +1,110 @@
+/// The local model: a llama.cpp server that belongs to this chat and answers only to its key.
+namespace nix_store_shopper
+
+priv const LOCAL_CONTEXT: u64 = 8192
+priv const LOCAL_TOKENS: u64 = 512
+priv const START_SECONDS: u64 = 30
+
+priv struct Engine {
+    child: std.sys.IoChild
+    directory: str
+    url: str
+    key: str
+}
+
+priv fn thread_count(wanted: Option<str>, available: u64) -> u64 fails { Trouble } {
+    let .Some(text) = wanted else { return std.num.min(6, available) }
+    let count = std.num.parse_u64(text) ?? 0
+    if count < 1 || count > available { fail Trouble { text: "SHOPPER_THREADS must be between 1 and $available" } }
+    count
+}
+
+priv fn model_path() -> str needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"
+    let path = std.sys.Env.var_non_empty("SHOPPER_MODEL") ?? "$data/nix-store-shopper/model.gguf"
+    let absent = "Local model missing. Set SHOPPER_MODEL to a trusted GGUF file."
+    let full = std.sys.Fs.resolve(path) ?? fail Trouble { text: absent }
+    let stat = std.sys.Fs.lstat(full) ?? fail Trouble { text: absent }
+    if stat.kind != std.sys.FileKind.File { fail Trouble { text: absent } }
+    full
+}
+
+/// The address in the log of the server. The last line can still be growing, so only a finished one counts.
+priv fn listening(log: str) -> str {
+    let place = "listening on http://127.0.0.1:"
+    let lines = log.split("\n")
+    for i in 1..lines.len() {
+        let line = lines[i - 1].clone()
+        let at = line.find(place) ?? continue
+        let port = std.num.parse_u64(line[at + place.len()..line.len()].trim()) ?? 0
+        if port > 0 && port < 65536 { return "http://127.0.0.1:$port" }
+    }
+    ""
+}
+
+priv fn await_server(mut child: std.sys.IoChild, log: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + START_SECONDS * SECOND
+    while std.sys.Clock.now() < deadline {
+        let url = listening(std.sys.Fs.read_text(log) ?? "")
+        if !url.is_empty() { return url }
+        if (child.wait_within(50_000_000) ?? .None).is_some() { return "" }
+    }
+    ""
+}
+
+/// A shell writes what /proc says about itself and becomes the server only if the record is still in its place.
+/// The next chat moves the session of a killed one away before it reads the record, so it knows every server that starts.
+priv const RECORDED: str = "IFS= read -r facts < /proc/$$$$/stat && read -r boot < /proc/sys/kernel/random/boot_id && printf '%s %s\\n' \"$$facts\" \"$$boot\" > \"$$0\" && test -s \"$$0\" && exec \"$$@\""
+
+/// `args` start with the program.
+priv fn recorded(session: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(if std.os.linux() { "/bin/sh" } else { args[0].clone() })
+    if std.os.linux() { cmd.args = ["-c", RECORDED, "$session/$SERVER_FILE"] }
+    let first: u64 = if std.os.linux() { 0 } else { 1 }
+    for i in first..args.len() { cmd.args.push(args[i].clone()) }
+    cmd
+}
+
+priv fn start_engine() -> Engine needs { Cleanup, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Trouble } {
+    let path = model_path()?
+    let (cpu, _, _) = resources()
+    let threads = thread_count(std.sys.Env.var_non_empty("SHOPPER_THREADS"), cpu)?
+    let key = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail Trouble { text: "No random numbers for the key of the local model" })
+    let directory = open_session(state_directory())?
+    errdefer discard(directory)
+    let cmd = recorded(directory, [
+        "${library()?}/llama-server", "--model", path, "--alias", "local", "--host", "127.0.0.1", "--port", "0",
+        "--offline", "--no-webui", "--no-agent", "--jinja", "--reasoning", "off",
+        "--ctx-size", "$LOCAL_CONTEXT", "--parallel", "1", "--threads", "$threads", "--ubatch-size", "16",
+        "--cache-ram", "64", "--cache-prompt", "--no-warmup",
+    ])
+    cmd.env = .Some(["OPENBLAS_NUM_THREADS=1", "OMP_NUM_THREADS=1", "LLAMA_API_KEY=$key"])
+    let child = temporary_process(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .File { path: "$directory/log" }, own_group: false, reset_sigpipe: true,
+    })?
+    let url = await_server(mut child, "$directory/log")
+    if url.is_empty() {
+        std.sys.IoChild.abort(move child)
+        fail Trouble { text: "Local llama-server failed to start. Check the GGUF and available memory." }
+    }
+    Engine { child: move child, directory, url: "$url/v1", key }
+}
+
+priv fn stop_engine(move engine: Engine) needs { std.sys.Process, std.sys.Fs } {
+    let Engine { child, directory, .. } = move engine
+    std.sys.IoChild.abort(move child)
+    discard(directory)
+}
+
+test "threads respect the available CPUs and an explicit limit" {
+    assert thread_count(.None, 16)? == 6 && thread_count(.None, 2)? == 2 && thread_count(.Some("3"), 4)? == 3
+    for value in ["0", "1.5", "-2", "auto", "5"] { assert (try thread_count(.Some(value.clone()), 4)) is .Err(_) }
+}
+
+test "the address of the server comes from its log" {
+    assert listening("a\n0.1 I srv: listening on http://127.0.0.1:42047\n") == "http://127.0.0.1:42047"
+    for log in ["listening on http://127.0.0.1:420", "listening on http://127.0.0.1:\n", "listening on http://127.0.0.1:x\n", "listening on http://127.0.0.1:70000\n", "listening on unix:///x\n", ""] {
+        assert listening(log).is_empty()
+    }
+}

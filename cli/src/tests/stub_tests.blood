@@ -1,0 +1,169 @@
+/// A model server inside the test process. It speaks the streaming Chat Completions API and follows a fixed plan.
+namespace nix_store_shopper
+
+/// `read` asks for a file once, `loop` never stops asking, `solve` works with one shell sub-query
+/// and `flood` sends more text than a pipe holds.
+@derive(Eq, Copy)
+priv enum Plan { Read, Loop, Solve, Flood }
+
+priv fn count_of(text: str, word: str) -> u64 { text.split(word).len() - 1 }
+
+priv fn chunk(delta: str, reason: str) -> str {
+    let ending = if reason.is_empty() { "null" } else { "\"$reason\"" }
+    "data: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"model\":\"local\",\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$ending}]}\n\n"
+}
+
+priv fn said(text: str) -> str {
+    let half = text.len() / 2
+    let parts: Vec<str> = [chunk(object([("content", quote(text[0..half]))]), ""), chunk(object([("content", quote(text[half..text.len()]))]), ""), chunk("{}", "stop")]
+    std.text.join(parts, "")
+}
+
+priv fn called(name: str, input: str, number: u64) -> str {
+    let function = object([("name", quote(name)), ("arguments", quote(input))])
+    let call = object([("index", "0"), ("id", quote("call$number")), ("type", "\"function\""), ("function", function)])
+    "${chunk(object([("tool_calls", "[$call]")]), "")}${chunk("{}", "tool_calls")}"
+}
+
+/// A sub-query holds its instructions and its question and nothing of the chat.
+priv fn asked_alone(body: str) -> bool {
+    let doc = std.json.Doc.parse(body) ?? return false
+    let messages = doc.root().get("messages") ?? return false
+    let question = messages.at(1) ?? return false
+    let text = question.encode()
+    messages.len() == 2 && text.contains("Which word?") && text.contains("bad")
+}
+
+/// The instructions hold the selected skill and nothing that another program would add.
+priv fn instructed(body: str) -> bool {
+    let doc = std.json.Doc.parse(body) ?? return false
+    let messages = doc.root().get("messages") ?? return false
+    let first = messages.at(0) ?? return false
+    let text = text_at(first, ["content"])
+    text_at(first, ["role"]) == "system" && text.contains("Skill blood\n") && !text.contains("Files available")
+}
+
+/// The result that the last message of a request brings. Empty when that message is something else.
+priv fn last_result(body: str) -> str {
+    let doc = std.json.Doc.parse(body) ?? return ""
+    let messages = doc.root().get("messages") ?? return ""
+    if messages.len() == 0 { return "" }
+    let last = messages.at(messages.len() - 1) ?? return ""
+    if text_at(last, ["role"]) == "tool" { text_at(last, ["content"]) } else { "" }
+}
+
+/// The answer to a request. A request that breaks the plan gets a text that no test expects.
+priv fn planned(plan: Plan, body: str) -> str {
+    let results = count_of(body, "\"role\":\"tool\"")
+    if !body.contains("\"stream\":true") { return said("the request does not stream") }
+    match plan {
+        .Flood => "${chunk(object([("content", quote("x".repeat(16384)))]), "").repeat(6)}${chunk("{}", "stop")}"
+        .Read | .Loop => {
+            if !instructed(body) { return said("the instructions are wrong") }
+            if results == 0 || plan == Plan.Loop { return called("read", object([("path", "\"value\"")]), results) }
+            said(if last_result(body) == "bad\n" { "socket verified" } else { "the file is missing" })
+        }
+        .Solve => {
+            if !body.contains("\"tools\"") { return said(if asked_alone(body) { "good" } else { "the question is wrong" }) }
+            if !body.contains("/context/skills") { return said("the guide is missing") }
+            let commands: Vec<str> = ["ask \"Which word?\" < value > value.new", "mv value.new value; cat value"]
+            if results < commands.len() { return called("bash", object([("command", quote(commands[results]))]), results) }
+            said(if last_result(body).starts_with("good\n") { "solved" } else { "unsolved" })
+        }
+    }
+}
+
+/// The body of a complete request.
+priv fn whole_body(request: str) -> Option<str> {
+    let at = request.find("\r\n\r\n") ?? return .None
+    let length: u64 = 0
+    for line in request[0..at].clone().split("\r\n") {
+        let lower = line.lower()
+        if (try std.text.strip_prefix(lower, "content-length:")) is .Ok(value) { length = std.num.parse_u64(value.trim()) ?? 0 }
+    }
+    if request.len() < at + 4 + length { return .None }
+    .Some(request[at + 4..at + 4 + length].clone())
+}
+
+priv fn answer_one(peer: std.os.Fd, plan: Plan, key: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(peer, false)?
+    let received = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(peer, mut received, 65536)? == 0 { return }
+        let request = received.to_str() ?? continue
+        let .Some(body) = whole_body(request) else { continue }
+        let granted = request.contains("Bearer $key\r\n") && request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n")
+        let head = if granted { "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream" } else { "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain" }
+        let reply = if granted { "${planned(plan, body)}data: [DONE]\n\n" } else { "wrong key or address" }
+        std.sys.Net.send(peer, std.bytes.of_str("$head\r\nContent-Length: ${reply.len()}\r\nConnection: close\r\n\r\n$reply"))?
+        return
+    }
+}
+
+/// Answer requests while the program runs. `environment` is the file with the key that the stub server got.
+/// Without it every request is refused.
+priv fn serve_plan(listener: std.os.Fd, mut child: std.sys.IoChild, plan: Plan, environment: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    while (child.try_wait() ?? .None).is_none() {
+        let peer = std.sys.Net.accept(listener) ?? {
+            pause(5)
+            continue
+        }
+        answer_one(peer, plan, word_after(std.sys.Fs.read_text(environment) ?? "", "LLAMA_API_KEY=")) ?? ()
+        std.sys.Net.close_quiet(move peer)
+    }
+}
+
+/// Run a whole chat against the planned model.
+priv fn planned_chat(bench: Bench, program: str, args: Vec<str>, input: str, extra: Vec<str>, listener: std.os.Fd, plan: Plan, environment: str) -> Finished needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let chat = start_chat(bench, program, args, extra)?
+    chat.child.write_all(std.bytes.of_str(input)) ?? ()
+    chat.child.close_stdin()
+    serve_plan(listener, mut chat.child, plan, environment) ?? ()
+    let Chat { child, .. } = move chat
+    let output = std.sys.IoChild.close(move child)?
+    Finished { code: if output.status is .Code(code) { code.to_u64() } else { 256 }, out: output.stdout, err: output.stderr }
+}
+
+priv fn model_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? }
+
+/// An installation whose local model is the server of this test. It writes the arguments and the environment to files.
+/// `piped` runs the program on a terminal with one message from a pipe and `merged` sends all output to one pipe.
+priv fn stub_installation(bench: Bench, port: u16) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let lib = "${std.path.parent(bench.program) ?? "/"}/lib"
+    let home = "${bench.root}/installed"
+    std.sys.Fs.make_dir_all("$home/lib")?
+    std.sys.Fs.copy_file(bench.program, "$home/shopper")?
+    for name in ["skills", "guest"] { if std.sys.Fs.exists("$lib/$name")? { std.sys.Fs.symlink(std.sys.Fs.resolve("$lib/$name")?, "$home/lib/$name")? } }
+    std.sys.write_text("$home/lib/llama-server", "#!/bin/sh\nexport PATH=${shell_quote(std.sys.Env.var("PATH") ?? "")}\nprintf '%s\\n' \"$$*\" > \"$home/arguments\"\nenv > \"$home/environment\"\necho 'listening on http://127.0.0.1:$port' >&2\nexec sleep 120\n")?
+    std.sys.write_text("$home/piped", "#!/bin/sh\nexec script --quiet --return --log-out /dev/null --command \"printf 'read\\n/quit\\n' | '$home/shopper' $$*\"\n")?
+    std.sys.write_text("$home/merged", "#!/bin/sh\nexec '$home/shopper' $$* 2>&1\n")?
+    let cmd = std.sys.command("chmod")
+    cmd.args = ["755", "$home/shopper", "$home/piped", "$home/merged", "$home/lib/llama-server"]
+    let _ = std.sys.Process.run(cmd)?
+    "$home/shopper"
+}
+
+test "a planned request is complete only with its whole body" {
+    assert whole_body("POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nab").is_none()
+    assert whole_body("POST / HTTP/1.1\r\ncontent-length: 4\r\n\r\nabcd") == .Some("abcd")
+}
+
+test "the stub looks for the skill in the instructions only" {
+    let turn: fn(str, str) -> str = { role, text => object([("role", quote(role)), ("content", quote(text))]) }
+    let asked = turn("user", "Skill blood\n")
+    assert instructed("{\"messages\":[${turn("system", "Skill blood\nx")},$asked]}")
+    for first in [asked.clone(), turn("system", "x"), turn("system", "Skill blood\n\n\nFiles available")] { assert !instructed("{\"messages\":[$first,$asked]}") }
+}
+
+test "the stub reads the result of the last message only" {
+    let result = "{\"role\":\"tool\",\"content\":\"bad\"}"
+    let user = "{\"role\":\"user\",\"content\":\"bad\"}"
+    assert last_result("{\"messages\":[$user,$result]}") == "bad"
+    for body in ["{\"messages\":[$result,$user]}", "{\"messages\":[]}", "bad", ""] { assert last_result(body).is_empty() }
+}
+
+test "the stub answers a sub-query only without the rest of the chat" {
+    let part = "{\"role\":\"user\",\"content\":\"Which word? bad\"}"
+    assert asked_alone("{\"messages\":[{},$part]}") && !asked_alone("{\"messages\":[{},$part,{}]}") && !asked_alone("{\"messages\":[$part,{}]}")
+}

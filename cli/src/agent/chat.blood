@@ -1,0 +1,455 @@
+/// A chat from its options to its last turn. Each step provides one service and hands over to the next.
+namespace nix_store_shopper
+
+priv const GUEST_CALLS: u64 = 32
+priv const HOST_CALLS: u64 = 12
+priv const LOCAL_CALLS: u64 = 4
+/// The longest time that a reader who stopped reading can hold an interrupt up.
+priv const REPORT_SECONDS: u64 = 1
+
+priv fn terminal_width() -> u64 needs { std.sys.Tty, std.sys.Fs } {
+    let terminal = std.sys.Fs.open("/dev/tty", .Read) ?? return 80
+    defer std.sys.Fs.close_quiet(move terminal)
+    let size = std.sys.Tty.winsize(terminal) ?? return 80
+    std.num.clamp(size.cols.to_u64(), 40, 200)
+}
+
+priv fn colorful() -> bool needs { std.sys.Env } { std.sys.Env.var_non_empty("NO_COLOR").is_none() && std.sys.Env.var("TERM") != .Some("dumb") }
+
+priv fn compact(tokens: u64) -> str {
+    if tokens < 1000 { "$tokens" } else if tokens < 1_000_000 { "${tokens / 1000}.${tokens % 1000 / 100}k" } else { "${tokens / 1_000_000}.${tokens % 1_000_000 / 100_000}M" }
+}
+
+priv fn turn_line(turn: Turn, now: u64) -> str {
+    let sum = total(turn)
+    let parts: Vec<str> = [
+        seconds(std.u64.saturating_sub(now, turn.started)), "${turn.requests.len()} calls",
+        "${compact(sum.usage.input + sum.usage.cached + sum.usage.stored)} in", "${compact(sum.usage.output)} out",
+    ]
+    if sum.usd is .Some(usd) { if usd > 0.0 { parts.push("$$${std.text.fmt_f64_fixed(usd, 4)}") } }
+    std.text.join(parts, " · ")
+}
+
+/// Numbers for the line above the input. `context` is what the next request sends again.
+@derive(Copy)
+priv struct Spent { context: u64 = 0, usd: f64 = 0.0 }
+
+priv fn add_turn(mut spent: Spent, turn: Turn) {
+    if total(turn).usd is .Some(usd) { spent.usd += usd }
+    if turn.requests.is_empty() { return }
+    let last = turn.requests[turn.requests.len() - 1].usage
+    let size = last.input + last.cached + last.stored + last.output
+    if size > 0 { spent.context = size }
+}
+
+priv fn footer(options: Options, spent: Spent) -> str {
+    let parts: Vec<str> = [options.model.clone()]
+    if !options.effort.is_empty() { parts.push(options.effort.clone()) }
+    if options.mode != Mode.Host { parts.push(place_name(options.mode)) }
+    if spent.context > 0 { parts.push("${compact(spent.context)} context") }
+    if spent.usd > 0.0 { parts.push("$$${std.text.fmt_f64_fixed(spent.usd, 4)}") }
+    parts.push("/help")
+    std.text.join(parts, " · ")
+}
+
+priv fn place_name(mode: Mode) -> str { match mode { .Host => "host", .Shell => "guest shell", .Blood => "RLM kernel", .Nix => "Nix REPL" } }
+
+priv fn ready_line(options: Options, hands: Hands, skills: Vec<Skill>) -> str {
+    let parts: Vec<str> = ["Ready", options.model.clone()]
+    let names: Vec<str> = []
+    for skill in skills { names.push(skill.name.clone()) }
+    if !names.is_empty() { parts.push(std.text.join(names, ", ")) }
+    if options.mode != Mode.Host {
+        parts.push(place_name(options.mode))
+        if !options.check.is_empty() { parts.push("check ${options.check}") }
+        if hands.guest.untracked > 0 { parts.push("${hands.guest.untracked} untracked files omitted") }
+        let outside: Vec<str> = []
+        for item in hands.tools { if item.place != Origin.Guest { outside.push(item.name.clone()) } }
+        if !outside.is_empty() { parts.push("outside the guest: ${std.text.join(outside, ", ")}") }
+    }
+    parts.push(if options.edit { "edits enabled" } else { "read only" })
+    parts.push("/quit")
+    std.text.join(parts, " · ")
+}
+
+/// Keep the status line moving until the chat ends. A terminal that stopped reading blocks this task and no other.
+priv fn animate(token: std.tasks.CancelToken) needs { Screen, std.tasks.Tasks } {
+    while !std.tasks.CancelToken.wait_timeout(token, 100_000_000) { Screen.tick() }
+}
+
+/// True after a signal and false at the end of the chat.
+priv fn await_signal(token: std.tasks.CancelToken) -> bool needs { std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer std.sys.Signals.close(move watcher) ?? ()
+    while !token.is_cancelled() {
+        if std.sys.Signals.wait(watcher, .Some(100_000_000))?.is_some() { return true }
+    }
+    false
+}
+
+/// The turn that a signal ends. What is being saved at this moment still belongs to it.
+/// A turn whose report is on its way gets the time to finish it and is not reported twice.
+priv fn interrupted_turn() -> Option<Turn> needs { Meter, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + SECOND / 2
+    loop {
+        let found = Meter.turn()
+        let .Some(turn) = found else { return .None }
+        if (turn.saving.is_empty() && !turn.claimed) || std.sys.Clock.now() >= deadline { return Meter.claim() }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// A signal that came before the claim of the turn counts, whichever task reports it.
+priv fn report_turn(turn: Turn, label: Label, now: u64) needs { Screen } {
+    let line = turn_line(turn, now)
+    Screen.measure(if turn.halted { "Interrupted · $line" } else { line }, metrics(turn, label, now))
+}
+
+/// The numbers of an interrupted turn and what it had already saved.
+priv fn report_interrupt(label: Label) needs { Meter, Screen, std.sys.Clock } {
+    if interrupted_turn() is .Some(turn) {
+        let now = std.sys.Clock.now()
+        let open = if turn.saving.is_empty() { "" } else { "The program ended while it saved ${turn.saving}. The files there can be missing." }
+        let note = joined([turn.outcome.text.clone(), open])
+        if !note.is_empty() { Screen.finish(Ending { note }) }
+        report_turn(turn, label, now)
+    }
+    Screen.close()
+}
+
+/// Handle Ctrl-C and its relatives. Every other task blocks them, so a session that cannot see them ends at once.
+/// A reader that stopped reading can hold the report up, but never the end of the processes behind the chat.
+priv fn watch(label: Label, token: std.tasks.CancelToken) needs { Meter, Screen, Cleanup, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let code: u8 = 130
+    let trouble = ""
+    provide { std.sys.Signals.Live } {
+        let signalled = await_signal(token) catch {
+            std.sys.IoError { kind, .. } => {
+                trouble = "Ctrl-C cannot be handled, so the session ends (${kind.message()})"
+                code = 1
+                true
+            }
+        }
+        if !signalled { return }
+        Meter.note(.Halt)
+    }
+    scope {
+        let report = fork {
+            if !trouble.is_empty() { Screen.notice(trouble) }
+            report_interrupt(label)
+        }
+        let deadline = std.sys.Clock.now() + REPORT_SECONDS * SECOND
+        while !std.tasks.Task.is_finished(report) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(5)) }
+        Cleanup.run()
+        std.sys.Process.exit(code)
+        std.tasks.Task.join_ok(move report)
+    }
+}
+
+priv fn chat(args: Vec<str>, unit: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys, std.sys.Signals } fails { std.sys.IoError } {
+    let options = parse_options(args) catch {
+        Trouble { text } => {
+            std.sys.Stdio.eprintln(safe_output("Error: $text"))
+            return 1
+        }
+    }
+    let _ = Posix.umask(0o022)
+    let label = Label { model: options.model.clone(), mode: mode_name(options.mode), plain: options.plain, tools: session_tools(options) }
+    provide { LiveMeter, LiveCleanup } {
+        if std.sys.Stdio.is_tty(1) {
+            provide { CellScreen(colorful(), !unit.is_empty()) } { watched(options, unit, label)? }
+        } else {
+            provide { PlainScreen(options.model == "local" && unit.is_empty(), options.mode != Mode.Host) } { watched(options, unit, label)? }
+        }
+    }
+}
+
+/// This task blocks the signals before another one starts, so they wait for the watcher.
+priv fn watched(options: Options, unit: str, label: Label) -> u8 needs { Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys, std.sys.Signals } fails { std.sys.IoError } {
+    let blocked = std.sys.Signals.open([.Int, .Term, .Hup])?
+    let trouble = ""
+    scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork { watch(label, token) }
+        let animation = fork { animate(token) }
+        trouble = try {
+            chat_model(options, unit)?
+            ""
+        } catch {
+            Trouble { text } => "Error: $text"
+            std.sys.IoError { path, kind } => "Error: $path (${kind.message()})"
+        }
+        token.cancel()
+        std.tasks.Task.join_ok(move animation)
+        std.tasks.Task.join_ok(move watcher)
+    }
+    std.sys.Signals.close(move blocked)?
+    Screen.close()
+    if trouble.is_empty() { return 0 }
+    std.sys.Stdio.eprintln(safe_output(trouble))
+    1
+}
+
+/// The largest answer. Only the Messages API needs a number for models that are not local.
+priv fn output_limit(target: Target) -> u64 {
+    if target.provider.name == "local" { return LOCAL_TOKENS }
+    if target.provider.wire != Wire.Messages { return 0 }
+    MESSAGES_LIMIT
+}
+
+priv fn outline_for(options: Options, target: Target, session: str) -> Outline {
+    Outline {
+        model: target.model.clone(), system: "", tools: [], effort: options.effort.clone(), session: session.clone(),
+        limit: output_limit(target), provider: target.provider.name.clone(), wire: target.provider.wire,
+    }
+}
+
+priv fn chat_model(options: Options, unit: str) -> () needs { Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+    // Only a session with its own directory has to have a private state directory.
+    if options.mode != Mode.Host || options.model == "local" { let _ = clean_state()? } else { remove_abandoned(state_directory()) ?? () }
+    for file in options.files { let _ = project_file(file)? }
+    let session = std.enc.hex_str(std.sys.Random.bytes(16) ?? [])
+    if options.model == "offline" {
+        let guest = guest_tools(options)
+        let script = Script { plain: options.plain, file: if options.files.is_empty() { "" } else { options.files[0].clone() }, tool: if guest.is_empty() { "" } else { guest[0].name.clone() } }
+        let target = Target { provider: Provider { name: "offline", url: "", key: "", wire: .Completions }, model: "offline" }
+        provide { OfflineModel(script) } { chat_guest(options, unit, outline_for(options, target, session))? }
+        return
+    }
+    if options.model == "local" {
+        let engine = start_engine()?
+        defer stop_engine(move engine)
+        let provider = Provider { name: "local", url: engine.url.clone(), key: "", wire: .Completions, custom: true }
+        let target = Target { provider, model: "local", secret: engine.key.clone() }
+        chat_remote(options, unit, target, session)?
+        return
+    }
+    chat_remote(options, unit, connect_provider(options.model)?, session)?
+}
+
+/// Only a server that the user named may be reached without encryption or in a private network.
+priv fn chat_remote(options: Options, unit: str, target: Target, session: str) -> () needs { Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+    let own = target.provider.custom
+    let config = http.ClientReactorConfig { allow_http: own, allow_private_ips: own }
+    let outline = outline_for(options, target, session)
+    provide { http.DnsLookup, OwnRoots(std.sys.Env.var_non_empty("SSL_CERT_FILE") ?? "") } {
+        if target.provider.url.starts_with("http://") {
+            provide { http.Client.Reactor(config) } { provide { RemoteModel(target) } { chat_guest(options, unit, outline)? } }
+            return
+        }
+        try {
+            provide { nix_store_shopper.openssl.Live } {
+                provide { Https } {
+                    provide { http.Client.ReactorWithTls(config) } { provide { RemoteModel(target) } { chat_guest(options, unit, outline)? } }
+                }
+            }
+        } catch {
+            Trouble { text } => fail Trouble { text }
+            std.sys.IoError { path, kind } => fail std.sys.io(kind, path)
+            _ => fail Trouble { text: "The certificates of the system could not be loaded. Set SSL_CERT_FILE" }
+        }
+    }
+}
+
+priv fn open_guest(options: Options, budget: str) -> Guest needs { Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Random, Posix } fails { std.sys.IoError, Trouble } {
+    let state = state_directory()
+    let session = open_session(state)?
+    errdefer discard(session)
+    let guest = Guest { state, session: session.clone(), check: options.check.clone(), plain: options.plain, memory: options.memory, limit: if options.model == "local" { 2400 } else { 8000 } }
+    prepare_session(mut guest, std.sys.cwd()?, budget)?
+    guest
+}
+
+priv fn chat_guest(options: Options, unit: str, outline: Outline) -> () needs { Model, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, Posix } fails { std.sys.IoError, Trouble } {
+    if !unit.is_empty() {
+        provide { NoKernel } { diagnose(options, unit, outline)? }
+        return
+    }
+    let budget = if options.plain || !std.os.linux() { "" } else { budget() }
+    let skills = select_skills(options.skills)?
+    let hands = Hands { options: options.clone(), tools: session_tools(options) }
+    if options.mode == Mode.Host {
+        let calls = if options.model == "local" { LOCAL_CALLS } else { HOST_CALLS }
+        let system = system_prompt(hands.tools, options.files, skills, "", budget, calls)
+        let talk = Talk { outline: Outline { system, tools: hands.tools.clone(), ..outline.clone() }, calls }
+        provide { NoKernel } { converse(mut talk, mut hands, skills)? }
+        return
+    }
+    let guide = guest_prompt(options.mode, options.check, options.plain, options.memory, all_skills()?)
+    let system = system_prompt(hands.tools, options.files, skills, guide, budget, GUEST_CALLS)
+    let talk = Talk { outline: Outline { system, tools: hands.tools.clone(), ..outline.clone() }, calls: GUEST_CALLS }
+    hands.guest = open_guest(options, budget)?
+    let session = hands.guest.session.clone()
+    defer discard(session)
+    hands.guest.question = Outline { system: ASK_PROMPT, effort: "", session: "", ..outline.clone() }
+    provide { GuestKernel(session, options.check) } {
+        let report = Kernel.ready()?
+        hands.guest.seed = report.tree.clone()
+        hands.guest.exported = report.tree.clone()
+        hands.guest.accepted = Accepted { tree: report.tree }
+        converse(mut talk, mut hands, skills)?
+    }
+}
+
+priv fn next_prompt(mut talk: Talk, mut hands: Hands, spent: Spent) -> Option<str> needs { Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Tty } fails { std.sys.IoError } {
+    loop {
+        Screen.prompt(footer(hands.options, spent), terminal_width())
+        let .Some(line) = next_line()? else { return .None }
+        if line == "/quit" || line == "/exit" { return .None }
+        if line.is_empty() { continue }
+        if !line.starts_with("/") { return .Some(line) }
+        if line == "/show" { Screen.show() } else { Screen.say(if line == "/forget" { forget_turn(mut talk, mut hands) } else { local_action(line) }) }
+    }
+}
+
+/// A failed turn ends piped input with an error, and so does a result that could not be saved until the end. A person at the keyboard can read the reason and go on.
+priv fn converse(mut talk: Talk, mut hands: Hands, skills: Vec<Skill>) -> () needs { Model, Kernel, Meter, Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Tty } fails { std.sys.IoError, Trouble } {
+    let options = hands.options.clone()
+    let label = Label { model: options.model.clone(), mode: mode_name(options.mode), plain: options.plain, tools: hands.tools.clone() }
+    let spent = Spent {}
+    let person = std.sys.Stdio.is_tty(0)
+    let unsaved = ""
+    Screen.ready(ready_line(options, hands, skills))
+    loop {
+        let .Some(message) = next_prompt(mut talk, mut hands, spent)? else {
+            if !unsaved.is_empty() && !person { fail Trouble { text: unsaved } }
+            return
+        }
+        Meter.note(.Begin)
+        if Meter.turn().is_none() { return }
+        Screen.begin(terminal_width())
+        let closing = Closing {}
+        if options.mode != Mode.Host {
+            begin_turn(mut hands.guest, message) catch {
+                Trouble { text } => closing.trouble = text
+                std.sys.IoError { path, kind } => closing.trouble = "$path (${kind.message()})"
+            }
+        }
+        if closing.trouble.is_empty() { closing = run_turn(mut talk, mut hands, message) }
+        Meter.note(.Finishing { completed: closing.trouble.is_empty() })
+        let ending = Ending { answer: closing.answer.clone(), used: closing.used.clone() }
+        if options.mode != Mode.Host {
+            let (outcome, patch) = finish_turn(mut hands.guest)
+            ending.note = outcome.text.clone()
+            unsaved = if outcome.export_failed { outcome.text } else { "" }
+            ending.patch = patch
+        }
+        Meter.note(.Verified)
+        let claimed = Meter.claim()
+        let .Some(turn) = claimed else { return }
+        let now = std.sys.Clock.now()
+        let failed = !closing.trouble.is_empty()
+        if failed && person { Screen.notice(closing.trouble) }
+        Screen.finish(ending)
+        report_turn(turn, label, now)
+        Meter.note(.End)
+        if failed && !person { fail Trouble { text: closing.trouble } }
+        add_turn(mut spent, turn)
+    }
+}
+
+priv layer DeafSignals: std.sys.Signals needs { std.sys.Signals } {
+    fn open(_signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } { fail std.sys.io(.Denied, "signals") }
+    fn poll_fd(_w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> { .None }
+    fn try_recv(_w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } { fail std.sys.io(.Denied, "signals") }
+    fn wait(_w: std.sys.SignalWatcher, _timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } { fail std.sys.io(.Denied, "signals") }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } { std.sys.Signals.close(move w)? }
+}
+
+test "a session that cannot see signals reports it instead of going on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { PlainScreen(false, false) } {
+            scope {
+                let token = std.tasks.scope_token()
+                provide { DeafSignals } { assert (try await_signal(token)) is .Err(std.sys.IoError { .. }) }
+            }
+        }
+    }
+}
+
+/// Time in which another task finishes its report.
+priv layer ReportingClock: std.sys.Clock needs { std.sys.Clock, Meter } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(_d: std.time.Duration) { Meter.note(.End) }
+}
+
+test "a turn is reported once, whoever comes first" {
+    provide { std.sys.Clock.Test } {
+        provide { LiveMeter } {
+            Meter.note(.Begin)
+            assert Meter.claim().is_some() && Meter.turn().is_some()
+            provide { ReportingClock } { assert interrupted_turn().is_none() && Meter.turn().is_none() }
+            Meter.note(.Begin)
+            assert interrupted_turn().is_some() && Meter.claim().is_none()
+        }
+    }
+}
+
+test "no turn starts after a signal and the running one can still end" {
+    provide { std.sys.Clock.Test } {
+        provide { LiveMeter } {
+            Meter.note(.Begin)
+            Meter.note(.Halt)
+            provide { std.sys.Stdio.Capture } {
+                provide { CellScreen(false, false) } { report_turn(Meter.claim() ?? Turn {}, Label { model: "m", mode: "shell", plain: false, tools: [] }, 0) }
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("Interrupted · ")
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("\"interrupted\":true")
+            }
+            Meter.note(.End)
+            Meter.note(.Begin)
+            assert Meter.turn().is_none() && interrupted_turn().is_none()
+        }
+    }
+}
+
+/// Time in which another task finishes saving a patch.
+priv layer SavingClock: std.sys.Clock needs { std.sys.Clock, Meter } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(_d: std.time.Duration) { Meter.note(.Stage { outcome: Outcome { text: "Patch · a", exported: true } }) }
+}
+
+test "an interrupt while a patch is saved still names the patch" {
+    provide { std.sys.Clock.Test } {
+        provide { LiveMeter } {
+            Meter.note(.Begin)
+            Meter.note(.Saving { path: "/state/a" })
+            provide { SavingClock } {
+                let turn = interrupted_turn() ?? Turn {}
+                assert turn.outcome.exported && turn.outcome.text == "Patch · a"
+                Meter.note(.End)
+                assert interrupted_turn().is_none()
+            }
+        }
+        provide { LiveMeter, std.sys.Stdio.Capture } {
+            Meter.note(.Begin)
+            Meter.note(.Saving { path: "/state/a" })
+            Meter.note(.Halt)
+            provide { SavingClock, PlainScreen(false, true) } { report_interrupt(Label { model: "m", mode: "shell", plain: false, tools: [] }) }
+            let report = std.sys.Stdio.Capture.stderr_text()?
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("Patch · a\n")
+            assert report.contains("\"interrupted\":true") && report.contains("\"patchExported\":true")
+        }
+        provide { LiveMeter, std.sys.Stdio.Capture } {
+            Meter.note(.Begin)
+            Meter.note(.Saving { path: "/state/a" })
+            Meter.note(.Halt)
+            std.sys.Clock.Test.set_step(std.time.seconds(1))
+            provide { PlainScreen(false, true) } { report_interrupt(Label { model: "m", mode: "shell", plain: false, tools: [] }) }
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("The program ended while it saved /state/a.")
+        }
+    }
+}
+
+test "the footer and the turn line show what a turn cost" {
+    let usage = Usage { input: 1200, output: 340, cached: 11_000 }
+    let turn = Turn { running: true, requests: [Request { usage, usd: .Some(0.0123) }] }
+    assert turn_line(turn, 2_000_000_000) == "${seconds(2_000_000_000)} · 1 calls · 12.2k in · 340 out · $$0.0123"
+    let spent = Spent {}
+    add_turn(mut spent, turn)
+    assert footer(Options { model: "m", mode: .Shell, effort: "low" }, spent) == "m · low · guest shell · 12.5k context · $$0.0123 · /help"
+    assert compact(999) == "999" && compact(1_250_000) == "1.2M"
+}

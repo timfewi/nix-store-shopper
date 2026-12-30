@@ -1,0 +1,241 @@
+/// Which provider serves a model. A model is named `provider/model`, for example `openrouter/openai/gpt-5.4`.
+/// The user can add any compatible server in `providers.json`.
+namespace nix_store_shopper
+
+/// An error that the user can act on.
+@derive(Eq, Show)
+priv struct Trouble { text: str }
+
+/// `key` names the environment variable with the API key. It is empty for a server without one.
+@derive(Eq, Show)
+priv struct Provider {
+    name: str
+    url: str
+    key: str
+    wire: Wire
+    custom: bool = false
+}
+
+/// A provider with the secrets of this session. `account` belongs to a ChatGPT subscription.
+priv struct Target {
+    provider: Provider
+    model: str
+    secret: str = ""
+    account: str = ""
+}
+
+priv const CHATGPT: str = "https://chatgpt.com/backend-api/codex"
+
+priv fn standard_providers() -> Vec<Provider> {
+    [
+        Provider { name: "anthropic", url: "https://api.anthropic.com/v1", key: "ANTHROPIC_API_KEY", wire: .Messages },
+        Provider { name: "openai", url: "https://api.openai.com/v1", key: "OPENAI_API_KEY", wire: .Responses },
+        Provider { name: "chatgpt", url: CHATGPT, key: "", wire: .Responses },
+        Provider { name: "openrouter", url: "https://openrouter.ai/api/v1", key: "OPENROUTER_API_KEY", wire: .Completions },
+        Provider { name: "opencode", url: "https://opencode.ai/zen/v1", key: "OPENCODE_API_KEY", wire: .Completions },
+        Provider { name: "opencode-go", url: "https://opencode.ai/zen/go/v1", key: "OPENCODE_API_KEY", wire: .Completions },
+    ]
+}
+
+priv fn wire_named(name: str) -> Wire fails { Trouble } {
+    if name == "messages" { return .Messages }
+    if name == "responses" { return .Responses }
+    if name == "completions" { return .Completions }
+    fail Trouble { text: "The wire of a provider is messages, responses or completions" }
+}
+
+priv fn wire_name(wire: Wire) -> str {
+    match wire { .Messages => "messages", .Responses => "responses", .Completions => "completions" }
+}
+
+/// Entries of the user's file replace or extend the standard ones: { "lab": { "url": …, "key": …, "wire": … } }.
+priv fn all_providers(config: str) -> Vec<Provider> fails { Trouble } {
+    let known = standard_providers()
+    if config.trim().is_empty() { return known }
+    let broken = "providers.json must be an object of providers with url, wire and key"
+    let entries = std.json.decode<Map<str, ProviderEntry>>(config) ?? fail Trouble { text: broken }
+    let names = entries.keys()
+    names.sort()
+    for name in names {
+        let entry = entries.get(name) ?? continue
+        let place = known.find_index({ provider => provider.name == name })
+        let base = if place is .Some(i) { known[i].clone() } else { Provider { name: name.clone(), url: "", key: "", wire: .Completions } }
+        let standard = base.url.clone()
+        if entry.url is .Some(url) { base.url = std.text.trim_matches(url, "/") }
+        if entry.key is .Some(key) { base.key = key.clone() }
+        if entry.wire is .Some(wire) { base.wire = wire_named(wire)? }
+        base.custom = base.url != standard || entry.wire.is_some()
+        if name.contains("/") || !(base.url.starts_with("https://") || base.url.starts_with("http://")) {
+            fail Trouble { text: "The provider $name in providers.json needs a name without / and an http or https url" }
+        }
+        if place is .Some(i) { known[i] = base } else { known.push(base) }
+    }
+    known
+}
+
+@derive(std.Json)
+priv struct ProviderEntry {
+    url: Option<str> = .None
+    key: Option<str> = .None
+    wire: Option<str> = .None
+}
+
+/// opencode serves the models of each maker over the API of that maker.
+priv fn wire_for(provider: Provider, model: str) -> Wire {
+    if provider.custom || !provider.name.starts_with("opencode") { return provider.wire }
+    for maker in ["gpt-", "grok-", "muse-"] {
+        if model.starts_with(maker) { return .Responses }
+    }
+    let messages: Vec<str> = if provider.name == "opencode" { ["claude-", "qwen3.5-plus", "qwen3.6-plus"] } else { ["minimax-m3", "qwen3.8-flash"] }
+    for prefix in messages {
+        if model.starts_with(prefix) { return .Messages }
+    }
+    provider.wire
+}
+
+/// A name without a provider means Anthropic for Claude and OpenAI for everything else.
+priv fn choose(name: str, providers: Vec<Provider>) -> Target fails { Trouble } {
+    let wanted = if name.starts_with("claude-") { "anthropic" } else { "openai" }
+    let model = name.clone()
+    if name.contains("/") {
+        wanted = name.split("/")[0].clone()
+        model = std.text.strip_prefix(name, "$wanted/") ?? ""
+    }
+    let names: Vec<str> = []
+    for provider in providers {
+        if provider.name == wanted && !model.is_empty() {
+            let wire = wire_for(provider, model)
+            return Target { provider: Provider { wire, ..provider.clone() }, model }
+        }
+        names.push(provider.name.clone())
+    }
+    fail Trouble { text: "Unknown provider $wanted. Use PROVIDER/MODEL with one of ${std.text.join(names, ", ")} or add it to providers.json" }
+}
+
+priv fn config_directory() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    "${std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"}/nix-store-shopper"
+}
+
+priv fn known_providers() -> Vec<Provider> needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let path = "${config_directory()}/providers.json"
+    if !(std.sys.Fs.exists(path) ?? true) { return standard_providers() }
+    all_providers(std.sys.Fs.read_text(path) ?? fail Trouble { text: "$path could not be read" })?
+}
+
+/// Seconds since 1970 at which a JSON Web Token ends. Its signature is the provider's business.
+priv fn expiry(token: str) -> u64 {
+    let parts = token.split(".")
+    if parts.len() != 3 { return 0 }
+    let bytes = std.enc.base64_decode_vec(parts[1], .UrlNoPad) ?? return 0
+    let doc = std.json.Doc.parse_bytes(bytes) ?? return 0
+    count_at(doc.root(), ["exp"])
+}
+
+/// Another address or an own key in the user's file never comes together with the login.
+priv fn signs_in(provider: Provider) -> bool { provider.name == "chatgpt" && provider.url == CHATGPT && provider.key.is_empty() }
+
+/// The login of the Codex CLI. It is only read, because renewing it here would sign Codex out.
+priv fn subscription(mut target: Target) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let path = "${std.sys.Env.var_non_empty("CODEX_HOME") ?? "$home/.codex"}/auth.json"
+    let absent = "Sign in with `codex login` to use a ChatGPT subscription"
+    let doc = std.json.Doc.parse(std.sys.Fs.read_text(path) ?? "") ?? fail Trouble { text: absent }
+    target.secret = text_at(doc.root(), ["tokens", "access_token"])
+    target.account = text_at(doc.root(), ["tokens", "account_id"])
+    if target.secret.is_empty() || target.account.is_empty() { fail Trouble { text: absent } }
+    let ends = expiry(target.secret)
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    if ends != 0 && ends <= now { fail Trouble { text: "The ChatGPT login has expired. Start `codex` once to renew it" } }
+}
+
+priv fn connect_provider(name: str) -> Target needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let target = choose(name, known_providers()?)?
+    if signs_in(target.provider) {
+        subscription(mut target)?
+    } else if !target.provider.key.is_empty() {
+        target.secret = std.sys.Env.var_non_empty(target.provider.key) ?? fail Trouble { text: "Set ${target.provider.key} to use ${target.provider.name}" }
+    }
+    target
+}
+
+/// One line for each provider and whether its key is set. The key itself is never shown.
+priv fn list_providers() -> str needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let lines: Vec<str> = []
+    for provider in known_providers()? {
+        let access = if signs_in(provider) { "login of the Codex CLI" }
+            else if provider.key.is_empty() { "no key" }
+            else if std.sys.Env.var_non_empty(provider.key).is_some() { "${provider.key} set" }
+            else { "${provider.key} missing" }
+        let row = ""
+        std.text.push_pad_end(mut row, provider.name, 14, std.text.Char(32))
+        std.text.push_pad_end(mut row, wire_name(provider.wire), 14, std.text.Char(32))
+        std.text.push_pad_end(mut row, access, 28, std.text.Char(32))
+        lines.push("$row${provider.url}")
+    }
+    std.text.join(lines, "\n")
+}
+
+test "a model name selects its provider and the API of its maker" {
+    let known = standard_providers()
+    for (name, provider, model, wire) in [
+        ("claude-haiku-5-5", "anthropic", "claude-haiku-5-5", Wire.Messages),
+        ("gpt-5.4", "openai", "gpt-5.4", Wire.Responses),
+        ("chatgpt/gpt-5.4", "chatgpt", "gpt-5.4", Wire.Responses),
+        ("openrouter/anthropic/claude-haiku-5.5", "openrouter", "anthropic/claude-haiku-5.5", Wire.Completions),
+        ("opencode-go/kimi-k3", "opencode-go", "kimi-k3", Wire.Completions),
+        ("opencode-go/minimax-m3", "opencode-go", "minimax-m3", Wire.Messages),
+        ("opencode-go/gpt-5.6-luna", "opencode-go", "gpt-5.6-luna", Wire.Responses),
+        ("opencode/claude-opus-5", "opencode", "claude-opus-5", Wire.Messages),
+    ] {
+        let target = choose(name, known)?
+        assert target.provider.name == provider && target.model == model && target.provider.wire == wire
+    }
+    assert (try choose("nowhere/model", known)) is .Err(_)
+    assert (try choose("openai/", known)) is .Err(_)
+}
+
+test "the user's file adds a server and redirects a standard provider" {
+    let known = all_providers("{\"lab\":{\"url\":\"http://gpu:8000/v1/\"},\"openai\":{\"url\":\"https://proxy/v1\",\"wire\":\"completions\"}}")?
+    let lab = choose("lab/qwen", known)?
+    assert lab.provider == Provider { name: "lab", url: "http://gpu:8000/v1", key: "", wire: .Completions, custom: true }
+    let openai = choose("gpt-5.4", known)?
+    assert openai.provider.url == "https://proxy/v1" && openai.provider.key == "OPENAI_API_KEY" && openai.provider.wire == Wire.Completions
+    for place in ["", ",\"url\":\"https://opencode.ai/zen/v1/\""] {
+        let renamed = all_providers("{\"opencode\":{\"key\":\"MY_KEY\"$place}}")?
+        let claude = choose("opencode/claude-opus-5", renamed)?
+        assert claude.provider.key == "MY_KEY" && claude.provider.wire == Wire.Messages && !claude.provider.custom
+    }
+    for bad in ["[]", "{\"lab\":{}}", "{\"lab\":{\"url\":\"ftp://x\"}}", "{\"lab\":{\"url\":\"https://x\",\"wire\":\"soap\"}}"] {
+        assert (try all_providers(bad)) is .Err(_)
+    }
+}
+
+test "only the address of ChatGPT gets the login of Codex" {
+    provide { std.sys.Host } {
+        let place = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move place)
+        let home = place.path()
+        let file = "$home/.config/nix-store-shopper/providers.json"
+        for directory in ["$home/.codex", "$home/.config/nix-store-shopper"] { std.sys.Fs.make_dir_all(directory)? }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("LAB_KEY", "lab")])?) } {
+            assert (try connect_provider("chatgpt/gpt-5.4")) is .Err(_)
+            std.sys.write_text(file, "{\"chatgpt\":{\"url\":\"https://lab/v1\",\"key\":\"LAB_KEY\"}}")?
+            assert connect_provider("chatgpt/gpt-5.4")?.secret == "lab"
+            std.sys.write_text("$home/.codex/auth.json", "{\"tokens\":{\"access_token\":\"login\",\"account_id\":\"me\"}}")?
+            let own = connect_provider("chatgpt/gpt-5.4")?
+            assert own.secret == "lab" && own.account.is_empty()
+            std.sys.write_text(file, "{\"chatgpt\":{\"url\":\"https://lab/v1\"}}")?
+            let open = connect_provider("chatgpt/gpt-5.4")?
+            assert open.secret.is_empty() && open.account.is_empty() && !list_providers()?.contains("login of the Codex CLI")
+            std.sys.Fs.remove(file)?
+            let signed = connect_provider("chatgpt/gpt-5.4")?
+            assert signed.secret == "login" && signed.account == "me"
+        }
+    }
+}
+
+test "the end of a token is read and a malformed token has none" {
+    assert expiry("e30.eyJleHAiOjE3NjcwMDAwMDB9.sig") == 1767000000
+    assert expiry("not a token") == 0 && expiry("a.b.c") == 0
+}

@@ -1,29 +1,168 @@
-nixr_read() {
-  local line status=0
-  printf '"%s"\n' "$1" >&"${NIX_REPL[1]}"
-  while IFS= read -r line <&"${NIX_REPL[0]}"; do
+# shellcheck shell=bash
+nixr_home='' NIXR_IN='' NIXR_OUT=''
+
+nixr_parse() { { nix-instantiate --parse --expr "with { }; $1" > /dev/null; } 2>&1; }
+
+nixr_binds() { nixr_parse "{$1"$'\n}' > /dev/null && nixr_parse "let $1"$'\nin 0' > /dev/null; }
+
+nixr_trim() {
+  code=${code#"${code%%[![:space:]]*}"}
+  code=${code%"${code##*[![:space:]]}"}
+}
+
+# Bash writes every line on its own. A REPL that quits can be gone before a second one.
+nixr_send() {
+  local line marker=nixr-$SRANDOM-$SRANDOM status=0
+  if [[ $1 =~ ^:q(uit)?([[:space:]]|$) ]]; then printf '%s\n' "$1" >&"$NIXR_IN"; else printf '%s\n"%s"\n' "$1" "$marker" >&"$NIXR_IN"; fi
+  while IFS= read -r line <&"$NIXR_OUT"; do
     while [[ $line =~ $'\e['[0-9\;]*m ]]; do line=${line/"${BASH_REMATCH[0]}"/}; done
-    if [[ $line == "\"$1\"" ]]; then return "$status"; fi
+    if [[ $line == "\"$marker\"" ]]; then return "$status"; fi
     if [[ $line == error:* ]]; then status=1; fi
     if [[ -n $line ]]; then printf '%s\n' "$line"; fi
   done
+  touch "$nixr_home/ended"
+  echo 'The Nix REPL ended. The next cell starts a new one without the earlier names.'
   return 1
 }
 
-nixr_parse() { nix-instantiate --parse --expr "with { }; $1" 2>&1 > /dev/null; }
+# A trace can print any text, so only a result that carries the token counts.
+nixr_value() {
+  local report token=value-$SRANDOM-$SRANDOM
+  report=$(nixr_send "\"$token\" + ($1)")
+  value=${report##*$'\n'}
+  if [[ $value != "\"$token"*\" ]]; then
+    printf '%s\n' "$report"
+    return 1
+  fi
+  if [[ $report == *$'\n'* ]]; then printf '%s\n' "${report%$'\n'*}"; fi
+  value=${value#"\"$token"}
+  value=${value%\"}
+}
+
+nixr_start() {
+  if [[ -n $NIXR_IN && ! -e $nixr_home/ended ]]; then return; fi
+  if [[ $BASHPID != "$$" ]]; then
+    echo 'nixr: start the REPL with a plain call before using it in a pipeline or subshell' >&2
+    return 1
+  fi
+  if [[ -n $NIXR_IN ]]; then
+    exec {NIXR_OUT}<&- {NIXR_IN}>&-
+    NIXR_IN='' NIXR_OUT=''
+  fi
+  if ! nixr_home=$(mktemp -d "$HOME/.nixr-XXXXXXXX"); then
+    nixr_home=''
+    echo 'nixr: the REPL needs a private directory in the home and did not start' >&2
+    return 1
+  fi
+  coproc NIX_REPL { export NIXR_RESULT=$nixr_home/result; exec nix repl --quiet --option allow-unsafe-native-code-during-evaluation true --file '<nixpkgs>' 2>&1; }
+  exec {NIXR_OUT}<&"${NIX_REPL[0]}" {NIXR_IN}>&"${NIX_REPL[1]}"
+  nixr_send ':a import /boot/rlm.nix lib' > /dev/null
+}
+
+nixr_define() {
+  local report value source=$HOME/cell-$SRANDOM-$SRANDOM.nix
+  printf 'with { };\nrec {%s\n}\n' "$1" > "$source"
+  if ! report=$(nixr_send ":a { _cell = rec {$1"$'\n}; }'); then
+    printf '%s\n' "$report"
+    return 1
+  fi
+  if ! nixr_value "_runInOrder $source _cell"; then
+    nixr_send ':a { _cell = { }; }' > /dev/null
+    return 1
+  fi
+  nixr_send ':a _cell' > /dev/null
+  if [[ -n ${2-} ]]; then printf 'defined %s\n' "$value"; fi
+}
+
+nixr_show() {
+  local report value
+  if ! report=$(nixr_send ":a { _ = ($1"$'\n); }'); then
+    printf '%s\n' "$report"
+    return 1
+  fi
+  nixr_value '_typeOf _' || return
+  case $value in
+    string)
+      nixr_value '_file _' || return
+      cat "$value"
+      if [[ -n $(tail -c 1 "$value") ]]; then echo; fi
+      ;;
+    list) nixr_send ':p _' ;;
+    *) nixr_send _ ;;
+  esac
+  # The value is known here. Errors inside a list or set are part of the shown text.
+  [[ ! -e $nixr_home/ended ]]
+}
+
+nixr_blank() {
+  if [[ $1 =~ ^[[:space:]]*$ ]]; then return; fi
+  [[ $1 =~ ^[[:space:]]*(#|/\*) ]] && nixr_parse "{$1"$'\n}' > /dev/null && nixr_parse "[$1"$'\n]' > /dev/null
+}
+
+nixr_split() {
+  local code=$1 head='' place line column
+  bindings='' body=''
+  if nixr_binds "$code"; then bindings=$code; return; fi
+  if nixr_binds "$code"$'\n;'; then bindings=$code$'\n;'; return; fi
+  if problem=$(nixr_parse "$code"); then body=$code; return; fi
+  place=$(nixr_parse "{$code"$'\n}')
+  if [[ $place =~ :([0-9]+):([0-9]+): ]]; then
+    line=${BASH_REMATCH[1]} column=${BASH_REMATCH[2]}
+    head=$(head -n "$line" <<< "$code")
+    if [[ $line == 1 ]]; then head=${head:0:column}; fi
+  fi
+  while [[ $head == *';'* ]]; do
+    head=${head%;*}
+    if nixr_parse "let $head; in 0" > /dev/null && nixr_binds "$head;"; then
+      bindings="$head;" body=${code:${#head}+1}
+      if problem=$(nixr_parse "$body"); then return; fi
+      break
+    fi
+  done
+  if [[ $problem == *"unexpected '='"* ]]; then problem=$place; fi
+  return 1
+}
+
+nixr_split_ended() {
+  local code=$1 head=$1 first tail
+  if nixr_split "$code"; then return; fi
+  first=$problem
+  while [[ $head == *';'* ]]; do
+    head=${head%;*}
+    tail=${code:${#head}+1}
+    if nixr_blank "$tail" && nixr_split "$head $tail" && [[ -n $body ]]; then return; fi
+  done
+  problem=$first
+  return 1
+}
 
 nixr() {
-  local expression=${1:?usage: nixr EXPRESSION} problem marker=nixr-$SRANDOM-$SRANDOM
-  expression=${expression//$'\n'/ }
-  if [[ $expression != :* ]] && ! problem=$(nixr_parse "$expression") \
-    && ! nixr_parse "{ $expression; }" > /dev/null; then
+  local code bindings body problem
+  if [[ $# -gt 0 ]]; then code=$1; else code=$(cat); fi
+  nixr_trim
+  if [[ -z $code ]]; then
+    echo 'usage: nixr CELL, or a cell on standard input' >&2
+    return 1
+  fi
+  nixr_start || return
+  if [[ $code == :* ]]; then
+    if [[ $code == *$'\n'* ]]; then echo 'nixr: a REPL command is one line. Longer expressions work as a cell' >&2; return 1; fi
+    case ${code%%[[:space:]]*} in
+      :p | :print | :t | :type | :doc | :b | :bl | :log | :sh | :q | :quit | ':?') ;;
+      *) echo 'nixr: write bindings as a cell. Of the REPL commands only :p, :t, :doc, :b, :bl, :log, :sh and :q work here' >&2; return 1 ;;
+    esac
+    if [[ $code == *[[:space:]]* ]] && ! problem=$(nixr_parse "${code#*[[:space:]]}"); then
+      printf '%s\n' "$problem" >&2
+      return 1
+    fi
+    nixr_send "$code"
+    return
+  fi
+  if ! nixr_split_ended "$code"; then
     printf '%s\n' "$problem" >&2
     return 1
   fi
-  if [[ -z ${NIX_REPL_PID-} ]]; then
-    coproc NIX_REPL { exec nix repl --quiet --file '<nixpkgs>' 2>&1; }
-    nixr_read "$marker" > /dev/null
-  fi
-  printf '%s\n' "$expression" >&"${NIX_REPL[1]}"
-  nixr_read "next-$marker"
+  if [[ -z $body ]]; then nixr_define "$bindings" show; return; fi
+  if [[ -n $bindings ]]; then nixr_define "$bindings" || return; fi
+  nixr_show "$body"
 }

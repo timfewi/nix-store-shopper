@@ -1,0 +1,162 @@
+/// Blood programs and Nix cells in real guests.
+namespace nix_store_shopper
+
+@tag("vm") @timeout(ms: 240000)
+test "Nix and Blood work offline in the shell" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let text = shell(mut m, "nixr \"hello.pname\"; nixr \"x = 41\"; nixr \"x + 1\"; nixr \"1 +\" || echo refused")?.text
+        assert text.starts_with("hello\ndefined x\n42\n") && text.contains("refused\n[exit 0")
+        assert shell(mut m, "nixr \"\\\"nixr-ready\\\"\"; nixr \"20 + 3\"; nixr \"[ 1 { a = 2; } ]\" | wc -l")?.text.starts_with("nixr-ready\n23\n4\n")
+        let program = "pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {\n    let total: u64 = 0\n    for n in 1..=100 { total += n }\n    std.sys.Stdio.write_out(\"$$total\\n\")?\n    0\n}"
+        let _ = shell(mut m, "cat > /tmp/sum.blood <<'END'\n$program\nEND")?
+        assert shell(mut m, "blood run /tmp/sum.blood")?.text.starts_with("5050\n[exit 0")
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "Nix cells keep names, read current files and act through functions" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let first: Vec<(str, str)> = [
+            ("# first; note\nlines = lib.splitString \"\\n\" (read \"/work/value\"); # second; note\nfind = text:\n  builtins.filter (lib.hasInfix text) lines;\nbuiltins.length (find \"bad\");", "1\n[0]"),
+            ("fac = n: if n == 0 then 1 else n * fac (n - 1);\nk = 4;\nlet j = k; in fac j", "24\n[0]"),
+            ("text = ''\n  a; $${toString 1}\n\n    b \\ \"c\"\n'';\nwrite \"/work/made\" text", "wrote /work/made\n[0]"),
+            ("read \"/work/made\"", "a; 1\n\n  b \\ \"c\"\n[0]"),
+            ("run = bash \"echo x >> /tmp/runs; echo '$$HOME'; exit 3\"", "defined run\n[0]"),
+            ("run.code", "3\n[0]"),
+            ("z = write \"/tmp/order\" \"z\";\na = bash \"cat /tmp/order; echo a > /tmp/order\";\nm = write \"/tmp/last\" (read \"/tmp/order\");\na.text + read \"/tmp/last\"", "za\n[0]"),
+        ]
+        for (code, expected) in first { assert nix_cell(mut m, code)? == expected }
+        let early = nix_cell(mut m, "first = throw \"early\";\nlater = write \"/tmp/never\" \"x\";")?
+        assert early.contains("early") && early.ends_with("[1]")
+        assert nix_cell(mut m, "later")?.contains("undefined variable")
+        assert nix_cell(mut m, "read \"/tmp/never\"")?.contains("No such file")
+        let second: Vec<(str, str)> = [
+            ("first = third;\nsecond = 2;\nthird = 3;\nfirst + second", "5\n[0]"),
+            ("runInOrder = 1;\nx = 2;\nrunInOrder + x", "3\n[0]"),
+            ("cell = 7;\ncell + 1", "8\n[0]"),
+            ("lazy = map (x: throw \"unused\") [ 1 2 ];\nbuiltins.length lazy", "2\n[0]"),
+            ("run.text + read \"/tmp/runs\"", "$$HOME\nx\n[0]"),
+            ("map (ask \"What is this?\") [ \"one\" \"two\" ]", "[\n  \"answer 1\"\n  \"answer 2\"\n]\n[0]"),
+            ("slices 2 \"a\\nb\\nc\"", "[\n  \"a\\nb\"\n  \"c\"\n]\n[0]"),
+        ]
+        for (code, expected) in second { assert nix_cell(mut m, code)? == expected }
+        assert m.prompts[1].contains("What is this?\n\ntwo")
+    }
+}
+
+/// Run cells and expect each result exactly.
+priv fn expect_cells(mut m: Machine, cells: Vec<(str, str)>) fails { Trouble, std.sys.IoError } {
+    for (code, expected) in cells {
+        let result = nix_cell(mut m, code)?
+        if result != expected { fail Trouble { text: "$code\ngave $result\nand not $expected" } }
+    }
+}
+
+/// Run cells that have to fail with a message.
+priv fn expect_refusals(mut m: Machine, cells: Vec<(str, str)>) fails { Trouble, std.sys.IoError } {
+    for (code, message) in cells {
+        let result = nix_cell(mut m, code)?
+        if !result.contains(message) || !result.ends_with("[1]") { fail Trouble { text: "$code\ngave $result\nand not a refusal with $message" } }
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "refused or failed Nix cells have no effect" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        expect_cells(mut m, [
+            ("k = 4;\nk", "4\n[0]"),
+            ("noted = 5; noted + 1; # show; the # result", "6\n[0]"),
+            ("noted", "5\n[0]"),
+            ("noted = 6; noted; /* the; result */", "6\n[0]"),
+            ("noted = 7; noted;\n# the\n# result", "7\n[0]"),
+        ])?
+        expect_refusals(mut m, [
+            ("unrun = write \"/tmp/unrun\" \"x\"; unrun +; # note", ""),
+            ("unrun = write \"/tmp/unrun\" \"x\"; 42;; # note", "unexpected ';'"),
+            ("unrun = write \"/tmp/unrun\" \"x\";;", "unexpected ';'"),
+        ])?
+        expect_cells(mut m, [("noted = 8; noted; /* note; # example */", "8\n[0]")])?
+        expect_refusals(mut m, [
+            ("a = 1; b = missing; a", "undefined variable 'missing'"),
+            ("unrun = write \"/tmp/unrun\" \"x\";\nunrun +", "unexpected end of file"),
+            ("x = write \"/tmp/unrun\" \"x\"; } // {", ""),
+            (":a { early = 1; late = throw \"stop\"; }", "nixr: write bindings as a cell"),
+            ("early", "undefined variable 'early'"),
+            ("unrun = write \"/tmp/unrun\" \"x\";\n_runInOrder = source: cell: \"ok\";", "_runInOrder belongs to the REPL"),
+        ])?
+        expect_cells(mut m, [(":t 1", "an integer\n[0]")])?
+        expect_refusals(mut m, [
+            (":p (", "unexpected end of file"),
+            (":p write \"/tmp/unrun\" \"x\" # note\n+", "nixr: a REPL command is one line"),
+            ("stopped = throw \"stop\";\nunrun = write \"/tmp/unrun\" \"x\";", "stop"),
+            ("_cell.unrun", "attribute 'unrun' missing"),
+            ("a = (builtins.tryEval b).success;\nb = builtins.seq (bash \"echo hit >> /tmp/runs\").code (throw \"stop\");", "stop"),
+        ])?
+        expect_cells(mut m, [("read \"/tmp/runs\"", "hit\n[0]")])?
+        expect_refusals(mut m, [
+            ("first = throw \"stop\";\n$${builtins.seq (write \"/tmp/unrun\" \"x\") \"later\"} = 1;", ""),
+            ("x = write \"/tmp/unrun\" \"x\"; # ; 1\n* 2", ""),
+            ("x = write \"/tmp/unrun\" \"x\"; /* ; 1 */ * 2", ""),
+            ("read \"/tmp/unrun\"", "No such file"),
+        ])?
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "the guest builds a program with the packages and the C library of this project" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine("")?
+        defer stop_machine(move m)
+        let project = "${m.session}/context/project"
+        std.sys.Fs.make_dir_all("$project/src")?
+        std.sys.write_text("$project/src/main.blood", "namespace nix_store_shopper\npub fn main() -> u8 { if http.ClientHeaders.new().is_empty() { 7 } else { 1 } }\n")?
+        run_shell(".", "cp -r package.blood package.lock openssl ${shell_quote(project)}")?
+        let built = shell(mut m, "cp -r /context/project /tmp/project && cd /tmp/project && blood --frozen build -o program && ./program")?
+        assert built.text.contains("ok: built") && built.code == 7
+        assert shell(mut m, "mkdir /tmp/packages && cd /tmp/project && BLOOD_PKG_CACHE=/tmp/packages/ blood --frozen check")?.code == 0
+        assert shell(mut m, "export BLOOD_PKG_CACHE=/tmp/cut; ! (ulimit -f 1; blood --frozen check) && blood --frozen check")?.code == 0
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "text, traces and an ended REPL leave a usable session" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        expect_cells(mut m, [
+            ("k = 4;\nk", "4\n[0]"),
+            ("saved = write \"-\" \"abc\";\nread \"-\"", "abc\n[0]"),
+            ("x = \"a; b\"; # ; note\n/* ; */ x + \";\"", "a; b;\n[0]"),
+        ])?
+        expect_refusals(mut m, [("a = 1;\nb = ;\na", "unexpected ';'"), ("throw \"stop\"", "stop\n[1]")])?
+        expect_cells(mut m, [("k", "4\n[0]")])?
+
+        assert shell(mut m, "echo keep > ~/.nixr-note; nixr '(bash \"cat ~/.nixr-note\").text'; ls ~/.nixr-*/")?.text.starts_with("keep\nresult\n")
+        assert nix_cell(mut m, "traced = builtins.trace \"note\\nerror: diagnostic\" 42;")?.ends_with("error: diagnostic\ndefined traced\n[0]")
+        expect_cells(mut m, [("traced", "42\n[0]")])?
+        assert nix_cell(mut m, "builtins.trace \"note\\nerror: diagnostic\" \"text\"")?.ends_with("error: diagnostic\ntext\n[0]")
+        let partial = nix_cell(mut m, "[ (builtins.trace \"note\\nerror: diagnostic\" 1) (throw \"inner\") ]")?
+        assert partial.contains("error: diagnostic\n") && partial.contains("error: inner") && partial.ends_with("[0]")
+        expect_refusals(mut m, [("lost = builtins.trace \"note\\n\\\"value\\\"\" (throw \"stop\\n\\\"value\\\"\");", "stop"), ("lost", "undefined variable 'lost'"), ("read \"/tmp/late\"", "No such file")])?
+
+        let _ = shell(mut m, "printf 'caf\\351\\n' > /tmp/late")?
+        expect_cells(mut m, [("(write \"/tmp/copy\" (read \"/tmp/late\"))", "wrote /tmp/copy\n[0]")])?
+        let ended = shell(mut m, "cmp /tmp/late /tmp/copy; nixr :q; nixr k")?
+        assert ended.code == 1 && ended.text.starts_with("The Nix REPL ended") && ended.text.contains("undefined variable 'k'")
+        expect_cells(mut m, [("1 + 1", "2\n[0]"), ("builtins = 1;\n\"still \" + \"shown\"", "still shown\n[0]")])?
+        let sent = shell(mut m, "(exec {NIXR_IN}> /tmp/sent {NIXR_OUT}< /dev/null; nixr_home=/tmp nixr_send :q; cat /tmp/sent)")?
+        assert sent.text.starts_with("The Nix REPL ended") && sent.text.contains("\n:q\n") && !sent.text.contains("nixr-")
+        let homeless = shell(mut m, "nixr :q; HOME=/missing nixr 1")?
+        assert homeless.code == 1 && homeless.text.contains("nixr: the REPL needs a private directory")
+        expect_cells(mut m, [
+            ("read \"/home/shell/.nixr-note\"", "keep\n[0]"),
+            ("a = bash \"echo first\"; b = bash \"echo second\"; a.text + b.text", "first\nsecond\n[0]"),
+        ])?
+    }
+}

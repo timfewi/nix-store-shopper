@@ -1,0 +1,89 @@
+/// List prices in USD per million tokens, for the estimate at the end of a turn.
+namespace nix_store_shopper
+
+/// Input, output, cached input and stored input. Above `edge` input tokens the prices are multiplied.
+@derive(Copy, Eq, Show)
+priv struct Price {
+    input: f64
+    output: f64
+    cached: f64
+    stored: f64
+    edge: u64 = 0
+    more_input: f64 = 1.0
+    more_output: f64 = 1.0
+}
+
+/// The longest matching prefix counts, so dated releases of a model share its price.
+priv const PRICES: str = r#"
+claude-fable-5-2   8     40   0.2   10
+claude-fable-5-1   10    50   0.25  12.5
+claude-opus-5-6    4     20   0.2   5
+claude-opus-5-5    4     20   0.2   5
+claude-opus        5     25   0.5   6.25
+claude-sonnet-5-6  2     10   0.1   2.5
+claude-sonnet-5-5  2     10   0.1   2.5
+claude-sonnet-5    2     10   0.2   2.5
+claude-sonnet-4    3     15   0.3   3.75
+claude-haiku-5-5   0.1   0.5  0.01  0.125  100000  5  5
+claude-haiku-4-5   1     5    0.1   1.25
+gpt-6-astra        10    50   1     12.5   272000  2  1.5
+gpt-5.6-sol        4     20   0.4   5      272000  2  1.5
+gpt-5.6-terra      2     12   0.2   2.5    272000  2  1.5
+gpt-5.6-luna       0.2   1.2  0.02  0.25   272000  2  1.5
+gpt-5.5            5     30   0.5   0      272000  2  1.5
+gpt-5.4            2.5   15   0.25  0      272000  2  1.5
+gpt-5.4-mini       0.75  4.5  0.075 0
+gpt-5.4-nano       0.2   1.25 0.02  0
+gpt-5.3-codex      1.75  14   0.175 0
+"#
+
+priv fn amount(words: Vec<str>, at: u64, empty: f64) -> f64 {
+    if at < words.len() { std.num.parse_f64(words[at]) ?? empty } else { empty }
+}
+
+/// Pro models and unknown ones have no entry. A subscription has no price per token.
+priv fn price(provider: str, model: str) -> Option<Price> {
+    if (provider != "anthropic" && provider != "openai" && provider != "opencode") || model.contains("-pro") { return .None }
+    let best = ""
+    let found: Option<Price> = .None
+    for line in PRICES.lines() {
+        let words = line.split_whitespace()
+        if words.len() < 5 || !model.starts_with(words[0]) || words[0].len() <= best.len() { continue }
+        best = words[0].clone()
+        found = .Some(Price {
+            input: amount(words, 1, 0.0), output: amount(words, 2, 0.0), cached: amount(words, 3, 0.0), stored: amount(words, 4, 0.0),
+            edge: amount(words, 5, 0.0).to_u64(), more_input: amount(words, 6, 1.0), more_output: amount(words, 7, 1.0),
+        })
+    }
+    found
+}
+
+/// A price that the provider reported counts before the list.
+priv fn cost(usage: Usage, listed: Option<Price>) -> Option<f64> {
+    if usage.usd is .Some(_) { return usage.usd }
+    let .Some(p) = listed else { return .None }
+    let long = p.edge > 0 && usage.input + usage.cached + usage.stored > p.edge
+    let input = usage.input.to_f64() * p.input + usage.cached.to_f64() * p.cached + usage.stored.to_f64() * p.stored
+    let output = usage.output.to_f64() * p.output
+    .Some((input * (if long { p.more_input } else { 1.0 }) + output * (if long { p.more_output } else { 1.0 })) / 1000000.0)
+}
+
+priv fn near(a: f64, b: f64) -> bool { a - b < 0.0000001 && b - a < 0.0000001 }
+
+test "the price follows the model, the length of the request and the provider's own report" {
+    let haiku = price("anthropic", "claude-haiku-5-5")
+    assert near(cost(Usage { input: 50000, output: 1000, cached: 10000, stored: 4000 }, haiku) ?? 0.0, 0.0061)
+    assert near(cost(Usage { input: 200000, output: 1000 }, haiku) ?? 0.0, 0.1025)
+    let listed: Vec<(str, str, f64)> = [
+        ("anthropic", "claude-opus-5-6", 4.0), ("anthropic", "claude-opus-4-8", 5.0), ("anthropic", "claude-haiku-4-5-20251001", 1.0),
+        ("openai", "gpt-5.4-mini", 0.75), ("openai", "gpt-5.4", 2.5), ("opencode", "claude-sonnet-5", 2.0),
+    ]
+    for (provider, model, input) in listed {
+        let .Some(found) = price(provider, model) else { fail Trouble { text: "$model has no price" } }
+        assert found.input == input
+    }
+    for (provider, model) in [("chatgpt", "gpt-5.4"), ("opencode-go", "gpt-5.6-luna"), ("openai", "gpt-5.4-pro"), ("anthropic", "claude-new")] {
+        assert price(provider, model).is_none()
+    }
+    assert cost(Usage { usd: .Some(0.5) }, haiku) == .Some(0.5) && cost(Usage { input: 1 }, .None).is_none()
+}

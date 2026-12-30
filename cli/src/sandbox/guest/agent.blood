@@ -1,0 +1,288 @@
+namespace nix_store_shopper
+
+priv const SECOND: u64 = 1_000_000_000
+priv const WORK: str = "/state/work"
+priv const ANSWERS: str = "/run/ask"
+priv const CHECK_LOG: str = "/state/check.log"
+priv const CHECK_REST: str = "The guest of the check is gone. Run its command in /work to see everything"
+priv const ASK_LIMIT: u64 = 1048576
+priv const PATCH_LIMIT: u64 = 8388608
+priv const OUTPUTS: u64 = 32
+priv const OUTPUT_LIMIT: u64 = 8388608
+priv const PATCH: str = "/state/patch"
+
+priv enum Control { Line { text: str }, Expired, Closed }
+
+priv fn since(start: u64) -> str needs { std.sys.Clock } {
+    let ms = (std.sys.Clock.now() - start) / 1_000_000
+    "${ms / 1000}.${ms % 1000 / 100} s"
+}
+
+/// Keep both ends of a long output on line boundaries. The middle stays in `path`.
+priv fn excerpt(head: str, tail: str, total: u64, source: str) -> str {
+    let cut = head.len()
+    for i in 0..head.len() { if head.byte(i) == '\n' { cut = i + 1 } }
+    let start = (tail.find("\n") ?? 0)
+    let first = head[0..cut].clone()
+    let last = tail[start..tail.len()].clone()
+    let omitted = std.u64.saturating_sub(total, first.len() + last.len())
+    "$first[$omitted of $total bytes omitted. $source]$last"
+}
+
+/// `rest` tells how to see the whole output. Empty means that the file stays.
+priv fn read_output(path: str, limit: u64, rest: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != std.sys.FileKind.File { return "[$path is no longer a regular file]" }
+    let head = std.bytes.Bytes.new()
+    if stat.len <= limit {
+        let _ = std.sys.Fs.read_at(fd, 0, stat.len, mut head)?
+        return head.into_str_lossy()
+    }
+    let half = limit / 2
+    let tail = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, half, mut head)?
+    let _ = std.sys.Fs.read_at(fd, stat.len - half, half, mut tail)?
+    let source = if !rest.is_empty() { rest.clone() } else if stat.len > OUTPUT_LIMIT { "First 8 MiB: $path" } else { "Full output: $path" }
+    excerpt(head.into_str_lossy(), tail.into_str_lossy(), stat.len, source)
+}
+
+/// Shorten every oversized output, whichever command wrote to it, so the next one has space.
+priv fn bound_outputs() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for slot in 1..OUTPUTS + 1 {
+        let fd = std.sys.Fs.open("/out/$slot", .WriteOnlyNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)?.len > OUTPUT_LIMIT { std.sys.Fs.truncate(fd, OUTPUT_LIMIT)? }
+    }
+}
+
+priv fn enter(dir: str, argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("/boot/enter")
+    cmd.args = [dir.clone()]
+    for arg in argv { cmd.args.push(arg.clone()) }
+    cmd
+}
+
+priv fn git(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/git")
+    std.sys.in_dir(mut cmd, WORK)
+    cmd.args = ["--git-dir=/state/repo", "--work-tree=$WORK"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => fail std.sys.io(.Invalid, "git ${args[0]}")
+        e => fail e
+    }
+    output.stdout
+}
+
+/// The tree depends on the seed and the workspace alone, not on earlier snapshots.
+/// Paths of the seed stay tracked even when an ignore rule matches them.
+priv fn snapshot(seed: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    git(["read-tree", "--reset", seed.clone()])?
+    git(["add", "--all"])?
+    git(["write-tree"])?.trim()
+}
+
+priv fn patch_of(seed: str, tree: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    git(["diff", "--binary", "--no-ext-diff", "--no-textconv", "--output=$PATCH", seed.clone(), tree.clone()])?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(PATCH, PATCH_LIMIT)?
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
+/// Receive an order from the kernel with its text from the inbox share.
+priv fn next_order() -> Option<Order> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(order) = receive()? else { return .None }
+    .Some(Order { text: std.sys.Fs.read_text("/inbox/text") ?? fail std.sys.io(.Invalid, "inbox"), ..order })
+}
+
+priv fn prepare() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/state")?
+    std.sys.Fs.make_dir_all(ANSWERS)?
+    let copy = std.sys.command("/bin/cp")
+    copy.args = ["-r", "--no-dereference", "--preserve=mode,links", "/seed", WORK.clone()]
+    if std.sys.Process.run_status(copy)?.status != std.sys.Exit.Code(0) {
+        fail std.sys.io(.Invalid, "guest memory is too small for this project")
+    }
+    git(["init", "--quiet"])?
+    std.sys.Fs.make_dir_all("/state/repo/info")?
+    std.sys.write_text("/state/repo/info/attributes", "* -text -eol -ident -filter -working-tree-encoding\n")?
+    git(["add", "--all", "--force"])?
+    let seed = git(["write-tree"])?.trim()
+    seed
+}
+
+priv fn own(dir: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/chown")
+    cmd.args = ["-R", "--no-dereference", "shell:shell", dir.clone()]
+    if std.sys.Process.run_status(cmd)?.status != std.sys.Exit.Code(0) { fail std.sys.io(.Denied, dir) }
+}
+
+/// Rebuild a snapshot from the seed and the patch that the host kept.
+priv fn restore(seed: str, patch: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    if !patch.is_empty() {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(patch), .Standard) ?? fail std.sys.io(.Invalid, "patch encoding")
+        std.sys.Fs.write(PATCH, bytes)?
+        git(["apply", "--index", "--binary", "--whitespace=nowarn", PATCH.clone()])?
+    }
+    own(WORK)?
+    snapshot(seed)?
+}
+
+/// Run the check on an exported tree. The host orders this in a guest without a model shell.
+priv fn verify_tree(tree: str, order: Order) -> Report needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = "/state/check"
+    std.sys.Fs.make_dir_all(dir)?
+    git(["checkout-index", "--all", "--prefix=$dir/"])?
+    own(dir)?
+    let cmd = enter(dir, ["/bin/bash", "-c", order.text.clone()])
+    cmd.stdout = .File { path: CHECK_LOG.clone() }
+    cmd.stderr = .MergeStdout
+    std.sys.timeout(mut cmd, order.seconds * SECOND)
+    let start = std.sys.Clock.now()
+    let result = std.sys.Process.run_status(cmd)?
+    let output = read_output(CHECK_LOG, order.limit, CHECK_REST)?
+    let status = match result.status { .Code { code } => code.to_u64(), .Signal { number } => 128 + number.to_u64(), .Unknown => 255 }
+    let code = if result.timed_out { 124 } else { status }
+    Report { kind: "done", code, interrupted: result.timed_out, tree: tree.clone(), text: "$output\n[check exit $code · ${since(start)}]" }
+}
+
+priv fn control(mut shell: std.sys.IoChild, mut pending: std.bytes.Bytes, deadline: u64) -> Control needs { std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Expired }
+        let end = std.bytes.find_byte(pending, 0, pending.len(), '\n')
+        if end < pending.len() {
+            let text = std.text.from_utf8_lossy(pending.view_of()[0..end])
+            let rest = pending.view_of()[end + 1..pending.len()].to_vec()
+            pending.clear()
+            pending.push_bytes(rest)
+            return .Line { text }
+        }
+        let count = shell.read_stdout_within(mut pending, deadline - now) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .Expired
+            e => fail e
+        }
+        if count == 0 { return .Closed }
+    }
+}
+
+priv fn ask_id(text: str) -> bool {
+    if text.is_empty() || text.len() > 32 { return false }
+    for c in text.chars() {
+        if !"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".contains(std.text.from_scalar(c)) { return false }
+    }
+    true
+}
+
+/// Pass one sub-query to the host. After a refusal the guest answers the rest of this order itself.
+priv fn ask_host(prompt: str, mut exhausted: bool) -> Order needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if exhausted { return Order { op: "refuse", text: "ask: no sub-queries left in this turn", code: 1 } }
+    reply(Report { kind: "ask", text: prompt.clone() })?
+    let answer = next_order()? ?? fail std.sys.io(.UnexpectedEof, "host")
+    exhausted = answer.op != "answer"
+    answer
+}
+
+/// Serve `ask` in the shell. Returns whether the wait for the answer stops the command clock.
+priv fn relay(id: str, mut exhausted: bool) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let prompt = std.sys.Fs.read_regular_bounded_nofollow("/tmp/ask.$id", ASK_LIMIT) ?? std.bytes.Bytes.new()
+    let answer = if prompt.is_empty() {
+        Order { op: "refuse", text: "ask: expected at most $ASK_LIMIT bytes of input", code: 1 }
+    } else { ask_host(prompt.into_str_lossy(), mut exhausted)? }
+    std.sys.Fs.write_atomic("$ANSWERS/$id", "${answer.code}\n${answer.text}")?
+    answer.op == "answer"
+}
+
+/// Run one command in the live shell. Returns false when that shell is gone.
+/// Outputs rotate through files that only root can replace, so a command cannot block the next one.
+/// Records with another command number are stale or forged and are ignored.
+priv fn execute(mut shell: std.sys.IoChild, mut pending: std.bytes.Bytes, number: u64, order: Order) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let nul = std.text.from_scalar(0)
+    if order.text.contains(nul) {
+        reply(Report { kind: "done", code: 2, text: "The command contains a NUL byte and did not run." })?
+        return true
+    }
+    let path = "/out/${(number - 1) % OUTPUTS + 1}"
+    bound_outputs()?
+    let start = std.sys.Clock.now()
+    let deadline = start + order.seconds * SECOND
+    let exhausted = false
+    shell.write_all("$path$nul${order.text}$nul") ?? ()
+    loop {
+        let (code, interrupted, note): (u64, bool, str) = match control(mut shell, mut pending, deadline)? {
+            .Line { text } => {
+                let words = text.split(" ")
+                if words.len() == 2 && words[0] == "ask" && ask_id(words[1]) {
+                    let paused = std.sys.Clock.now()
+                    if relay(words[1], mut exhausted)? { deadline += std.sys.Clock.now() - paused }
+                    continue
+                }
+                if words.len() != 3 || words[1] != path { continue }
+                let status = std.num.parse_u64(words[2]) ?? 255
+                if words[0] == "done" { (status, false, "") } else { (status, false, " · shell exited, variables and background jobs were reset") }
+            }
+            .Expired => (124, true, " · timed out, shell restarted. Use a larger limit or run it in the background")
+            .Closed => (255, true, " · shell was replaced and restarted")
+        }
+        let output = read_output(path, order.limit, "") ?? ""
+        let gap = if output.is_empty() || output.ends_with("\n") { "" } else { "\n" }
+        reply(Report { kind: "done", code, interrupted, text: "$output$gap[exit $code · ${since(start)}$note]" })?
+        return note.is_empty()
+    }
+}
+
+/// Snapshot the workspace and run the check on that snapshot when the order asks for it.
+priv fn capture(seed: str, order: Order) -> Report needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let tree = snapshot(seed)?
+    let report = if order.op == "check" { verify_tree(tree, order)? } else { Report { kind: "done", tree: tree.clone() } }
+    report.patch = patch_of(seed, tree)?
+    report
+}
+
+/// Serve one shell lifetime. Returns false when the host closed the channel.
+priv fn serve(seed: str, mut number: u64, mut rlm: Option<Rlm>) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let shell = std.sys.spawn_io(enter(WORK, ["/bin/bash", "/boot/repl"]), std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    })?
+    defer std.sys.IoChild.abort(move shell)
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let .Some(order) = next_order()? else { return false }
+        if order.op == "bash" {
+            number += 1
+            if !execute(mut shell, mut pending, number, order)? { return true }
+        } else if order.op == "load" || order.op == "rlm" || order.op == "ask" {
+            reply(use_rlm(mut rlm, order))?
+        } else {
+            reply(capture(seed, order) catch {
+                std.sys.IoError { path, .. } => Report { kind: "done", code: 125, interrupted: true, text: "The snapshot failed at $path. Look for nested repositories, more than 8 MiB of changes or a full disk." }
+            })?
+        }
+    }
+}
+
+priv fn guest() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let seed = prepare()?
+    reply(Report { kind: "ready", tree: seed.clone() })?
+    let .Some(order) = next_order()? else { return 0 }
+    reply(Report { kind: "done", tree: restore(seed, order.text)? })?
+    let history = enter(WORK, ["/bin/bash", "-c", "git init --quiet && git add --all --force && git commit --quiet --message seed"])
+    let _ = std.sys.Process.run_status(history)?
+    let number: u64 = 0
+    let rlm: Option<Rlm> = .None
+    defer stop_rlm(move rlm)
+    while serve(seed, mut number, mut rlm)? {}
+    0
+}
+
+test "excerpts keep whole lines from both ends and name the full output" {
+    let text = excerpt("one\ntwo\nthr", "ree\nfour\n", 100, "Full output: /out/1")
+    assert text == "one\ntwo\n[86 of 100 bytes omitted. Full output: /out/1]\nfour\n"
+    assert excerpt("long", "line", 50, "Full output: /out/2") == "long[42 of 50 bytes omitted. Full output: /out/2]line"
+}
+
+test "answer names cannot leave their directory" {
+    assert ask_id("Ab3xZ9")
+    for bad in ["", "../x", "a/b", "a.b", "a b"] { assert !ask_id(bad) }
+}

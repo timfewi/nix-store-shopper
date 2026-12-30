@@ -1,0 +1,230 @@
+/// What one turn cost and did. The result goes to the user as a line, or as JSON for scripts.
+namespace nix_store_shopper
+
+priv struct Request {
+    usage: Usage = Usage {}
+    usd: Option<f64> = .None
+    ms: u64 = 0
+    failed: bool = false
+}
+
+/// A tool call. One without a result counts as failed.
+priv struct Action {
+    name: str
+    finished: bool = false
+    failed: bool = false
+    code: u64 = 0
+}
+
+/// `passed` is None without a check, without edits and when the check could not finish.
+@derive(Eq, Show)
+priv struct Outcome {
+    text: str = ""
+    passed: Option<bool> = .None
+    interrupted: bool = false
+    exported: bool = false
+    export_failed: bool = false
+}
+
+priv struct Turn {
+    running: bool = false
+    started: u64 = 0
+    requests: Vec<Request> = []
+    asked: Vec<Request> = []
+    actions: Vec<Action> = []
+    stop: str = ""
+    limited: bool = false
+    completed: bool = false
+    first_text: Option<u64> = .None
+    finishing: Option<u64> = .None
+    verified: Option<u64> = .None
+    /// The place of what is being saved.
+    saving: str = ""
+    /// Someone is reporting this turn.
+    claimed: bool = false
+    outcome: Outcome = Outcome {}
+    halted: bool = false
+}
+
+/// `ask` marks a sub-query of the guest.
+priv enum Note {
+    Begin
+    Request { ask: bool }
+    Answer { ask: bool, request: Request }
+    Text
+    Stop { reason: str }
+    Limit
+    Action { name: str }
+    Result { failed: bool, code: u64 }
+    Finishing { completed: bool }
+    /// Something is being saved. The next stage says where it is.
+    Saving { path: str }
+    Stage { outcome: Outcome }
+    Verified
+    End
+    /// The program is ending, so no turn starts any more.
+    Halt
+}
+
+priv fn replace_last(mut requests: Vec<Request>, request: Request) {
+    if !requests.is_empty() { requests[requests.len() - 1] = request.clone() }
+}
+
+priv fn record(mut turn: Turn, note: Note, now: u64) {
+    match note {
+        .Begin => if !turn.halted { turn = Turn { running: true, started: now } }
+        .Request { ask } => if ask { turn.asked.push(Request { failed: true }) } else { turn.requests.push(Request {}) }
+        .Answer { ask, request } => if ask { replace_last(mut turn.asked, request) } else { replace_last(mut turn.requests, request) }
+        .Text => if turn.first_text.is_none() { turn.first_text = .Some(now) }
+        .Stop { reason } => turn.stop = reason.clone()
+        .Limit => turn.limited = true
+        .Action { name } => turn.actions.push(Action { name: name.clone() })
+        .Result { failed, code } => if !turn.actions.is_empty() {
+            let last = turn.actions.len() - 1
+            turn.actions[last].finished = true
+            turn.actions[last].failed = failed
+            turn.actions[last].code = code
+        }
+        .Finishing { completed } => {
+            turn.completed = completed
+            turn.finishing = .Some(now)
+        }
+        .Saving { path } => turn.saving = path.clone()
+        .Stage { outcome } => {
+            turn.outcome = outcome.clone()
+            turn.saving = ""
+        }
+        .Verified => turn.verified = .Some(now)
+        .End => turn.running = false
+        .Halt => turn.halted = true
+    }
+}
+
+priv fn milliseconds(from: u64, to: u64) -> u64 { (std.u64.saturating_sub(to, from) + 500_000) / 1_000_000 }
+
+priv fn flag(value: Option<bool>) -> str {
+    match value { .Some(true) => "true", .Some(false) => "false", .None => "null" }
+}
+
+priv struct Total { usage: Usage = Usage {}, usd: Option<f64> = .Some(0.0), ms: u64 = 0 }
+
+/// The cost is unknown as soon as one request has no price.
+priv fn total(turn: Turn) -> Total {
+    let sum = Total {}
+    let requests = turn.requests.clone()
+    for request in turn.asked { requests.push(request.clone()) }
+    for request in requests {
+        sum.usage = add_usage(sum.usage, request.usage)
+        sum.ms += request.ms
+        sum.usd = if sum.usd is .Some(all) && request.usd is .Some(one) { .Some(all + one) } else { .None }
+    }
+    sum
+}
+
+/// Everything about the session that the numbers of a turn belong to.
+priv struct Label {
+    model: str
+    mode: str
+    plain: bool
+    tools: Vec<Tool>
+}
+
+priv fn origin_name(origin: Origin) -> str {
+    match origin { .Guest => "guest", .Host => "host", .Cloud => "cloud", .Memory => "memory" }
+}
+
+priv fn metrics(turn: Turn, label: Label, now: u64) -> str {
+    let sum = total(turn)
+    let truth: fn(bool) -> str = { value => if value { "true" } else { "false" } }
+    let failures: u64 = 0
+    let commands: u64 = 0
+    let names: Vec<str> = []
+    for action in turn.actions {
+        if !action.finished || action.failed { failures += 1 } else if action.code > 0 { commands += 1 }
+        let place = "unknown"
+        for tool in label.tools { if tool.name == action.name { place = origin_name(tool.place) } }
+        names.push(quote("$place/${action.name}"))
+    }
+    let lost: u64 = 0
+    for request in turn.asked { if request.failed { lost += 1 } }
+    let end = turn.verified ?? now
+    let checking = if turn.finishing is .Some(start) { milliseconds(start, end) } else { 0 }
+    object([
+        ("model", quote(label.model)), ("mode", quote(label.mode)), ("baseline", truth(label.plain)),
+        ("interrupted", truth(turn.halted)), ("modelCompleted", truth(turn.completed)), ("callLimitReached", truth(turn.limited)),
+        ("stopReason", if turn.stop.is_empty() { "null" } else { quote(turn.stop) }),
+        ("verificationPassed", flag(turn.outcome.passed)),
+        ("verificationInterrupted", truth(turn.outcome.interrupted || (turn.halted && turn.finishing.is_some() && turn.verified.is_none()))),
+        ("patchExported", truth(turn.outcome.exported)), ("exportFailed", truth(turn.outcome.export_failed)),
+        ("modelCalls", "${turn.requests.len()}"), ("subQueries", "${turn.asked.len()}"), ("subQueryFailures", "$lost"),
+        ("toolCalls", "${turn.actions.len()}"), ("toolFailures", "$failures"), ("commandFailures", "$commands"),
+        ("tools", array(names)),
+        ("inferenceMs", "${sum.ms}"), ("verificationMs", "$checking"), ("totalMs", "${milliseconds(turn.started, now)}"),
+        ("firstTextMs", if turn.first_text is .Some(at) { "${milliseconds(turn.started, at)}" } else { "null" }),
+        ("input", "${sum.usage.input}"), ("output", "${sum.usage.output}"),
+        ("cacheRead", "${sum.usage.cached}"), ("cacheWrite", "${sum.usage.stored}"),
+        ("estimatedUSD", if sum.usd is .Some(usd) { std.json.encode(usd) } else { "null" }),
+    ])
+}
+
+/// The task that waits for signals reports an interrupted turn, so this service is shared between tasks.
+priv shareable service Meter {
+    fn note(note: Note);
+    /// The turn so far. None between two turns.
+    fn turn() -> Option<Turn>;
+    /// The turn for its one report. None when the other task reports it already.
+    fn claim() -> Option<Turn>;
+}
+
+priv fn new_turn() -> std.sync.Mutex<Turn> { std.sync.Mutex.new<Turn>(Turn {}) }
+
+priv fn drop_turn(move turn: std.sync.Mutex<Turn>) { let _ = std.sync.Mutex.into_inner(move turn) }
+
+priv layer LiveMeter: Meter needs { std.sys.Clock } {
+    let state: std.sync.Mutex<Turn> = new_turn()
+    defer drop_turn(move state)
+
+    fn note(note: Note) {
+        let now = std.sys.Clock.now()
+        std.sync.Mutex.with(state, { mut turn => record(mut turn, note, now) })
+    }
+
+    fn turn() -> Option<Turn> { std.sync.Mutex.with(state, { mut turn => if turn.running { .Some(turn.clone()) } else { .None } }) }
+
+    fn claim() -> Option<Turn> {
+        std.sync.Mutex.with(state, { mut turn =>
+            if !turn.running || turn.claimed { .None } else {
+                turn.claimed = true
+                .Some(turn.clone())
+            }
+        })
+    }
+}
+
+test "a turn sums its requests, tools and time" {
+    let turn = Turn {}
+    let tools: Vec<Tool> = [Tool { name: "bash", about: "", schema: "{}", place: .Guest }]
+    let notes: Vec<Note> = [
+        .Begin, .Request { ask: false }, .Text,
+        .Answer { ask: false, request: Request { usage: Usage { input: 5, output: 2, cached: 1 }, usd: .Some(0.25), ms: 40 } },
+        .Action { name: "bash" }, .Result { failed: false, code: 2 }, .Action { name: "gone" },
+        .Request { ask: true }, .Stop { reason: "stop" }, .Finishing { completed: true },
+    ]
+    for i in 0..notes.len() { record(mut turn, notes[i], (i + 1) * 1_000_000) }
+    let label = Label { model: "m", mode: "shell", plain: false, tools }
+    assert metrics(turn, label, 20_000_000).contains("\"interrupted\":false")
+    record(mut turn, .Halt, 20_000_000)
+    let text = metrics(turn, label, 20_000_000)
+    for part in [
+        "\"modelCompleted\":true", "\"modelCalls\":1,\"subQueries\":1,\"subQueryFailures\":1", "\"toolCalls\":2,\"toolFailures\":1,\"commandFailures\":1",
+        "\"tools\":[\"guest/bash\",\"unknown/gone\"]", "\"inferenceMs\":40,\"verificationMs\":10,\"totalMs\":19,\"firstTextMs\":2",
+        "\"input\":5,\"output\":2,\"cacheRead\":1", "\"estimatedUSD\":null", "\"verificationInterrupted\":true",
+    ] { assert text.contains(part) }
+    assert text.contains("\"patchExported\":false")
+    record(mut turn, .Stage { outcome: Outcome { exported: true, passed: .Some(true) } }, 21_000_000)
+    let saved = metrics(turn, label, 22_000_000)
+    assert saved.contains("\"patchExported\":true") && saved.contains("\"verificationPassed\":true") && saved.contains("\"interrupted\":true")
+    record(mut turn, .Verified, 23_000_000)
+    let late = metrics(turn, label, 24_000_000)
+    assert late.contains("\"interrupted\":true") && late.contains("\"verificationInterrupted\":false")
+}

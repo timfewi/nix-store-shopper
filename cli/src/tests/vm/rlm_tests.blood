@@ -1,0 +1,141 @@
+/// The RLM kernel in real guests: loading, cells, slices, sub-queries and what happens when it stops.
+namespace nix_store_shopper
+
+/// Call a tool of `--blood` the way the chat does.
+priv fn rlm_call(mut machine: Machine, name: str, input: str) -> Report fails { Trouble, std.sys.IoError } {
+    if name == "load" { return send(mut machine, "load", input, 60)? }
+    send(mut machine, if name == "ask" { "ask" } else { "rlm" }, rlm_request(name, input)?, 60)?
+}
+
+priv fn count_cell(word: str) -> str {
+    object([("code", quote("fn has(line: [u8], word: [u8]) -> bool { line.find(0, line.len(), word) < line.len() }\npub fn main(ctx: [u8]) -> u64 {\n    let count: u64 = 0\n    let at: u64 = 0\n    while at < ctx.len() {\n        let line = ctx[at..ctx.next_line(mut at)]\n        if has(line, \"$word\") { count += 1 }\n    }\n    count\n}"))])
+}
+
+/// Look at every byte of the text several times.
+priv const WORDS: str = r##"fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' }
+pub fn main(ctx: [u8]) -> u64 {
+    let words: u64 = 0
+    let at: u64 = 0
+    while at < ctx.len() {
+        let line = ctx[at..ctx.next_line(mut at)]
+        let inside = false
+        for c in line {
+            if !blank(c) && !inside { words += 1 }
+            inside = !blank(c)
+        }
+    }
+    words
+}"##
+
+@tag("vm") @timeout(ms: 240000)
+test "a loaded text answers cells, slices and sub-queries" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let _ = shell(mut m, "printf 'ok\\nerror: disk\\nok\\nan error: nät\\n' > log")?
+        assert rlm_call(mut m, "load", "log")?.text.starts_with("Loaded 33 bytes in 4 lines.\n[exit 0 · ")
+        assert rlm_call(mut m, "execute", count_cell("error"))?.text.starts_with("2\n[exit 0 · ")
+        assert rlm_call(mut m, "slice", "{\"start\":3,\"end\":14}")?.text.starts_with("error: disk\n[exit 0")
+        assert rlm_call(mut m, "execute", "{\"code\":\"pub fn main(ctx: [u8]) -> [u8] { ctx[28..ctx.len()] }\"}")?.text.starts_with("nät\n[exit 0")
+        let asked = rlm_call(mut m, "ask", "{\"question\":\"What broke?\",\"start\":3,\"end\":14}")?
+        assert asked.text.starts_with("answer 1\n[exit 0") && asked.asks == 15 && m.prompts == ["What broke?\n\nerror: disk"]
+
+        let guide = guest_prompt(.Blood, "", false, false, [])
+        let example = guide[guide.find("fn number(")?..guide.find("\nCells know")?].clone()
+        let _ = shell(mut m, "printf 'GET size=1200\nPUT size=9999\nGET size=70\nGET size=1001 x\n' > sizes")?
+        let _ = rlm_call(mut m, "load", "/work/sizes")?
+        assert rlm_call(mut m, "execute", object([("code", quote(example))]))?.text.starts_with("2\n[exit 0")
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "a refused request leaves the text and the guest as they were" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":1}")?.code == 1
+        let _ = shell(mut m, "cd /tmp; printf 'text ä' > '-n'; echo later > value; chmod 000 value; ln -s /dev/zero endless; mkfifo pipe; head -c 70M /dev/zero > large; printf '\\377ABCDE\\n' > latin")?
+        assert rlm_call(mut m, "load", "/tmp/-n")?.text.starts_with("Loaded 7 bytes in 1 lines.")
+        for path in ["/tmp/absent", "/tmp/value", "/tmp", "/tmp/endless", "/tmp/large", "-"] {
+            let refused = rlm_call(mut m, "load", path)?
+            assert refused.code == 1 && !refused.interrupted && refused.text.len() > 20
+        }
+        assert send(mut m, "load", "/tmp/pipe", 1)?.code == 124 && shell(mut m, "pgrep head")?.code == 1
+        for (code, reason) in [("fn main(", "SourceError: "), ("pub fn main(ctx: [u8]) -> u64 { ctx[99].to_u64() }", "Trap: "), ("pub fn main() -> u64 { while true {}; 0 }", "Check that every loop moves on"), ("pub fn main() -> bool { true }", "main must return u64 or [u8]"), ("pub fn main(ctx: [u8]) -> [u8] { ctx[0..6] }", "not valid UTF-8")] {
+            let refused = rlm_call(mut m, "execute", object([("code", quote(code))]))?
+            assert refused.code == 1 && refused.text.contains(reason)
+        }
+        let huge = rlm_call(mut m, "execute", object([("code", quote(" ".repeat(1048576)))]))?
+        assert huge.code == 1 && !huge.interrupted && huge.text.contains("larger than 1 MiB")
+        assert rlm_call(mut m, "ask", "{\"question\":\"?\",\"start\":0,\"end\":9000}")?.text.contains("at most 4096 bytes") && m.prompts.is_empty()
+        let broken = send(mut m, "rlm", "{", 60)?
+        assert broken.code == 1 && !broken.interrupted && broken.text.starts_with("ProtocolError: ")
+        assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":6}")?.text.contains("splits a UTF-8 character")
+        assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":9000}")?.text.contains("at most 4096 bytes")
+        assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":7}")?.text.starts_with("text ä\n[exit 0")
+        assert rlm_call(mut m, "load", "/tmp/latin")?.text.starts_with("Loaded 7 bytes in 1 lines. The file is no UTF-8")
+        assert rlm_call(mut m, "slice", "{\"start\":5,\"end\":6}")?.text.starts_with("E\n[exit 0")
+        assert shell(mut m, "printf data > /work/-")?.code == 0 && rlm_call(mut m, "load", "-")?.text.starts_with("Loaded 4 bytes in 1 lines.")
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "the kernel keeps its text over a new shell and starts again after a time limit" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let _ = shell(mut m, "seq 9000000 | head -c 64M > /tmp/large")?
+        let loaded = rlm_call(mut m, "load", "/tmp/large")?
+        assert loaded.text.starts_with("Loaded 67108864 bytes in ")
+        assert send(mut m, "bash", "sleep 30", 1)?.code == 124
+        assert rlm_call(mut m, "execute", "{\"code\":\"pub fn main(ctx: [u8]) -> u64 { ctx.len() }\"}")?.text.starts_with("67108864\n")
+        assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":4}")?.text.starts_with("1\n2\n[exit 0")
+        let words = shell(mut m, "wc -w < /tmp/large")?.text.split("\n")[0].clone()
+        assert rlm_call(mut m, "execute", object([("code", quote(WORDS))]))?.text.starts_with("$words\n[exit 0")
+        let long = rlm_call(mut m, "execute", "{\"code\":\"pub fn main(ctx: [u8]) -> [u8] { ctx[0..65537] }\"}")?
+        assert long.code == 1 && !long.interrupted && long.text.contains("exceeds 64 KiB")
+
+        while rlm_call(mut m, "ask", "{\"question\":\"More?\",\"start\":0,\"end\":2}")?.code == 0 {}
+        let refused = rlm_call(mut m, "ask", "{\"question\":\"More?\",\"start\":0,\"end\":2}")?
+        assert m.prompts.len() == 16 && refused.code == 1 && refused.text.starts_with("ask: no sub-queries left in this turn\n[exit 1")
+        assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":2}")?.code == 0
+        for _ in 0..4 {
+            let _ = send(mut m, "turn", "", 60)?
+            for _ in 0..16 { assert rlm_call(mut m, "ask", "{\"question\":\"More?\",\"start\":0,\"end\":2}")?.code == 0 }
+        }
+        assert m.prompts.len() == 80
+        let _ = send(mut m, "turn", "", 60)?
+
+        let late = send(mut m, "rlm", rlm_request("slice", "{\"start\":0,\"end\":2}")?, 0)?
+        assert late.code == 124 && late.interrupted && late.text.contains("Load it again.")
+        assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":2}")?.code == 1
+        let _ = shell(mut m, "echo kept > value")?
+        assert rlm_call(mut m, "load", "value")?.text.starts_with("Loaded 5 bytes in 1 lines.")
+        assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":4}")?.text.starts_with("kept\n[exit 0")
+        let _ = send(mut m, "restore", "", 60)?
+        assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":1}")?.code == 1
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "the examples of the rlm-blood skill give the results that it names" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let guide = std.sys.Fs.read_text("${std.path.parent(m.bench.program) ?? "."}/lib/skills/rlm-blood/SKILL.md")?
+        let _ = shell(mut m, "printf '✓\\nERR disk\\nok\\n' > app.log")?
+        assert rlm_call(mut m, "load", "/work/app.log")?.text.starts_with("Loaded 16 bytes in 3 lines.")
+        let parts = guide.split("```blood\n")
+        assert parts.len() == 4
+        let results: Vec<(u64, str)> = [(1, "ERR disk"), (2, "4"), (3, "1")]
+        for (at, result) in results {
+            let cell = parts[at].split("\n```")[0].clone()
+            assert rlm_call(mut m, "execute", object([("code", quote(cell))]))?.text.starts_with("$result\n[exit 0")
+        }
+        assert shell(mut m, "printf 'ERR disk' > app.log")?.code == 0
+        let script = guide.split("```sh\n")[1].split("\n```")[0].clone()
+        assert shell(mut m, script)?.text.starts_with("load 8\nfind 0\nend 8\nquote ERR disk\nrest \nlines 0\n[exit 0")
+        let _ = shell(mut m, "printf '✓\\nERR disk\\nok\\n' > app.log")?
+        assert shell(mut m, script)?.text.starts_with("load 16\nfind 4\nend 12\nquote ERR disk\nrest ok\nlines 3\n[exit 0")
+    }
+}

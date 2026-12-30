@@ -1,0 +1,288 @@
+/// Everything that a chat shows. A script reads the plain form and a person at a terminal sees cells.
+namespace nix_store_shopper
+
+/// How a turn ended. `used` names the tools and `patch` is the unified diff of the exported patch.
+/// Every answer already went through `text`. Only the plain form without live text prints `answer`.
+priv struct Ending {
+    answer: str = ""
+    used: Vec<str> = []
+    note: str = ""
+    patch: str = ""
+}
+
+/// The task that waits for signals keeps the status line moving, so this service is shared between tasks.
+priv shareable service Screen {
+    fn ready(line: str);
+    fn prompt(footer: str, width: u64);
+    fn begin(width: u64);
+    fn text(delta: str);
+    fn notice(line: str);
+    /// The answer to a command of the user.
+    fn say(text: str);
+    fn start(tool: str, input: str);
+    fn result(tool: str, input: str, result: ToolResult);
+    fn finish(ending: Ending);
+    /// The numbers of a turn, for a person and as JSON.
+    fn measure(line: str, json: str);
+    /// The full result of the last tool call.
+    fn show();
+    fn tick();
+    /// Leave the terminal as it was.
+    fn close();
+}
+
+priv fn put(text: str) needs { std.sys.Stdio } { if !text.is_empty() { std.sys.Stdio.write_out(text) ?? () } }
+
+priv const NO_RESULT: str = "No tool result yet."
+
+priv struct Page {
+    /// A local model is slow, so its text appears while it arrives, also in the plain form.
+    live: bool = false
+    guest: bool = false
+    streamed: bool = false
+    /// The last line of the text has no end yet.
+    open: bool = false
+    /// The last tool result for `/show`.
+    last: str = ""
+}
+
+priv fn new_page(live: bool, guest: bool) -> std.sync.Mutex<Page> { std.sync.Mutex.new<Page>(Page { live, guest }) }
+
+priv fn drop_page(move page: std.sync.Mutex<Page>) { let _ = std.sync.Mutex.into_inner(move page) }
+
+priv fn plain_start(page: Page, tool: str, input: str) -> str {
+    let line = plain_heading(page, tool, input)
+    if page.open && !line.is_empty() { "\n$line" } else { line }
+}
+
+priv fn plain_heading(page: Page, tool: str, input: str) -> str {
+    match tool {
+        "bash" => "$$ ${argument(input, "command")}\n"
+        "nix" | "execute" => "[$tool]\n${argument(input, "code")}\n"
+        "ask" => "[ask]\n${argument(input, "question")}\n"
+        _ => if page.live || page.guest { "[$tool] " } else { "" }
+    }
+}
+
+priv fn plain_finish(page: Page, ending: Ending) -> str {
+    let note = if ending.note.is_empty() { "" } else { "\n\n${ending.note}" }
+    if page.streamed { return "$note\n" }
+    let used = if page.live || page.guest || ending.used.is_empty() { "" } else { "[${std.text.join(ending.used, ", ")}] " }
+    "$used${ending.answer}$note\n"
+}
+
+priv layer PlainScreen(live: bool, guest: bool): Screen needs { std.sys.Stdio } {
+    let page: std.sync.Mutex<Page> = new_page(live, guest)
+    defer drop_page(move page)
+
+    fn ready(line: str) { put("${safe_output(line)}\n") }
+    fn prompt(_footer: str, _width: u64) {}
+    fn begin(_width: u64) { std.sync.Mutex.with(page, { mut p =>
+        p.streamed = false
+        p.open = false
+    }) }
+    fn text(delta: str) {
+        let live = std.sync.Mutex.with(page, { mut p =>
+            p.streamed = p.live
+            if !delta.is_empty() { p.open = p.live && !delta.ends_with("\n") }
+            p.live
+        })
+        if live { put(safe_output(delta)) }
+    }
+    fn notice(line: str) { std.sys.Stdio.eprintln(safe_output(line)) }
+    fn start(tool: str, input: str) { 
+        let line = std.sync.Mutex.with(page) { mut p =>
+            let line = plain_start(p, tool, input)
+            if !line.is_empty() { p.open = false }
+            line
+        }
+        put(safe_output(line))
+    }
+    fn result(_tool: str, _input: str, result: ToolResult) { std.sync.Mutex.with(page, { mut p => p.last = result.text.clone() }) }
+    fn finish(ending: Ending) { put(safe_output(std.sync.Mutex.with(page, { mut p => plain_finish(p, ending) }))) }
+    fn measure(line: str, json: str) { std.sys.Stdio.eprintln(if std.sys.Stdio.is_tty(2) { safe_output(line) } else { "MEASURE ${safe_output(json)}" }) }
+    fn show() { put("${safe_output(std.sync.Mutex.with(page, { mut p => if p.last.is_empty() { NO_RESULT } else { p.last.clone() } }))}\n") }
+    fn tick() {}
+    fn close() {}
+    fn say(text: str) { put("${safe_output(text)}\n") }
+}
+
+priv fn new_canvas(color: bool) -> std.sync.Mutex<Canvas> { std.sync.Mutex.new<Canvas>(Canvas { color }) }
+
+priv fn drop_canvas(move canvas: std.sync.Mutex<Canvas>) { let _ = std.sync.Mutex.into_inner(move canvas) }
+
+/// Patch lines name the command that applies them, so they are never shortened.
+priv fn draw_note(c: Canvas, note: str) -> str {
+    let out = ""
+    for line in safe_output(note).split("\n") {
+        if line.is_empty() { continue }
+        let label = line.split(" · ")[0].clone()
+        let known = label == "Patch" || label == "Module"
+        let rest = if known { std.text.strip_prefix(line, label) ?? "" } else { line.clone() }
+        out.push("${paint(c.color, if known { CYAN } else { YELLOW }, "•")} ${paint(c.color, BOLD, if known { label } else { "" })}$rest\n")
+    }
+    out
+}
+
+/// Text after an input line, whose background ends first.
+priv fn below_prompt(c: Canvas, text: str) -> str { "${if c.color { "${sgr("0")}${escape()}[K" } else { "" }}\n${safe_output(text)}\n" }
+
+/// Every write happens under the lock, so the moving line never lands inside a cell.
+/// With `held` nothing of an answer is visible before the end of the turn.
+priv layer CellScreen(color: bool, held: bool): Screen needs { std.sys.Stdio, std.sys.Clock } {
+    let canvas: std.sync.Mutex<Canvas> = new_canvas(color)
+    defer drop_canvas(move canvas)
+
+    fn ready(line: str) {
+        std.sync.Mutex.with(canvas) { mut c =>
+            put("${paint(c.color, BOLD, "Shopper")}${paint(c.color, DIM, std.text.strip_prefix(safe_output(line), "Ready") ?? safe_output(line))}\n")
+            c.phase = .Cell
+        }
+    }
+    fn prompt(footer: str, width: u64) {
+        std.sync.Mutex.with(canvas) { mut c =>
+            c.width = width
+            let out = open_block(mut c, .Quiet)
+            out.push("${paint(c.color, DIM, clip(plain_line(footer), std.u64.saturating_sub(width, 1)))}\n")
+            out.push(if c.color { "${sgr(BAND)}${escape()}[K${sgr("1;$BAND")}› ${sgr("22")}" } else { "› " })
+            put(out)
+        }
+    }
+    fn begin(width: u64) {
+        let now = std.sys.Clock.now()
+        std.sync.Mutex.with(canvas) { mut c =>
+            put(if c.color { "${sgr("0")}${escape()}[K\n" } else { "\n" })
+            c.width = width
+            c.working = true
+            c.started = now
+            c.activity = ""
+            c.phase = .Quiet
+        }
+    }
+    fn text(delta: str) { if !held { std.sync.Mutex.with(canvas, { mut c => put(draw_text(mut c, delta)) }) } }
+    fn notice(line: str) {
+        std.sync.Mutex.with(canvas) { mut c =>
+            let out = open_block(mut c, .Cell)
+            out.push("${paint(c.color, YELLOW, "•")} ${plain_line(line)}\n")
+            put(out)
+        }
+    }
+    fn start(tool: str, input: str) { std.sync.Mutex.with(canvas, { mut c => put(draw_start(mut c, tool, input)) }) }
+    fn result(tool: str, input: str, result: ToolResult) { std.sync.Mutex.with(canvas, { mut c => put(draw_result(mut c, tool, input, result)) }) }
+    fn finish(ending: Ending) {
+        std.sync.Mutex.with(canvas) { mut c =>
+            c.working = false
+            let out = if held { draw_text(mut c, ending.answer) } else { "" }
+            out.push(close_text(mut c))
+            if !ending.patch.is_empty() {
+                out.push(open_block(mut c, .Cell))
+                out.push(draw_change(c, ending.patch))
+            }
+            if !ending.note.is_empty() {
+                out.push(open_block(mut c, .Cell))
+                out.push(draw_note(c, ending.note))
+            }
+            put(out)
+        }
+    }
+    fn measure(line: str, json: str) {
+        if !std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("MEASURE ${safe_output(json)}") }
+        std.sync.Mutex.with(canvas) { mut c =>
+            c.working = false
+            let out = open_block(mut c, .Cell)
+            out.push("${paint(c.color, DIM, plain_line(line))}\n")
+            put(out)
+        }
+    }
+    fn show() {
+        std.sync.Mutex.with(canvas) { mut c =>
+            put(below_prompt(c, if c.last.is_empty() { NO_RESULT } else { c.last }))
+            c.phase = .Cell
+        }
+    }
+    fn say(text: str) {
+        std.sync.Mutex.with(canvas) { mut c =>
+            put(below_prompt(c, text))
+            c.phase = .Cell
+        }
+    }
+    fn close() {
+        std.sync.Mutex.with(canvas) { mut c =>
+            c.working = false
+            put(erase(mut c))
+            if c.color { put("${sgr("0")}${escape()}[K") }
+        }
+    }
+    fn tick() {
+        let now = std.sys.Clock.now()
+        std.sync.Mutex.with(canvas, { mut c => put(draw_status(mut c, now)) })
+    }
+}
+
+test "an answer is complete when the turn ends" {
+    for held in [false, true] {
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            provide { CellScreen(false, held) } {
+                Screen.begin(80)
+                Screen.text("All **done")
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("All") != held
+                Screen.finish(Ending { answer: "All **done" })
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == "\n• All **done\n"
+        }
+    }
+}
+
+test "the background of the input line ends before other text" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        provide { CellScreen(true, false) } {
+            Screen.prompt("", 80)
+            Screen.show()
+        }
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("${sgr("22")}${sgr("0")}${escape()}[K\nNo tool result yet.\n")
+    }
+}
+
+test "the line about a turn cannot move the cursor" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        provide { CellScreen(false, false) } { Screen.measure("m${escape()}]0;x${std.text.from_scalar(7)}", "{\"model\":\"a${std.text.from_scalar(127)}b\"}") }
+        let shown = std.sys.Stdio.Capture.stdout_text()?
+        assert shown.contains("]0;x") && !shown.contains(escape()) && !shown.contains(std.text.from_scalar(7))
+        assert std.sys.Stdio.Capture.stderr_text()? == "MEASURE {\"model\":\"ab\"}\n"
+    }
+}
+
+test "a command in the plain form starts on its own line" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        provide { PlainScreen(true, true) } {
+            Screen.begin(80)
+            Screen.text("Checking")
+            Screen.start("bash", "{\"command\":\"pwd\"}")
+            Screen.start("bash", "{\"command\":\"ls\"}")
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "Checking\n$$ pwd\n$$ ls\n"
+    }
+}
+
+test "the plain form keeps the lines that scripts read" {
+    let guest = Page { guest: true }
+    assert plain_start(guest, "bash", "{\"command\":\"ls\"}") == "$$ ls\n"
+    assert plain_start(guest, "nix", "{\"code\":\"1 + 1\"}") == "[nix]\n1 + 1\n"
+    assert plain_start(guest, "ask", "{\"question\":\"Why?\",\"start\":0,\"end\":9}") == "[ask]\nWhy?\n"
+    assert plain_start(guest, "check", "{}") == "[check] " && plain_start(Page {}, "read", "{}").is_empty()
+    let ending = Ending { answer: "done", used: ["read"], note: "Patch · x" }
+    assert plain_finish(Page {}, ending) == "[read] done\n\nPatch · x\n"
+    assert plain_finish(guest, ending) == "done\n\nPatch · x\n"
+    assert plain_finish(Page { live: true, streamed: true }, ending) == "\n\nPatch · x\n"
+}
+
+test "the plain form shows the last tool result" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        provide { PlainScreen(false, false) } {
+            Screen.show()
+            Screen.result("read", "{}", ToolResult { id: "", text: "one" })
+            Screen.show()
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "$NO_RESULT\none\n"
+    }
+}

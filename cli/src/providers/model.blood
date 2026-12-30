@@ -1,0 +1,83 @@
+/// Who answers in a chat. The history and the new input are complete, so an answer depends on nothing else.
+namespace nix_store_shopper
+
+priv service Model {
+    /// `aloud` shows the text while it arrives. A sub-query of the guest stays silent.
+    fn answer(outline: Outline, history: Vec<str>, input: Input, aloud: bool) -> Answer;
+}
+
+priv layer RemoteModel(target: Target): Model needs { http.Client, std.sys.Clock, Meter, Screen } {
+    fn answer(outline: Outline, history: Vec<str>, input: Input, aloud: bool) -> Answer {
+        Meter.note(.Request { ask: !aloud })
+        let started = std.sys.Clock.now()
+        let answer = request_answer(target, outline, encode_request(outline.wire, outline, history, input), aloud)
+        let ms = milliseconds(started, std.sys.Clock.now())
+        let usd = cost(answer.usage, price(target.provider.name, target.model))
+        Meter.note(.Answer { ask: !aloud, request: Request { usage: answer.usage, usd, ms, failed: answer.stop != Stop.Done } })
+        answer
+    }
+}
+
+/// The scripted model for tests and demonstrations. It passes the message to `tool`, or reads `file`, and reports the result.
+priv struct Script {
+    plain: bool = false
+    file: str = ""
+    tool: str = ""
+}
+
+priv fn last_prompt(history: Vec<str>) -> (u64, str) {
+    let count: u64 = 0
+    let text = ""
+    for turn in history {
+        let doc = std.json.Doc.parse(turn) ?? continue
+        if text_at(doc.root(), ["role"]) != "user" { continue }
+        count += 1
+        text = text_at(doc.root(), ["content"])
+    }
+    (count, text)
+}
+
+priv fn scripted_call(name: str, input: str) -> Answer {
+    let call = Call { id: "call", name: name.clone(), input: input.clone() }
+    Answer { raw: "{\"role\":\"assistant\"}", calls: [call], stop: .Calls }
+}
+
+priv fn scripted(script: Script, history: Vec<str>, input: Input) -> Answer {
+    let (turns, asked) = last_prompt(history)
+    let context = if script.plain { "baseline" } else { "Linux context" }
+    let text = match input {
+        .Prompt { text } => {
+            if !script.tool.is_empty() {
+                return scripted_call(script.tool, object([(if script.tool == "bash" { "command" } else { "code" }, quote(text))]))
+            }
+            if !script.file.is_empty() { return scripted_call("read", object([("path", quote(script.file)), ("limit", "1")])) }
+            "Offline turn ${turns + 1} · $context · $text"
+        }
+        .Results { results } => {
+            if script.tool.is_empty() {
+                "Offline turn $turns · $context · $asked"
+            } else {
+                let all = ""
+                for result in results { all.push(result.text) }
+                all
+            }
+        }
+    }
+    Answer { raw: "{\"role\":\"assistant\"}", text }
+}
+
+priv layer OfflineModel(script: Script): Model needs { Meter, Screen } {
+    fn answer(outline: Outline, history: Vec<str>, input: Input, aloud: bool) -> Answer {
+        Meter.note(.Request { ask: !aloud })
+        let answer = if aloud { scripted(script, history, input) } else {
+            let length: u64 = if input is .Prompt { text } { std.text.char_count(text) } else { 0 }
+            Answer { text: "Offline answer · $length characters" }
+        }
+        Meter.note(.Answer { ask: !aloud, request: Request { failed: answer.stop != Stop.Done } })
+        if aloud && !answer.text.is_empty() {
+            Meter.note(.Text)
+            Screen.text(answer.text)
+        }
+        answer
+    }
+}

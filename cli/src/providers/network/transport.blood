@@ -1,0 +1,218 @@
+/// Requests to a provider over HTTPS with streaming and retries.
+namespace nix_store_shopper
+
+priv const ATTEMPTS: u64 = 4
+priv const ASK_SECONDS: u64 = 120
+priv const TURN_SECONDS: u64 = 3600
+priv const LONGEST_WAIT: u64 = 60
+priv const ERROR_LIMIT: u64 = 65536
+priv const AGENT_NAME: str = "nix-store-shopper"
+
+/// `wait` is what the provider asked for in seconds. Nothing is repeated once the user has seen text.
+/// `plain` is the reason in fixed words. The guest behind a sub-query gets nothing else, because a provider
+/// can quote a part of the login and a network error names the server.
+priv struct Attempt {
+    answer: Answer
+    again: bool = false
+    wait: Option<u64> = .None
+    plain: str = "the model gave no complete answer"
+}
+
+priv fn refused(text: str, plain: str) -> Attempt { Attempt { answer: Answer { stop: .Error, error: text.clone() }, plain: plain.clone() } }
+
+/// The pause that a provider asks for in whole seconds, rounded up. A date or other words count as no hint.
+priv fn asked_pause(header: str) -> Option<u64> {
+    let parts = header.trim().split(".")
+    if parts.len() > 2 { return .None }
+    for part in parts {
+        if part.is_empty() { return .None }
+        for i in 0..part.len() { if !digit(part.byte(i)) { return .None } }
+    }
+    let more: u64 = if parts.len() > 1 && !std.text.trim_matches(parts[1], "0").is_empty() { 1 } else { 0 }
+    .Some(std.u64.saturating_add(std.num.parse_u64(parts[0]) ?? std.u64.MAX, more))
+}
+
+/// The provider's own words, on one line and without the login.
+priv fn complaint(status: u16, body: str, target: Target) -> str {
+    let text = ""
+    if (try std.json.Doc.parse(body)) is .Ok(doc) {
+        let root = doc.root()
+        for path in [["error", "message"], ["error", "type"]] { if text.is_empty() { text = text_at(root, path) } }
+        for path in [["detail"], ["message"], ["error"]] { if text.is_empty() { text = text_at(root, path) } }
+    }
+    let line = std.text.join(without_login(text, target).split_whitespace(), " ")
+    if line.is_empty() { "The provider answered with status $status." } else { "The provider answered with status $status: $line" }
+}
+
+/// Waiting does not help against an empty account or a used up plan.
+priv fn worth_repeating(status: u16, body: str) -> bool {
+    if status == 429 && (body.contains("insufficient_quota") || body.contains("usage_limit") || body.contains("billing")) { return false }
+    status == 408 || status == 409 || status == 429 || status >= 500
+}
+
+priv fn network_trouble(error: http.ClientError) -> (str, bool) {
+    let .Request { kind, url, .. } = error else { return ("The connection broke off.", true) }
+    match kind {
+        .InvalidUrl { .. } => ("The address $url is not valid.", false)
+        .InvalidHeader { .. } => ("The API key holds characters that cannot be sent.", false)
+        .Insecure => ("The provider needs an https address.", false)
+        .PrivateAddress { host, .. } => ("The address of $host is private.", false)
+        .Tls { detail, .. } => ("The certificate or encryption of the provider was refused. $detail", false)
+        .Dns { host, .. } => ("The name $host could not be resolved.", true)
+        .Connect { detail } => ("No connection to the provider. $detail", true)
+        .Timeout { .. } => ("The provider did not answer in time.", true)
+        _ => ("The connection broke off.", true)
+    }
+}
+
+priv fn endpoint(target: Target) -> str {
+    let path = match target.provider.wire { .Messages => "messages", .Responses => "responses", .Completions => "chat/completions" }
+    "${target.provider.url}/$path"
+}
+
+priv fn build_request(target: Target, outline: Outline, body: str, total: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    let request = http.ClientRequest.post(endpoint(target))
+        .with_header("accept", "text/event-stream")?
+        .with_header("user-agent", AGENT_NAME)?
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { connect_ms: std.num.min(total, 10_000), headers_ms: std.num.min(total, 300_000), idle_ms: std.num.min(total, 300_000), total_ms: total })
+    if target.provider.wire == Wire.Messages {
+        request = request.with_header("anthropic-version", "2023-06-01")?
+        if !target.secret.is_empty() { request = request.with_header("x-api-key", target.secret)? }
+        return request
+    }
+    if !target.secret.is_empty() { request = request.with_bearer(target.secret)? }
+    if !target.account.is_empty() {
+        request = request.with_header("chatgpt-account-id", target.account)?
+            .with_header("originator", AGENT_NAME)?
+            .with_header("openai-beta", "responses=experimental")?
+        if !outline.session.is_empty() { request = request.with_header("session-id", outline.session)? }
+    }
+    request
+}
+
+/// Far more than the events of the longest answer.
+priv const STREAM_LIMIT: u64 = 268435456
+
+/// Read events into the draft until the response ends. Nothing after `limit` bytes counts. Text goes to the screen as it arrives.
+priv fn stream_events(mut handle: http.BodyHandle, wire: Wire, mut draft: Draft, aloud: bool, limit: u64) needs { http.Client, Meter, Screen } fails { http.ClientError } {
+    let parser = http.SseParser.new()
+    let size: u64 = 0
+    while !draft.ended && draft.error.is_empty() {
+        let chunk = http.Client.read_body(mut handle, 65536)?
+        let data = chunk.data[0..std.num.min(chunk.data.len(), limit - size)]
+        let at: u64 = 0
+        loop {
+            let step = http.SseParser.step(mut parser, data, mut at) ?? {
+                draft.error = "The provider sent an invalid stream."
+                break
+            }
+            let .Some(event) = step else { break }
+            if event.data.is_empty() { continue }
+            let shown = absorb(wire, mut draft, event.data)
+            if aloud && !shown.is_empty() {
+                Meter.note(.Text)
+                Screen.text(shown)
+            }
+            if draft.ended || !draft.error.is_empty() { return }
+        }
+        size += data.len()
+        if data.len() < chunk.data.len() { draft.error = "The response is too large." }
+        if chunk.done { return }
+    }
+}
+
+priv fn read_error(mut handle: http.BodyHandle) -> str needs { http.Client } fails { http.ClientError } {
+    let body = std.bytes.Bytes.new()
+    loop {
+        let chunk = http.Client.read_body(mut handle, 16384)?
+        body.push_bytes(chunk.data[0..std.num.min(chunk.data.len(), ERROR_LIMIT - body.len())])
+        if chunk.done || body.len() == ERROR_LIMIT { return body.to_str() ?? "" }
+    }
+}
+
+priv fn too_long(status: u16, body: str) -> bool {
+    let lower = body.lower()
+    for mark in ["too long", "context_length", "maximum context", "context size", "too large"] {
+        if status == 413 || (status == 400 && lower.contains(mark)) { return true }
+    }
+    false
+}
+
+priv fn plain_complaint(status: u16, body: str) -> str {
+    if too_long(status, body) { "the question is too long for the model" } else { "the provider answered with status $status" }
+}
+
+/// A provider can quote the login in its complaint. The screen must not show it. What the replacement joins could
+/// be the login again, and then nothing of the text is left.
+priv fn without_login(text: str, target: Target) -> str {
+    let clean = text.clone()
+    for word in [target.secret.clone(), target.account.clone()] { if !word.is_empty() { clean = clean.replace(word, "[hidden]") } }
+    for word in [target.secret.clone(), target.account.clone()] { if !word.is_empty() && clean.contains(word) { return "" } }
+    clean
+}
+
+/// Why a sub-query has no answer, in fixed words. Empty when it has one.
+priv fn silent_trouble(attempt: Attempt) -> str {
+    match attempt.answer.stop { .Done => "", .Length => "the answer reached the token limit", _ => attempt.plain.clone() }
+}
+
+/// `total` is the time for the whole attempt in milliseconds.
+priv fn attempt_request(target: Target, outline: Outline, body: str, aloud: bool, total: u64) -> Attempt needs { http.Client, Meter, Screen } {
+    let request = build_request(target, outline, body, total) ?? return refused("The API key holds characters that cannot be sent.", "the request could not be sent")
+    let opened = match move (try http.Client.open(request)) {
+        .Ok(response) => response
+        .Err(error) => {
+            let (text, again) = network_trouble(error)
+            return Attempt { again, ..refused(text, "the provider could not be reached") }
+        }
+    }
+    let wait = asked_pause(http.OpenedResponse.header(opened, "retry-after") ?? "")
+    let (status, _, handle) = http.OpenedResponse.into_parts(move opened)
+    if status != 200 {
+        let text = read_error(mut handle) ?? ""
+        http.BodyHandle.close_quiet(move handle)
+        let failed = Attempt { again: worth_repeating(status, text), wait, ..refused(complaint(status, text, target), plain_complaint(status, text)) }
+        failed.answer.oversize = too_long(status, text)
+        return failed
+    }
+    let draft = Draft {}
+    let result = try stream_events(mut handle, target.provider.wire, mut draft, aloud, STREAM_LIMIT)
+    http.BodyHandle.close_quiet(move handle)
+    if result is .Err(error) { draft.error = network_trouble(error).0 }
+    let answer = settle(target.provider.wire, draft)
+    let silent = draft.text.is_empty() && (!draft.error.is_empty() || !whole(target.provider.wire, draft))
+    Attempt { answer, again: silent, wait }
+}
+
+priv fn pause_before(attempt: u64, wait: Option<u64>) -> u64 { wait ?? (1 << (attempt - 1)) }
+
+/// All attempts of a sub-query together have to fit into its time limit, whatever the provider asks for.
+/// The answer carries the usage of every attempt. The price depends on the size of a single request, so each one is
+/// priced alone.
+priv fn request_answer(target: Target, outline: Outline, body: str, aloud: bool) -> Answer needs { http.Client, std.sys.Clock, Meter, Screen } {
+    let deadline = std.sys.Clock.now() + ASK_SECONDS * SECOND
+    let expired = "no answer within $ASK_SECONDS seconds"
+    let listed = price(target.provider.name, target.model)
+    let usage = Usage {}
+    let number: u64 = 1
+    loop {
+        let left = std.u64.saturating_sub(deadline, std.sys.Clock.now()) / 1_000_000
+        if !aloud && left == 0 { return Answer { stop: .Error, error: expired, usage } }
+        let attempt = attempt_request(target, outline, body, aloud, if aloud { TURN_SECONDS * 1000 } else { left })
+        attempt.answer.error = if aloud { without_login(attempt.answer.error, target) } else { silent_trouble(attempt) }
+        if !aloud { attempt.answer.text = without_login(attempt.answer.text, target) }
+        let spent = attempt.answer.usage
+        if spent != (Usage {}) { spent.usd = cost(spent, listed) }
+        usage = add_usage(usage, spent)
+        attempt.answer.usage = usage
+        let now = std.sys.Clock.now()
+        if !aloud && now >= deadline { return Answer { stop: .Error, error: expired, usage } }
+        let pause = pause_before(number, attempt.wait)
+        if !attempt.again || number == ATTEMPTS || pause > LONGEST_WAIT { return attempt.answer }
+        if !aloud && now + pause * SECOND >= deadline { return attempt.answer }
+        if aloud { Screen.notice(without_login("${attempt.answer.error} Next attempt in $pause s.", target)) }
+        std.sys.Clock.sleep(std.time.seconds(pause.to_i64()))
+        number += 1
+    }
+}

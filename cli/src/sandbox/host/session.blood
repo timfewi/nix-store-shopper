@@ -1,0 +1,224 @@
+/// The host side of a guest session: tool calls and the exported patch.
+namespace nix_store_shopper
+
+priv const CHECK_SECONDS: u64 = 600
+priv const COMMAND_SECONDS: u64 = 60
+priv const REPEAT_LIMIT: u64 = 2
+priv const NAME_LIMIT: u64 = 8
+
+/// A checked state. `revoked` means that a later check of the same state failed.
+priv struct Accepted { tree: str, patch: str = "", revoked: bool = false }
+
+priv struct Guest {
+    state: str
+    session: str
+    check: str = ""
+    plain: bool = false
+    memory: bool = false
+    limit: u64 = 8000
+    question: Outline = Outline { model: "", system: "", tools: [], effort: "", session: "", limit: 0, provider: "", wire: .Completions }
+    root: str = ""
+    untracked: u64 = 0
+    seed: str = ""
+    accepted: Accepted = Accepted { tree: "" }
+    exported: str = ""
+    rejected: str = ""
+    outcomes: Map<str, u64> = Map.new<str, u64>()
+    exports: u64 = 0
+}
+
+/// The owner of a session and its directories.
+priv fn prepare_directories(session: str) needs { Cleanup, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    Cleanup.enter()?
+    defer Cleanup.leave()
+    std.sys.write_text("$session/owner", "${std.sys.Process.pid()}")?
+    for part in ["seed", "context/skills"] { std.sys.Fs.make_dir_all("$session/$part")? }
+}
+
+/// Fill the session directory with a copy of the project and the reference files.
+priv fn prepare_session(mut guest: Guest, directory: str, budget: str) needs { Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, Posix } fails { std.sys.IoError, Trouble } {
+    let session = guest.session.clone()
+    prepare_directories(session)?
+    let project = seed_project(directory, session)?
+    guest.root = project.0
+    guest.untracked = project.1
+    for skill in all_skills()? { std.sys.write_text("$session/context/skills/${skill.name}.md", "${skill.body}\n")? }
+    if !budget.is_empty() { std.sys.write_text("$session/context/host.txt", "$budget\n")? }
+}
+
+/// Pass code to a shell function. The tag depends on the code, so repeated cells stay comparable.
+priv fn cell(command: str, code: str) -> str {
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(code)))
+    let tag = "CELL_${hash[0..16]}"
+    "$command <<'$tag'\n$code\n$tag"
+}
+
+priv fn shell_quote(value: str) -> str {
+    for c in value.chars() {
+        if !"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-".contains(std.text.from_scalar(c)) {
+            return "'${value.replace("'", "'\\''")}'"
+        }
+    }
+    if value.is_empty() { "''" } else { value.clone() }
+}
+
+priv fn describe_patch(patch: str, path: str, checked: bool, root: str) -> str {
+    let label = if checked { "check passed" } else { "unchecked" }
+    let names = patch_names(patch)
+    let shown = std.text.join(names.slice(0, std.num.min(names.len(), NAME_LIMIT)), ", ")
+    let more = if names.len() > NAME_LIMIT { " and ${names.len() - NAME_LIMIT} more" } else { "" }
+    "Patch · $label · $shown$more · git -C ${shell_quote(root)} apply ${shell_quote(path)}"
+}
+
+/// The latest verdict on a tree counts. A later pass clears a rejection and a later failure revokes an accepted tree.
+priv fn accept(mut guest: Guest, report: Report) {
+    guest.accepted = Accepted { tree: report.tree.clone(), patch: report.patch.clone() }
+    if guest.rejected == report.tree { guest.rejected = "" }
+}
+
+priv fn reject(mut guest: Guest, tree: str) {
+    guest.rejected = tree.clone()
+    if tree == guest.accepted.tree { guest.accepted.revoked = true }
+}
+
+/// The run time differs between two equal outcomes.
+priv fn without_time(text: str) -> str {
+    let (body, status) = split_status(text)
+    "$body\n${status.split(" · ")[0]}"
+}
+
+priv fn guest_call(mut guest: Guest, order: Order) -> ToolResult needs { Model, Kernel } fails { Trouble } {
+    if order.text.contains("\0") { fail Trouble { text: "The command contains a NUL byte and did not run." } }
+    let report = request_kernel(guest.question, Order { limit: guest.limit, ..order.clone() })?
+    if report.kind == "refused" { fail Trouble { text: report.text } }
+    if order.op == "check" && !report.interrupted {
+        if report.code == 0 { accept(mut guest, report) } else { reject(mut guest, report.tree) }
+    }
+    let outcome = "${order.text}\0${without_time(report.text)}"
+    let runs = (guest.outcomes.get(outcome) ?? 0) + 1
+    guest.outcomes.insert(outcome, runs)
+    let repeated = order.op == "bash" && runs > REPEAT_LIMIT
+    let text = if repeated { "[Run $runs of the same command with unchanged output. Take a different step.]" } else { report.text.clone() }
+    let left = if guest.plain { "" } else { "\n[${report.steps} steps, ${report.asks} sub-queries left]" }
+    ToolResult { id: "", text: "$text$left", failed: report.interrupted, code: report.code }
+}
+
+/// An order that the kernel refused or did not finish says nothing about the workspace.
+priv fn ask_kernel(guest: Guest, order: Order) -> Report needs { Model, Kernel } {
+    let report = request_kernel(guest.question, Order { limit: guest.limit, ..order.clone() }) catch { Trouble { text } => Report { kind: "failed", text } }
+    if report.kind == "done" && (report.code != 0 || !report.interrupted) { return report }
+    Report { kind: "done", code: 125, interrupted: true, ..report }
+}
+
+priv fn joined(parts: Vec<str>) -> str {
+    let kept: Vec<str> = []
+    for part in parts { if !part.is_empty() { kept.push(part.clone()) } }
+    std.text.join(kept, "\n")
+}
+
+/// A new file for the owner alone. It appears with its whole content or not at all.
+priv fn write_private(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// The tag of the session in the names of its patches.
+priv fn session_tag(guest: Guest) -> str { guest.session[guest.session.len() - 6..guest.session.len()].clone() }
+
+/// Export the result of a turn. With a check, only an accepted state becomes a patch. Returns the patch for the screen.
+priv fn export_turn(mut guest: Guest) -> (Outcome, str) needs { Model, Kernel, Meter, std.sys.Fs } {
+    let seen = ask_kernel(guest, Order { op: "snapshot", seconds: 60 })
+    let latest = seen.tree.clone()
+    let interrupted = seen.interrupted
+    let passed = seen.code == 0 && seen.tree == guest.accepted.tree && !guest.accepted.revoked
+    let warning = if seen.code == 0 { "" } else { seen.text.clone() }
+    let result = Accepted { tree: seen.tree.clone(), patch: seen.patch.clone() }
+    let checked = !guest.check.is_empty()
+    if checked && warning.is_empty() && seen.tree != guest.accepted.tree && seen.tree != guest.rejected {
+        let verdict = ask_kernel(guest, Order { op: "verify", seconds: CHECK_SECONDS })
+        if verdict.code == 0 {
+            accept(mut guest, verdict)
+            passed = true
+            latest = verdict.tree.clone()
+            if latest != seen.tree { warning = "The workspace changed while the turn ended. The patch holds the checked state." }
+        } else {
+            if verdict.interrupted { interrupted = true } else {
+                latest = verdict.tree.clone()
+                reject(mut guest, latest)
+            }
+            warning = verdict.text.clone()
+        }
+    }
+    let verdict: Option<bool> = if !checked || latest == guest.seed || interrupted { .None } else { .Some(passed) }
+    if checked {
+        if latest != guest.accepted.tree || (!passed && latest != guest.seed) {
+            warning = joined([warning, "The latest edits did not pass the check and were left out."])
+        }
+        result = guest.accepted.clone()
+    }
+    let outcome = Outcome { text: warning.clone(), passed: verdict, interrupted }
+    if (checked && result.revoked) || (!checked && !warning.is_empty()) || result.tree == guest.exported { return (outcome, "") }
+    if result.tree == guest.seed {
+        guest.exported = guest.seed.clone()
+        outcome.text = joined([warning, "The workspace matches the original again. There is nothing to apply."])
+        return (outcome, "")
+    }
+    let path = "${guest.state}/patches/${session_tag(guest)}-${guest.exports + 1}.patch"
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(result.patch), .Standard) ?? []
+    if bytes.is_empty() {
+        outcome.text = joined([warning, "The kernel sent no readable patch for the edits. Nothing was exported."])
+        outcome.export_failed = true
+        return (outcome, "")
+    }
+    guest.exports += 1
+    let patch = std.text.from_utf8_lossy(bytes)
+    let text = joined([warning.clone(), describe_patch(patch, path, checked, guest.root)])
+    Meter.note(.Saving { path: path.clone() })
+    try {
+        make_private("${guest.state}/patches")?
+        write_private(path, bytes)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            outcome.text = joined([warning, "The patch could not be saved. The next turn offers it again. $path (${kind.message()})"])
+            outcome.export_failed = true
+            return (outcome, "")
+        }
+    }
+    outcome.text = text
+    outcome.exported = true
+    Meter.note(.Stage { outcome: outcome.clone() })
+    guest.exported = result.tree.clone()
+    (outcome, patch)
+}
+
+/// Prepare the guest for a new turn. Its limits start again and it sees the memory that belongs to the message.
+priv fn begin_turn(mut guest: Guest, message: str) needs { Model, Kernel, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble, std.sys.IoError } {
+    guest.outcomes.clear()
+    if guest.memory {
+        let recalled = recall(message[0..message.floor_char_boundary(std.num.min(message.len(), 480))]) catch {
+            Trouble { text } => object([("available", "false"), ("reason", quote(text))])
+        }
+        std.sys.write_text("${guest.session}/context/memory.json", "$recalled\n")?
+    }
+    let _ = request_kernel(guest.question, Order { op: "turn" })?
+}
+
+/// Verify and export the turn.
+priv fn finish_turn(mut guest: Guest) -> (Outcome, str) needs { Model, Kernel, Meter, std.sys.Fs } {
+    let (outcome, patch) = export_turn(mut guest)
+    Meter.note(.Stage { outcome: outcome.clone() })
+    (outcome, patch)
+}
+
+test "a cell is quoted by a tag that depends on its code" {
+    assert cell("nixr", "1") == cell("nixr", "1") && cell("nixr", "1") != cell("nixr", "2")
+    assert cell("nixr", "1 + 1").starts_with("nixr <<'CELL_") && cell("nixr", "x").split("\n").len() == 3
+}
+
+test "a patch is described with its files and a quoted command" {
+    let patch = "diff --git a/a b/c b/a b/c\n--- a/x\ndiff --git a/old b/new\n+diff --git a/no b/no\n"
+    assert describe_patch(patch, "/s/p.patch", false, "/it's") == "Patch · unchecked · a b/c, a/old b/new · git -C '/it'\\''s' apply /s/p.patch"
+    let many = ""
+    for i in 0..10 { many.push("diff --git a/f$i b/f$i\n") }
+    assert describe_patch(many, "p", true, "r").contains("f7 and 2 more")
+}

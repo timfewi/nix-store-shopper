@@ -1,0 +1,206 @@
+/// The agent loop: ask the model, run its tools, send the results back, until the model is done.
+namespace nix_store_shopper
+
+/// A conversation. The history also keeps what a failed turn found, so the user can go on. A message that got no answer
+/// stays out, and so does a whole turn that outgrew the model, because the provider would refuse every later request
+/// with it. Only the user removes an earlier turn.
+priv struct Talk {
+    outline: Outline
+    calls: u64
+    history: Vec<str> = []
+    /// Where each turn starts in the history.
+    turns: Vec<u64> = []
+}
+
+priv const INTERRUPTED: str = "Interrupted."
+
+/// The last answer of a turn. `trouble` tells the user why there is none.
+priv struct Closing {
+    answer: str = ""
+    used: Vec<str> = []
+    trouble: str = ""
+}
+
+priv fn stop_name(stop: Stop) -> str {
+    match stop { .Done => "stop", .Calls => "toolUse", .Length => "length", .Error => "error" }
+}
+
+priv fn explain(answer: Answer, local: bool) -> str {
+    if answer.stop == Stop.Length && !answer.oversize { return if local { "Local response reached the token limit." } else { "The response reached the token limit of the model." } }
+    let text = answer.error.clone()
+    if local && (answer.oversize || text.contains("context") || text.contains("exceeds") || text.contains("too long")) {
+        return "Local context exhausted. Start a new session with less input."
+    }
+    if answer.oversize && text.is_empty() { return "The context of the model is full." }
+    "Incomplete model turn. Check the provider and model. ${text[0..text.floor_char_boundary(std.num.min(text.len(), 600))]}"
+}
+
+/// After a signal the turn is being reported, so it must not change anything else. A turn that could not begin is over too.
+priv fn halted() -> bool needs { Meter } { if Meter.turn() is .Some(turn) { turn.halted } else { true } }
+
+/// The files that a removed turn has read are forgotten with it, so an edit needs a new look.
+priv fn shorten(mut talk: Talk, mut hands: Hands, length: u64) {
+    while talk.history.len() > length { let _ = talk.history.pop() ?? break }
+    hands.seen.clear()
+}
+
+/// Take the last turn out of the conversation when the user asks for it.
+priv fn forget_turn(mut talk: Talk, mut hands: Hands) -> str {
+    let start = talk.turns.pop() ?? return "There is no turn to forget."
+    shorten(mut talk, mut hands, start)
+    "The last turn is no longer part of the chat. Files stay as they are."
+}
+
+priv fn run_turn(mut talk: Talk, mut hands: Hands, message: str) -> Closing needs { Model, Kernel, Meter, Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } {
+    let wire = talk.outline.wire
+    let input = Input.Prompt { text: message.clone() }
+    let used: Vec<str> = []
+    let before = talk.history.len()
+    for _ in 0..talk.calls {
+        if halted() { return Closing { used, trouble: INTERRUPTED } }
+        deliver_pages(mut hands.seen)
+        let answer = Model.answer(talk.outline, talk.history, input, true)
+        Meter.note(.Stop { reason: stop_name(answer.stop) })
+        if answer.oversize || (answer.stop == Stop.Error && used.is_empty()) {
+            if !used.is_empty() { let _ = talk.turns.pop() ?? before }
+            shorten(mut talk, mut hands, before)
+            let rest = if !used.is_empty() {
+                "What its tools found is forgotten too. Changed files stay."
+            } else if answer.oversize && before > 0 {
+                "Shorten it. If a short message fails too, /forget removes the last turn."
+            } else { "Send it again or change it. If a short message fails too, start a new session." }
+            return Closing { used, trouble: "${explain(answer, talk.outline.provider == "local")}\nThis message is not part of the chat. $rest" }
+        }
+        if used.is_empty() { talk.turns.push(before) }
+        talk.history.push(encode_input(wire, input, false))
+        if answer.stop == Stop.Error || answer.stop == Stop.Length {
+            return Closing { used, trouble: explain(answer, talk.outline.provider == "local") }
+        }
+        if !answer.raw.is_empty() { talk.history.push(answer.raw.clone()) }
+        if answer.calls.is_empty() { return Closing { answer: answer.text.clone(), used } }
+        let results: Vec<ToolResult> = []
+        for call in answer.calls {
+            if halted() { return Closing { used, trouble: INTERRUPTED } }
+            used.push(call.name.clone())
+            results.push(perform(mut hands, call))
+        }
+        input = .Results { results }
+    }
+    Meter.note(.Limit)
+    Meter.note(.Stop { reason: "error" })
+    talk.history.push(encode_input(wire, input, false))
+    Closing { used, trouble: "Turn reached the model call limit." }
+}
+
+/// A provider with a limit for the whole request. It wants a tool for `go` and `much` and then fails.
+priv layer Strict: Model {
+    fn answer(_outline: Outline, history: Vec<str>, input: Input, _aloud: bool) -> Answer {
+        let size = encode_input(.Completions, input, false).len()
+        for turn in history { size += turn.len() }
+        let .Prompt { text } = input else {
+            let large = history[history.len() - 2].contains("much")
+            return Answer { stop: .Error, oversize: large, error: if large { "413 too large" } else { "broken off" } }
+        }
+        if size > 400 { return Answer { stop: .Error, oversize: true, error: "413 too large" } }
+        if text == "go" || text == "much" { return Answer { stop: .Calls, raw: "{}", calls: [Call { id: "1", name: "absent", input: "{}" }] } }
+        Answer { text: "fine", raw: "{}" }
+    }
+}
+
+test "a refused message does not block the chat and found results stay" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        provide { Strict, NoKernel, LiveMeter, PlainScreen(false, false) } {
+            let talk = Talk { outline: Outline { model: "m", system: "", tools: [] }, calls: 4 }
+            let hands = Hands { options: Options { model: "m" }, tools: [] }
+            Meter.note(.Begin)
+            let refused = run_turn(mut talk, mut hands, "x".repeat(500))
+            assert refused.trouble.contains("413") && refused.trouble.contains("not part of the chat") && talk.history.is_empty()
+            assert run_turn(mut talk, mut hands, "short").answer == "fine" && talk.history.len() == 2
+            hands.seen.push(Seen { path: "a", page: "new" })
+            let full = run_turn(mut talk, mut hands, "much")
+            assert hands.seen.is_empty()
+            assert full.used == ["absent"] && full.trouble.contains("Changed files stay") && talk.history.len() == 2 && talk.turns == [0]
+            let broken = run_turn(mut talk, mut hands, "go")
+            assert broken.used == ["absent"] && !broken.trouble.contains("not part of the chat") && talk.history.len() == 5
+        }
+    }
+}
+
+test "only the user removes an earlier turn and then the chat goes on" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        provide { Strict, NoKernel, LiveMeter, PlainScreen(false, false) } {
+            let talk = Talk { outline: Outline { model: "m", system: "", tools: [] }, calls: 1 }
+            let hands = Hands { options: Options { model: "m" }, tools: [] }
+            Meter.note(.Begin)
+            let long = "x".repeat(500)
+            assert forget_turn(mut talk, mut hands).contains("no turn")
+            assert run_turn(mut talk, mut hands, "short").answer == "fine"
+            for message in [long.clone(), "x".repeat(450)] {
+                assert run_turn(mut talk, mut hands, message).trouble.contains("/forget") && talk.history.len() == 2 && talk.turns == [0]
+            }
+            assert run_turn(mut talk, mut hands, "go").trouble.contains("limit") && talk.history.len() == 5
+            talk.history[4] = long.clone()
+            hands.seen.push(Seen { path: "a", digest: "old" })
+            assert run_turn(mut talk, mut hands, "short").trouble.contains("/forget") && talk.history.len() == 5
+            assert !forget_turn(mut talk, mut hands).is_empty() && talk.history.len() == 2 && hands.seen.is_empty()
+            assert run_turn(mut talk, mut hands, "short").answer == "fine" && talk.turns == [0, 2]
+            let _ = forget_turn(mut talk, mut hands)
+            let _ = forget_turn(mut talk, mut hands)
+            assert talk.history.is_empty() && talk.turns.is_empty()
+        }
+    }
+}
+
+/// The user interrupts while this model answers.
+priv layer Interrupted: Model needs { Meter } {
+    fn answer(_outline: Outline, _history: Vec<str>, _input: Input, _aloud: bool) -> Answer {
+        Meter.note(.Halt)
+        Answer { stop: .Calls, raw: "{}", calls: [Call { id: "1", name: "edit", input: "{}" }] }
+    }
+}
+
+test "no tool and no request starts after an interrupt" {
+    provide { std.sys.Host, std.sys.FsSys, LiveMeter } {
+        provide { Interrupted, NoKernel, PlainScreen(false, false) } {
+            let talk = Talk { outline: Outline { model: "m", system: "", tools: [] }, calls: 4 }
+            let hands = Hands { options: Options { model: "m" }, tools: [] }
+            Meter.note(.Begin)
+            let closing = run_turn(mut talk, mut hands, "edit it")
+            assert closing.trouble == INTERRUPTED && closing.used.is_empty()
+            let turn = Meter.turn() ?? Turn {}
+            assert turn.halted && turn.actions.is_empty()
+            let size = talk.history.len()
+            assert run_turn(mut talk, mut hands, "again").trouble == INTERRUPTED && talk.history.len() == size
+            Meter.note(.End)
+            Meter.note(.Begin)
+            assert Meter.turn().is_none() && run_turn(mut talk, mut hands, "late").trouble == INTERRUPTED && talk.history.len() == size
+        }
+    }
+}
+
+/// The user interrupts while the heading of a tool waits for the output.
+priv layer LateInterrupt: Screen needs { Meter } {
+    fn ready(_line: str) {}
+    fn prompt(_footer: str, _width: u64) {}
+    fn begin(_width: u64) {}
+    fn text(_delta: str) {}
+    fn notice(_line: str) {}
+    fn say(_text: str) {}
+    fn start(_tool: str, _input: str) { Meter.note(.Halt) }
+    fn result(_tool: str, _input: str, _result: ToolResult) {}
+    fn finish(_ending: Ending) {}
+    fn measure(_line: str, _json: str) {}
+    fn show() {}
+    fn tick() {}
+    fn close() {}
+}
+
+test "a tool that was only announced does not run after an interrupt" {
+    provide { std.sys.Host, std.sys.FsSys, LiveMeter } {
+        provide { Strict, NoKernel, LateInterrupt } {
+            let hands = Hands { options: Options { model: "m" }, tools: [] }
+            Meter.note(.Begin)
+            assert perform(mut hands, Call { id: "1", name: "absent", input: "{}" }).text == INTERRUPTED
+        }
+    }
+}

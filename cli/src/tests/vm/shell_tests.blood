@@ -1,0 +1,215 @@
+/// The shell, its snapshots and its limits in real guests.
+namespace nix_store_shopper
+
+@tag("vm") @timeout(ms: 240000)
+test "the shell keeps state, bounds output and recovers from exits and time limits" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let _ = shell(mut m, "mkdir deep; cd deep; export NAME=kept; helper() { echo \"$$NAME $$PWD\"; }")?
+        assert shell(mut m, "helper")?.text.starts_with("kept /work/deep\n[exit 0")
+
+        let long = shell(mut m, "seq 1 100000")?.text
+        assert long.len() < 2200 && long.starts_with("1\n2\n") && long.contains("bytes omitted. Full output: /out/3]\n") && long.contains("\n100000\n[exit 0")
+        assert shell(mut m, "sed -n 50000p /out/3")?.text.starts_with("50000\n")
+
+        let failed = shell(mut m, "echo partial; exit 7")?
+        assert failed.code == 7 && failed.text.starts_with("partial\n") && failed.text.contains("shell exited")
+        let late = send(mut m, "bash", "echo before; sleep 30", 1)?
+        assert late.code == 124 && late.text.starts_with("before\n") && late.text.contains("timed out")
+        assert shell(mut m, "echo \"[$$NAME] $$PWD\"; ls -d deep")?.text.starts_with("[] /work\ndeep\n")
+        assert shell(mut m, "if then")?.code == 2
+
+        assert shell(mut m, "echo junk >&4; echo done /out/999 0 >&4; echo ask ../x >&4; echo real")?.text.starts_with("real\n[exit 0")
+        assert shell(mut m, "echo done \"$$SHOPPER_OUTPUT\" 0 >&4; sleep 0.3; echo hidden")?.text.starts_with("[exit 0")
+        assert shell(mut m, "echo next")?.text.starts_with("next\n[exit 0")
+        assert shell(mut m, "chmod 000 /out; chmod 000 /work; exit 7")?.code == 7
+        assert shell(mut m, "chmod 755 /work; ls /work")?.text.contains("deep")
+        assert send(mut m, "bash", "while :; do echo junk; done >&4", 1)?.code == 124
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "sub-queries carry their input, run from pipelines and stop at the budget" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        assert shell(mut m, "printf body | ask question")?.text.starts_with("answer 1\n")
+        assert m.prompts[0] == "question\n\nbody"
+        assert shell(mut m, "seq 3 | xargs -P3 -I{} ask \"part {}\"")?.asks == 12
+        let parts = m.prompts.slice(1, m.prompts.len())
+        parts.sort()
+        assert parts == ["part 1\n", "part 2\n", "part 3\n"]
+        let drained = shell(mut m, "n=0; while ask more > /dev/null; do n=$$((n + 1)); done; echo \"$$n\"")?
+        assert drained.text.contains("12\n[exit 0") && drained.asks == 0 && m.prompts.len() == 16
+        let start = std.sys.Clock.now()
+        assert send(mut m, "bash", "while :; do ask more > /dev/null; done", 1)?.code == 124
+        assert std.sys.Clock.now() - start < 5 * SECOND
+        assert send(mut m, "turn", "", 60)?.asks == 16
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "only a passing check accepts a snapshot and lost guests return to it" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        assert send(mut m, "check", "", 60)?.code != 0
+        assert send(mut m, "restore", "", 60)?.tree == m.tree
+
+        let _ = shell(mut m, "echo good > value; printf \"\\0\\1\" > blob; ln -s value link; echo hidden > secret")?
+        let first = send(mut m, "check", "", 60)?
+        assert first.code == 0 && first.tree != m.tree && !patch_text(first).contains("hidden")
+
+        let _ = shell(mut m, "git init --quiet nested")?
+        let failed = send(mut m, "check", "", 60)?
+        assert failed.code == 125 && failed.text.contains("The snapshot failed")
+        assert shell(mut m, "rm -r nested; cat value")?.text.starts_with("good\n")
+
+        let _ = shell(mut m, "printf 'gr\\374n\\n' > latin; printf 'a\\nb\\n' > plain")?
+        let accepted = send(mut m, "check", "", 60)?
+        assert accepted.code == 0
+
+        let _ = shell(mut m, "echo worse > value; rm blob")?
+        assert send(mut m, "check", "", 60)?.code != 0
+        assert send(mut m, "restore", "", 60)?.tree == accepted.tree
+        assert shell(mut m, "cat value link; wc -c < blob")?.text.starts_with("good\ngood\n2\n")
+
+        let _ = shell(mut m, "echo lost > value")?
+        let guests = children_of(m.child.pid().to_u64())
+        assert guests.len() > 1
+        std.sys.Process.kill(guests[0], 9)?
+        assert all_ended(guests, 10)
+        let crash = shell(mut m, "echo unreachable")?
+        assert crash.code == 125 && crash.tree == accepted.tree
+        assert shell(mut m, "cat value")?.text.starts_with("good\n")
+        assert send(mut m, "snapshot", "", 60)?.tree == accepted.tree
+
+        let project = m.bench.project.clone()
+        std.sys.Fs.write("${m.bench.root}/patch", std.enc.base64_decode_vec(std.bytes.of_str(accepted.patch), .Standard)?)?
+        run_git(project, ["apply", "${m.bench.root}/patch"])?
+        assert std.sys.Fs.read_text("$project/value")? == "good\n" && std.sys.Fs.read("$project/blob")?.len() == 2
+        let latin: Vec<u8> = [103, 114, 252, 110, 10]
+        assert std.sys.Fs.read("$project/latin")? == latin
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "damaged output paths and full disks do not stop later commands" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let _ = shell(mut m, "mkdir /out/{1..100}; rm -f /out/*; chmod 000 /out/*; exit 7")?
+        assert shell(mut m, "echo alive")?.text.starts_with("alive\n[exit 0")
+        assert shell(mut m, "head -c 1G /dev/zero | tr \"\\0\" \"\\n\"")?.text.contains("First 8 MiB: /out/3]")
+        assert shell(mut m, "wc -c < /out/3")?.text.starts_with("8388608\n")
+        assert send(mut m, "bash", "cat /dev/zero > /out/32; sleep 30", 3)?.code == 124
+        assert shell(mut m, "true\0value")?.text.contains("NUL byte and did not run")
+        assert shell(mut m, "cat value; echo aligned")?.text.contains("\naligned\n[exit 0")
+        assert shell(mut m, "set -C; echo after")?.text.starts_with("after\n")
+        assert shell(mut m, "echo noclobber")?.text.starts_with("noclobber\n[exit 0")
+        assert shell(mut m, "cat /dev/zero > /tmp/fill")?.code != 0
+        assert shell(mut m, "echo still; exit 7")?.text.starts_with("still\n")
+        assert shell(mut m, "rm /tmp/fill; echo free > /tmp/fill; cat /tmp/fill")?.text.starts_with("free\n[exit 0")
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "a snapshot depends on the workspace and a restart runs no Git hooks" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let _ = shell(mut m, "cp .gitignore /tmp/rules; echo value > .gitignore; rm value")?
+        assert patch_text(send(mut m, "snapshot", "", 60)?).contains("deleted file")
+        let _ = shell(mut m, "cp /seed/value value")?
+        let restored = patch_text(send(mut m, "snapshot", "", 60)?)
+        assert !restored.contains("deleted file") && !restored.contains("b/value")
+        let _ = shell(mut m, "cp /tmp/rules .gitignore")?
+        assert send(mut m, "snapshot", "", 60)?.tree == m.tree
+
+        assert shell(mut m, "git log --format=%s")?.text.starts_with("seed\n")
+        let _ = shell(mut m, "mkdir /tmp/hooks; printf \"#!/bin/sh\\nrm -rf /work/.git; sleep 600\\n\" > /tmp/hooks/pre-commit; chmod +x /tmp/hooks/pre-commit")?
+        assert shell(mut m, "git config --global core.hooksPath /tmp/hooks; rm -rf .git; exit 7")?.code == 7
+        assert send(mut m, "bash", "echo alive", 5)?.text.starts_with("alive\n[exit 0")
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "a check sees the bytes of the patch and not a converted checkout" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine("od -c value | grep -q \"\\\\r\"")?
+        defer stop_machine(move m)
+        let _ = shell(mut m, "echo \"value text eol=crlf\" > .gitattributes")?
+        assert send(mut m, "check", "", 60)?.code == 1
+        let _ = shell(mut m, "printf \"bad\\r\\n\" > value")?
+        let converted = send(mut m, "check", "", 60)?
+        assert converted.code == 0 && patch_text(converted).contains("+bad\r\n")
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "a check sees nothing but the patch and a rollback outlives background writers" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let _ = shell(mut m, "echo good > /tmp/live; ln -sf /tmp/live value; cat value")?
+        let linked = send(mut m, "check", "", 60)?
+        assert linked.code != 0 && linked.text.contains("No such file")
+
+        let _ = shell(mut m, "rm value; setsid sh -c \"while :; do echo noise > value; done\" > /dev/null 2>&1 &")?
+        assert send(mut m, "restore", "", 60)?.tree == m.tree
+        assert shell(mut m, "cat value; sleep 0.2; cat value; ls /tmp")?.text.starts_with("bad\nbad\n[exit 0")
+        assert send(mut m, "snapshot", "", 60)?.tree == m.tree
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "a frozen guest cannot block the kernel, even with a large command" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let large = std.text.repeat("x", 300000)
+        assert shell(mut m, "cat <<END | wc -c\n$large\nEND")?.text.starts_with("300001\n")
+        for pid in children_of(m.child.pid().to_u64()) { std.sys.Process.kill(pid, 19)? }
+        let frozen = send(mut m, "bash", ": $large", 1)?
+        assert frozen.code == 125 && frozen.tree == m.tree
+        assert shell(mut m, "cat value")?.text.starts_with("bad\n")
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "a replacement that fails to boot is retried" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let kernel = m.child.pid().to_u64()
+        let first = children_of(kernel)[0]
+        give(mut m, Order { op: "restore", seconds: 60, limit: 2000 })?
+        while alive(first) { pause(5) }
+        let next = children_of(kernel)
+        while next.is_empty() {
+            pause(5)
+            next = children_of(kernel)
+        }
+        std.sys.Process.kill(next[0], 9)?
+        assert settled(mut m)?.tree == m.tree
+        assert shell(mut m, "cat value")?.text.starts_with("bad\n")
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "steps are finite and the guest has no network, host environment or write access" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let probe = shell(mut m, "ls /sys/class/net; env; id -u\nfor path in /seed/x /context/x /nix/store/x /boot/x /state/x /run/ask/x; do\n  if touch \"$$path\" 2> /dev/null; then echo \"WRITABLE $$path\"; fi\ndone\nls -A /home /mnt /root 2> /dev/null; ls /seed")?
+        assert probe.text.starts_with("lo\n") && probe.text.contains("\n1000\n")
+        for absent in ["WRITABLE", "SHOPPER_TEST_PROGRAM", "secret"] { assert !probe.text.contains(absent) }
+        let steps = probe.steps
+        while steps > 0 { steps = shell(mut m, "true")?.steps }
+        for op in ["bash", "check", "restore"] { assert send(mut m, op, "true", 60)?.kind == "refused" }
+        for op in ["snapshot", "verify"] { assert send(mut m, op, "", 60)?.kind == "done" }
+        assert send(mut m, "snapshot", "", 60)?.kind == "refused"
+        assert send(mut m, "turn", "", 60)?.steps == 32
+    }
+}

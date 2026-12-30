@@ -1,0 +1,404 @@
+/// The parts of a conversation that every provider shares. Each API in `messages.blood`, `responses.blood`
+/// and `completions.blood` turns them into its own JSON. The history of a chat is kept as that JSON and only
+/// grows, so signed reasoning stays valid and the provider can cache what it has already read.
+namespace nix_store_shopper
+
+@derive(Copy, Eq, Show)
+priv enum Wire { Messages, Responses, Completions }
+
+/// Input tokens without the cached ones. `usd` is a price that the provider itself reported.
+@derive(Copy, Eq, Show)
+priv struct Usage {
+    input: u64 = 0
+    output: u64 = 0
+    cached: u64 = 0
+    stored: u64 = 0
+    usd: Option<f64> = .None
+}
+
+/// A reported price counts only when both requests have one.
+priv fn add_usage(one: Usage, other: Usage) -> Usage {
+    if one == (Usage {}) { return other }
+    if other == (Usage {}) { return one }
+    let usd: Option<f64> = if one.usd is .Some(a) && other.usd is .Some(b) { .Some(a + b) } else { .None }
+    Usage { input: one.input + other.input, output: one.output + other.output, cached: one.cached + other.cached, stored: one.stored + other.stored, usd }
+}
+
+@derive(Eq, Show)
+priv struct Call {
+    id: str
+    name: str
+    input: str
+}
+
+/// `failed` means that the tool did not run. A command that ran keeps its exit status in `code`.
+/// `change` is a unified diff for the screen. The model gets only `text`.
+@derive(Eq, Show)
+priv struct ToolResult {
+    id: str
+    text: str
+    failed: bool = false
+    code: u64 = 0
+    change: str = ""
+}
+
+/// What the next request adds to the history.
+@derive(Eq, Show)
+priv enum Input {
+    Prompt { text: str }
+    Results { results: Vec<ToolResult> }
+}
+
+/// Why a response ended. A provider that breaks off ends with Error.
+@derive(Copy, Eq, Show)
+priv enum Stop { Done, Calls, Length, Error }
+
+/// `raw` is the response in the JSON of its API, ready to be sent back. It is empty if there is nothing to keep.
+/// `oversize` means that the request does not fit into the model.
+@derive(Eq, Show)
+priv struct Answer {
+    raw: str = ""
+    text: str = ""
+    calls: Vec<Call> = []
+    stop: Stop = Stop.Done
+    error: str = ""
+    oversize: bool = false
+    usage: Usage = Usage {}
+}
+
+/// One block of a response while it streams in.
+/// `place` is the position that the provider gave the piece, when it names one.
+priv struct Piece {
+    place: u64 = 0
+    kind: str = ""
+    id: str = ""
+    name: str = ""
+    text: str = ""
+    seal: str = ""
+    raw: str = ""
+    closed: bool = false
+}
+
+priv struct Draft {
+    pieces: Vec<Piece> = []
+    text: str = ""
+    thought: str = ""
+    channel: str = ""
+    details: Vec<Piece> = []
+    reason: str = ""
+    error: str = ""
+    usage: Usage = Usage {}
+    /// How much of the text belongs to messages that are complete.
+    settled: u64 = 0
+    ended: bool = false
+    refused: bool = false
+    /// The provider itself calls one of the tool calls incomplete.
+    partial: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum Origin { Guest, Host, Cloud, Memory }
+
+priv struct Tool {
+    name: str
+    about: str
+    schema: str
+    place: Origin
+}
+
+/// Everything about a request that stays the same during a chat.
+priv struct Outline {
+    model: str
+    system: str
+    tools: Vec<Tool>
+    effort: str = ""
+    session: str = ""
+    limit: u64 = 0
+    provider: str = ""
+    wire: Wire = Wire.Completions
+}
+
+priv fn quote(text: str) -> str { std.json.encode(text) }
+
+/// Members with an empty value are left out.
+priv fn object(members: Vec<(str, str)>) -> str {
+    let out = "{"
+    for (key, value) in members {
+        if value.is_empty() { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push(quote(key))
+        out.push(":")
+        out.push(value)
+    }
+    out.push("}")
+    out
+}
+
+priv fn array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+/// Follow `path` and read the member there. A missing or null member gives the empty value, because
+/// providers leave out what does not apply.
+priv fn reach<T>(root: std.json.DocNode, path: [str], move empty: T, read: std.json.DocNode -> Option<T> from {}) -> T {
+    if path.is_empty() { return read(root) ?? empty }
+    let .Some(next) = root.get(path[0]) else { return empty }
+    reach(next, path[1..path.len()], move empty, read)
+}
+
+priv fn text_at(root: std.json.DocNode, path: [str]) -> str { reach(root, path, "", { node => node.as_str() }) }
+
+/// Far above every real count and low enough that sums of a chat cannot overflow.
+priv const COUNT_LIMIT: u64 = 1 << 40
+
+priv fn count_at(root: std.json.DocNode, path: [str]) -> u64 { std.num.min(reach(root, path, 0, { node => node.as_u64() }), COUNT_LIMIT) }
+
+priv fn raw_at(root: std.json.DocNode, path: [str]) -> str {
+    reach(root, path, "", { node => if node.is_null() { .None } else { .Some(node.encode()) } })
+}
+
+/// A part of a call that is no object, list or string as expected would be lost, and the rest could still look complete.
+/// `first` is how the JSON of the expected type begins.
+priv fn expect_shape(mut draft: Draft, root: std.json.DocNode, path: [str], first: str) {
+    let raw = raw_at(root, path)
+    if !raw.is_empty() && !raw.starts_with(first) { draft.partial = true }
+}
+
+/// A part of the name or the arguments of a call.
+priv fn part_at(mut draft: Draft, root: std.json.DocNode, path: [str]) -> str {
+    expect_shape(mut draft, root, path, "\"")
+    text_at(root, path)
+}
+
+/// Tool arguments must be sent back as an object, also when the model wrote broken JSON.
+priv fn arguments(text: str) -> str {
+    let doc = std.json.Doc.parse(text) ?? return "{}"
+    if doc.root().is_object() { doc.encode() } else { "{}" }
+}
+
+priv fn tool_list(outline: Outline, form: fn(Tool) -> str) -> str {
+    if outline.tools.is_empty() { return "" }
+    let items: Vec<str> = []
+    for tool in outline.tools { items.push(form(tool)) }
+    array(items)
+}
+
+priv fn encode_input(wire: Wire, input: Input, cached: bool) -> str {
+    match wire {
+        .Messages => messages_input(input, cached)
+        .Responses => responses_input(input)
+        .Completions => completions_input(input, cached)
+    }
+}
+
+/// The body of a request. `history` holds the encoded turns so far.
+priv fn encode_request(wire: Wire, outline: Outline, history: Vec<str>, input: Input) -> str {
+    match wire {
+        .Messages => messages_request(outline, history, input)
+        .Responses => responses_request(outline, history, input)
+        .Completions => completions_request(outline, history, input)
+    }
+}
+
+/// Take one server-sent event into the draft and return the text that the user may see.
+/// Nothing after the last event of a response counts.
+priv fn absorb(wire: Wire, mut draft: Draft, data: str) -> str {
+    if draft.ended { return "" }
+    if data == "[DONE]" {
+        if wire == Wire.Completions { draft.ended = true }
+        return ""
+    }
+    let doc = std.json.Doc.parse(data) ?? {
+        draft.error = "The provider sent an invalid event."
+        return ""
+    }
+    let shown = match wire {
+        .Messages => messages_event(mut draft, doc.root())
+        .Responses => responses_event(mut draft, doc.root())
+        .Completions => completions_event(mut draft, doc.root())
+    }
+    draft.text.push(shown)
+    shown
+}
+
+/// What the reason of a provider means. A tool call that is announced and missing is not an answer.
+priv fn ending(reason: str, calls: bool) -> (Stop, str) {
+    match reason {
+        "stop" | "end" | "eos" | "end_turn" | "stop_sequence" => (if calls { Stop.Calls } else { Stop.Done }, "")
+        "tool_calls" | "function_call" | "tool_use" => if calls { (Stop.Calls, "") } else { (Stop.Error, "The provider announced a tool call and sent none.") }
+        "length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded" => (Stop.Length, "")
+        "refusal" => (Stop.Error, "The model declined the request.")
+        _ => (Stop.Error, "The provider stopped the response: $reason.")
+    }
+}
+
+/// A cut or refused response stays one, whatever reason comes later.
+priv fn note_reason(mut draft: Draft, reason: str) {
+    let good = draft.reason.is_empty() || ending(draft.reason, true).0 == Stop.Calls
+    if good && !reason.is_empty() { draft.reason = reason.clone() }
+}
+
+/// A complete response names the reason of its end. Only the Responses API has an event for it instead.
+priv fn whole(wire: Wire, draft: Draft) -> bool {
+    match wire {
+        .Messages => draft.ended && !draft.reason.is_empty()
+        .Responses => draft.ended
+        .Completions => !draft.reason.is_empty()
+    }
+}
+
+/// Only a complete response that asks for tools keeps its calls. One without arguments has an empty object.
+/// Servers also send an empty string for a tool without parameters. Only a complete response has a place in the history.
+priv fn settle(wire: Wire, draft: Draft) -> Answer {
+    let answer = match wire {
+        .Messages => messages_answer(draft)
+        .Responses => responses_answer(draft)
+        .Completions => completions_answer(draft)
+    }
+    if !draft.error.is_empty() {
+        answer.stop = Stop.Error
+        answer.error = draft.error.clone()
+    } else if !whole(wire, draft) {
+        answer.stop = Stop.Error
+        answer.error = "The response ended early."
+    } else if draft.refused {
+        answer.stop = Stop.Error
+        answer.error = "The model declined the request."
+    } else if draft.partial && answer.stop == Stop.Calls {
+        answer.stop = Stop.Error
+        answer.error = "The provider sent an incomplete tool call."
+    }
+    if answer.stop != Stop.Calls { answer.calls.clear() }
+    if answer.stop == Stop.Error || answer.stop == Stop.Length { answer.raw = "" }
+    for i in 0..answer.calls.len() { if answer.calls[i].input.is_empty() { answer.calls[i].input = "{}" } }
+    answer.oversize = draft.reason == "model_context_window_exceeded"
+    answer.usage = draft.usage
+    answer
+}
+
+priv fn replay(wire: Wire, events: Vec<str>) -> Answer {
+    let draft = Draft {}
+    for event in events { let _ = absorb(wire, mut draft, event) }
+    settle(wire, draft)
+}
+
+test "a part of a call with another type breaks the call" {
+    let part: fn(str) -> str = { text => "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":$text}}]}}]}" }
+    let ending = "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}"
+    let head = part("\"{\\\"command\\\":\\\"echo \"")
+    let tail = part("\"\\\"}\"").replace("\"name\":\"bash\",", "")
+    assert replay(.Completions, [head.clone(), tail.clone(), ending.clone()]).stop == Stop.Calls
+    assert replay(.Completions, [head.clone(), part("42").replace("\"name\":\"bash\",", ""), tail.clone(), ending.clone()]).calls.is_empty()
+    for lost in [
+        "{\"index\":0,\"function\":[{\"arguments\":\"one \"}]}", "{\"index\":\"x\",\"function\":{\"arguments\":\"one \"}}", "[]",
+    ] {
+        let middle = "{\"choices\":[{\"delta\":{\"tool_calls\":[$lost]}}]}"
+        assert replay(.Completions, [head.clone(), middle, tail.clone(), ending.clone()]).calls.is_empty()
+    }
+    let loose = "{\"choices\":{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"one \"}}]}}}"
+    assert replay(.Completions, [head.clone(), loose, tail.clone(), ending.clone()]).calls.is_empty()
+    for lost in ["{\"tool_calls\":{\"index\":0}}", "[]"] {
+        assert replay(.Completions, [head.clone(), "{\"choices\":[{\"delta\":$lost}]}", tail.clone(), ending.clone()]).calls.is_empty()
+    }
+    let named = "{\"choices\":[{\"index\":\"0\",\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"one \"}}]}}]}"
+    assert replay(.Completions, [head.clone(), named, tail.clone(), ending.clone()]).calls.is_empty()
+    let block: fn(str) -> Answer = { text => replay(.Messages, [
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"bash\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":$text}}",
+        "{\"type\":\"content_block_stop\",\"index\":0}", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}", "{\"type\":\"message_stop\"}",
+    ]) }
+    assert block("\"{}\"").stop == Stop.Calls && block("7").calls.is_empty()
+    assert block("\"{}\"},\"other\":{\"x\":1").stop == Stop.Calls
+    let bare = replay(.Messages, [
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"bash\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"partial_json\":\"echo \"}",
+        "{\"type\":\"content_block_stop\",\"index\":0}", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}", "{\"type\":\"message_stop\"}",
+    ])
+    assert bare.stop == Stop.Error && bare.calls.is_empty()
+    let item: fn(str) -> Answer = { text => replay(.Responses, [
+        "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"bash\",\"arguments\":$text}}", "{\"type\":\"response.completed\"}",
+    ]) }
+    assert item("\"{}\"").stop == Stop.Calls && item("{\"command\":\"ls\"}").calls.is_empty()
+}
+
+test "a response without the reason of its end is not an answer" {
+    let text = "{\"choices\":[{\"delta\":{\"content\":\"half\"}}]}"
+    assert replay(.Completions, [text.clone(), "[DONE]"]).stop == Stop.Error
+    assert replay(.Completions, [text, "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}"]).stop == Stop.Done
+    assert replay(.Messages, ["{\"type\":\"message_stop\"}"]).stop == Stop.Error
+    assert replay(.Messages, ["{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}", "[DONE]"]).stop == Stop.Error
+    let ended: fn(str) -> Answer = { reason => replay(.Completions, ["{\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"$reason\"}]}"]) }
+    assert ended("tool_calls").error == "The provider announced a tool call and sent none."
+    assert ended("content_filter").error == "The provider stopped the response: content_filter."
+    assert ended("length").stop == Stop.Length && ended("stop").stop == Stop.Done
+    let finish: fn(str) -> str = { reason => "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"bash\"}}]},\"finish_reason\":\"$reason\"}]}" }
+    let cut = replay(.Completions, [finish("length"), finish("stop"), "[DONE]"])
+    assert cut.stop == Stop.Length && cut.raw.is_empty() && cut.calls.is_empty()
+    let delta: fn(str) -> str = { reason => "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"}}" }
+    let block = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"bash\"}}"
+    assert replay(.Messages, [block, "{\"type\":\"content_block_stop\",\"index\":0}", delta("max_tokens"), delta("tool_use"), "{\"type\":\"message_stop\"}"]).stop == Stop.Length
+    assert replay(.Completions, [finish("stop"), finish("tool_calls")]).stop == Stop.Calls
+}
+
+test "a tool call counts only in a complete response" {
+    let start = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"bash\",\"input\":{}}}"
+    let item = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"bash\",\"arguments\":\"{}\"}}"
+    let delta = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}"
+    let reason: fn(str) -> str = { name => "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$name\"}}" }
+    let finish: fn(str) -> str = { name => "{\"choices\":[{\"delta\":{},\"finish_reason\":\"$name\"}]}" }
+    let stop = "{\"type\":\"message_stop\"}"
+    let close = "{\"type\":\"content_block_stop\",\"index\":0}"
+    let done = "{\"type\":\"response.completed\",\"response\":{}}"
+    let cut = "{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}"
+    let bare = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"bash\"}}"
+    let nothing = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"bash\",\"input\":null}}"
+    let complete: Vec<(Wire, Vec<str>)> = [
+        (Wire.Messages, [nothing, close.clone(), reason("tool_use"), stop.clone()]), (Wire.Responses, [bare, done.clone()]),
+        (Wire.Messages, [start.clone(), close.clone(), reason("tool_use"), stop.clone()]), (Wire.Responses, [item.clone(), done.clone()]),
+        (Wire.Completions, [delta.clone(), finish("tool_calls"), "[DONE]"]),
+    ]
+    for (wire, events) in complete { assert replay(wire, events).calls == [Call { id: "c", name: "bash", input: "{}" }] }
+    let broken: Vec<(Wire, Vec<str>)> = [
+        (Wire.Messages, [start.clone()]), (Wire.Messages, [start.clone(), close.clone(), reason("max_tokens"), stop.clone()]),
+        (Wire.Messages, [start.clone(), reason("tool_use"), stop.clone()]),
+        (Wire.Messages, [start.clone(), close.replace("0", "\"x\""), reason("tool_use"), stop.clone()]),
+        (Wire.Messages, [start.clone(), close, start.replace("0", "1"), reason("tool_use"), stop.clone()]),
+        (Wire.Messages, [reason("tool_use"), stop.clone(), start.clone()]),
+        (Wire.Responses, [item.clone()]), (Wire.Responses, [item.clone(), cut]), (Wire.Responses, [done, item]),
+        (Wire.Completions, [delta.clone()]), (Wire.Completions, [delta.clone(), finish("length")]),
+        (Wire.Completions, [finish("tool_calls"), "[DONE]", delta]),
+    ]
+    for (wire, events) in broken {
+        let answer = replay(wire, events)
+        assert answer.calls.is_empty() && answer.stop != Stop.Calls
+    }
+}
+
+test "usage adds up and a price counts only when all parts have one" {
+    let paid = Usage { input: 1, usd: .Some(0.5) }
+    assert add_usage(paid, Usage {}) == paid && add_usage(Usage {}, paid) == paid
+    assert add_usage(paid, paid) == (Usage { input: 2, usd: .Some(1.0) }) && add_usage(paid, Usage { output: 1 }) == (Usage { input: 1, output: 1 })
+}
+
+test "a refusal is shown and is not an answer" {
+    let completed = replay(.Completions, ["{\"choices\":[{\"delta\":{\"refusal\":\"I can't\"}}]}", "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}"])
+    let responded = replay(.Responses, ["{\"type\":\"response.refusal.delta\",\"delta\":\"I can't\"}", "{\"type\":\"response.completed\",\"response\":{}}"])
+    for answer in [completed, responded] {
+        assert answer.text == "I can't" && answer.stop == Stop.Error && answer.error == "The model declined the request."
+    }
+}
+
+test "optional members are left out and text is escaped" {
+    assert object([("a", quote("x\"\n")), ("b", ""), ("c", "1")]) == "{\"a\":\"x\\\"\\n\",\"c\":1}"
+    assert arguments("{\"a\": 1}") == "{\"a\":1}"
+    assert arguments("{\"a\": ") == "{}"
+    assert arguments("[1]") == "{}"
+}
+
+test "a response that breaks off is an error in every API" {
+    for wire in [Wire.Messages, Wire.Responses, Wire.Completions] {
+        assert replay(wire, []).stop == Stop.Error
+        assert replay(wire, ["{"]).error == "The provider sent an invalid event."
+        assert replay(wire, ["[DONE]"]).error == "The response ended early."
+    }
+    let half = replay(.Responses, ["{\"type\":\"response.output_text.delta\",\"delta\":\"half\"}", "[DONE]"])
+    assert half.stop == Stop.Error && half.error == "The response ended early."
+}

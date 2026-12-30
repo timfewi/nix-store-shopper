@@ -16,9 +16,29 @@
         "type": "github"
       }
     },
+    "rlm-blood": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798667190,
+        "narHash": "sha256-tlwJ6/q847gU+lBRTb45RosPLJjTimoFTWcUb1Zn7HY=",
+        "ref": "refs/heads/main",
+        "rev": "3a78743549b036d0a3399df928d560bf55d6642e",
+        "shallow": true,
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/timfewi/rlm.blood"
+      },
+      "original": {
+        "shallow": true,
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/timfewi/rlm.blood"
+      }
+    },
     "root": {
       "inputs": {
         "nixpkgs": "nixpkgs",
+        "rlm-blood": "rlm-blood",
         "runtime": "runtime"
       }
     },

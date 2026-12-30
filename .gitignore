@@ -1,10 +1,7 @@
-/.devenv/
-/.direnv/
 /build/
 /result
 /result-*
 /secrets*.yaml
-/node_modules/
 .env
 .env.*
 *.pem
@@ -15,11 +12,11 @@
 *.enc.json
 .DS_Store
 /.fly/
-/.pi/
 /.cache/
 /.secrets/
-/secretspec.local.toml
-/devenv.local.nix
-/devenv.local.yaml
 *.gguf
 /models/
+/local.just
+*.local.toml
+*.local.nix
+*.local.yaml

@@ -1,0 +1,275 @@
+/// Helpers for tests that start the built program. `SHOPPER_TEST_PROGRAM` names it with its full path.
+/// Tests with the tag `vm` boot guests and need KVM. Tests with the tag `program` do not.
+namespace nix_store_shopper
+
+priv const VALUE_CHECK: str = "test \"$$(cat value)\" = good"
+
+/// A disposable Git project next to the state of the program that works on it.
+priv struct Bench {
+    program: str
+    root: str
+    project: str
+}
+
+priv fn test_program() -> str needs { std.sys.Env } fails { Trouble } {
+    std.sys.Env.var_non_empty("SHOPPER_TEST_PROGRAM") ?? fail Trouble { text: "SHOPPER_TEST_PROGRAM must name the built program" }
+}
+
+/// Variables such as GIT_INDEX_FILE would lead Git to another repository, so it does not get them.
+priv fn run_git(root: str, args: Vec<str>) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    cmd.env = .Some(child_environment([]))
+    cmd.args = args.clone()
+    std.sys.in_dir(mut cmd, root)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn open_bench() -> Bench needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Trouble, std.sys.IoError, std.sys.Nonzero } {
+    let program = test_program()?
+    let root = "${std.path.parent(program) ?? "/"}/test-${random_name()?}"
+    let project = "$root/my project"
+    std.sys.Fs.make_dir_all(project)?
+    std.sys.write_text("$project/value", "bad\n")?
+    std.sys.write_text("$project/.gitignore", "secret\n")?
+    run_git(project, ["init", "--quiet"])?
+    run_git(project, ["add", "--all"])?
+    Bench { program, root, project }
+}
+
+/// Names in a directory, sorted and separated by spaces.
+priv fn names_in(directory: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(directory) ?? [] { names.push(entry.name.clone()) }
+    names.sort()
+    std.text.join(names, " ")
+}
+
+/// The text after `mark` up to the next space or line end.
+priv fn word_after(text: str, mark: str) -> str {
+    let at = text.find(mark) ?? return ""
+    let rest = text[at + mark.len()..text.len()].clone()
+    rest.split("\n")[0].split(" ")[0].clone()
+}
+
+/// A whole number of a report.
+priv fn number_in(report: str, name: str) -> u64 { std.num.parse_u64(word_after(report, "\"$name\":").split(",")[0]) ?? 0 }
+
+/// Every process whose working directory is `directory`.
+priv fn working_in(directory: str) -> Vec<u64> needs { std.sys.Fs } {
+    let found: Vec<u64> = []
+    for entry in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_u64(entry.name) ?? continue
+        if (std.sys.Fs.read_link("/proc/$pid/cwd") ?? "") == directory { found.push(pid) }
+    }
+    found
+}
+
+/// The program itself, which can run below a shell and a terminal.
+priv fn running_program(pid: u64) -> u64 needs { std.sys.Fs } {
+    let family = children_of(pid)
+    family.push(pid)
+    for member in family { if (std.sys.Fs.read_text("/proc/$member/comm") ?? "").trim() == "shopper" { return member } }
+    0
+}
+
+priv fn children_of(pid: u64) -> Vec<u64> needs { std.sys.Fs } {
+    let found: Vec<u64> = []
+    for word in (std.sys.Fs.read_text("/proc/$pid/task/$pid/children") ?? "").split(" ") {
+        let child = std.num.parse_u64(word) ?? continue
+        found.push(child)
+        for next in children_of(child) { found.push(next) }
+    }
+    found
+}
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Fs } { !start_time("$pid").is_empty() }
+
+priv fn pause(time: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(time)) }
+
+/// Wait until every process ended. False after the limit.
+priv fn all_ended(pids: Vec<u64>, limit: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + limit * SECOND
+    while std.sys.Clock.now() < deadline {
+        let left = false
+        for pid in pids { if alive(pid) { left = true } }
+        if !left { return true }
+        pause(10)
+    }
+    false
+}
+
+/// Only what a user session has. No secret of the machine that runs the tests reaches a chat.
+priv fn bench_environment(root: str, extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = ["PATH=${std.sys.Env.var("PATH") ?? ""}", "HOME=$root", "XDG_STATE_HOME=$root/state"]
+    for entry in extra { entries.push(entry.clone()) }
+    entries
+}
+
+/// A running chat whose lines a test reads one by one.
+priv struct Chat {
+    child: std.sys.IoChild
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+}
+
+priv fn start_chat(bench: Bench, program: str, args: Vec<str>, extra: Vec<str>) -> Chat needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = ["chat"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.env = .Some(bench_environment(bench.root, extra))
+    std.sys.in_dir(mut cmd, bench.project)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    Chat { child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+}
+
+priv fn stop_chat(move chat: Chat) needs { std.sys.Process } {
+    let Chat { child, .. } = move chat
+    std.sys.IoChild.abort(move child)
+}
+
+/// Take the first complete line out of a buffer.
+priv fn take_line(mut buffer: std.bytes.Bytes) -> Option<str> {
+    let text = buffer.to_str() ?? return .None
+    let at = text.find("\n") ?? return .None
+    let line = text[0..at].clone()
+    let rest = std.bytes.Bytes.new()
+    rest.push_str(text[at + 1..text.len()])
+    buffer = move rest
+    .Some(line)
+}
+
+/// The next line of the answer, or nothing at its end.
+priv fn next_output(mut chat: Chat) -> Option<str> {
+    loop {
+        if take_line(mut chat.out) is .Some(line) { return .Some(line) }
+        if (chat.child.read_stdout_some(mut chat.out) ?? 0) == 0 { return .None }
+    }
+}
+
+/// The next report about a turn, or nothing when the program ended before.
+priv fn next_measure(mut chat: Chat) -> Option<str> {
+    loop {
+        if take_line(mut chat.err) is .Some(line) {
+            if (try std.text.strip_prefix(line, "MEASURE ")) is .Ok(report) { return .Some(report.clone()) }
+            continue
+        }
+        if (chat.child.read_stderr_some(mut chat.err) ?? 0) == 0 { return .None }
+    }
+}
+
+priv struct Finished { code: u64, out: str, err: str }
+
+/// Send the whole input and wait for the end of the chat.
+priv fn run_chat(bench: Bench, program: str, args: Vec<str>, input: str, extra: Vec<str>) -> Finished needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let chat = start_chat(bench, program, args, extra)?
+    chat.child.write_all(std.bytes.of_str(input)) ?? ()
+    chat.child.close_stdin()
+    let Chat { child, .. } = move chat
+    let output = std.sys.IoChild.close(move child)?
+    let code = if output.status is .Code(code) { code.to_u64() } else { 256 }
+    Finished { code, out: output.stdout, err: output.stderr }
+}
+
+/// The report about the last turn.
+priv fn measured(err: str) -> str {
+    let report = ""
+    for line in err.split("\n") { if (try std.text.strip_prefix(line, "MEASURE ")) is .Ok(rest) { report = rest.clone() } }
+    report
+}
+
+/// A kernel process on its own project. It answers each sub-query with a number.
+priv struct Machine {
+    bench: Bench
+    child: std.sys.IoChild
+    session: str
+    tree: str
+    prompts: Vec<str>
+}
+
+priv fn machine_report(mut machine: Machine) -> Report fails { Trouble } {
+    let frame = std.bytes.Bytes.new()
+    while !(complete(frame) ?? false) {
+        if (machine.child.read_stdout_some(mut frame) ?? 0) == 0 { fail Trouble { text: "The kernel ended" } }
+    }
+    std.json.decode<Report>(frame.to_str() ?? "") ?? fail Trouble { text: "The kernel sent no report" }
+}
+
+priv fn give(mut machine: Machine, order: Order) fails { std.sys.IoError } { machine.child.write_all("${std.json.encode(order)}\n")? }
+
+/// The report that ends an order. Sub-queries on the way are answered.
+priv fn settled(mut machine: Machine) -> Report fails { Trouble, std.sys.IoError } {
+    loop {
+        let report = machine_report(mut machine)?
+        if report.kind != "ask" { return report }
+        machine.prompts.push(report.text.clone())
+        give(mut machine, Order { op: "answer", text: "answer ${machine.prompts.len()}" })?
+    }
+}
+
+priv fn send(mut machine: Machine, op: str, text: str, seconds: u64) -> Report fails { Trouble, std.sys.IoError } {
+    give(mut machine, Order { op: op.clone(), text: text.clone(), seconds, limit: 2000 })?
+    settled(mut machine)?
+}
+
+priv fn shell(mut machine: Machine, command: str) -> Report fails { Trouble, std.sys.IoError } { send(mut machine, "bash", command, 60)? }
+
+/// The output of a Nix cell with its exit status as `[N]`.
+priv fn nix_cell(mut machine: Machine, code: str) -> str fails { Trouble, std.sys.IoError } {
+    let text = shell(mut machine, "nixr <<'END'\n$code\nEND")?.text
+    let at = std.text.rfind(text, "[exit ") ?? return text
+    let status = text[at + 6..text.len()].clone().split(" ")
+    "${text[0..at]}[${status[0]}]"
+}
+
+priv fn start_machine(check: str) -> Machine needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, Posix } fails { Trouble, std.sys.IoError, std.sys.Nonzero } {
+    let bench = open_bench()?
+    let session = "${bench.root}/session-test"
+    for directory in ["context", "seed"] { std.sys.Fs.make_dir_all("$session/$directory")? }
+    std.sys.write_text("$session/owner", "${std.sys.Process.pid()}")?
+    provide { LiveCleanup } { let _ = seed_project(bench.project, session)? }
+    let cmd = std.sys.command(bench.program)
+    cmd.args = ["kernel", session.clone(), check.clone()]
+    cmd.env = .Some(child_environment([]))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    let machine = Machine { bench, child: move child, session, tree: "", prompts: [] }
+    let first: Option<Report> = try machine_report(mut machine)
+    let turn: Option<Report> = try send(mut machine, "turn", "", 60)
+    if turn.is_some() && first is .Some(report) {
+        machine.tree = report.tree.clone()
+        return machine
+    }
+    stop_machine(move machine)
+    fail Trouble { text: "The kernel did not start" }
+}
+
+priv fn stop_machine(move machine: Machine) needs { std.sys.Fs, std.sys.Process } {
+    let Machine { bench, child, .. } = move machine
+    child.close_stdin()
+    let _ = child.wait_within(10 * SECOND) ?? .None
+    std.sys.IoChild.abort(move child)
+    discard(bench.root)
+}
+
+/// The patch of a report as text. Bytes in other encodings are replaced.
+priv fn patch_text(report: Report) -> str { std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(report.patch), .Standard) ?? []) }
+
+test "Git commands of a test stay in their own repository" {
+    provide { std.sys.Host } {
+        let place = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move place)
+        let base = place.path()
+        std.sys.write_text("$base/file", "x")?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GIT_INDEX_FILE", "$base/foreign")?.set("GIT_DIR", "$base/other")?) } {
+            run_git(base, ["init", "--quiet"])?
+            run_git(base, ["add", "--all"])?
+        }
+        assert std.sys.Fs.exists("$base/.git/index")? && !std.sys.Fs.exists("$base/foreign")? && !std.sys.Fs.exists("$base/other")?
+    }
+}
+
+test "a line is taken out of a buffer only when it is complete" {
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_str("one\ntw")
+    assert take_line(mut buffer) == .Some("one") && take_line(mut buffer).is_none() && buffer.to_str()? == "tw"
+    assert word_after("git -C /a apply /b\nmore", " apply ") == "/b"
+}

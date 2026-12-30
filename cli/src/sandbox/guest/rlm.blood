@@ -1,0 +1,210 @@
+/// The guest side of the RLM kernel rlm-blood. It keeps one text outside the conversation, runs
+/// cells over it and sends slices to fresh models. Requests and events are JSON lines.
+namespace nix_store_shopper
+
+priv const TEXT_LIMIT: u64 = 67108864
+priv const LOADED: str = "/state/loaded"
+priv const KERNEL: str = "rlm-blood"
+priv const PAUSE: u64 = 1_000_000
+
+/// JSON can make a byte six times as long, and a frame of the kernel holds 1 MiB.
+priv const FRAME: u64 = 1048576
+priv const PIECE: u64 = 131072
+
+/// The running kernel. Its text is gone with the process.
+priv struct Rlm { child: std.sys.IoChild, pending: std.bytes.Bytes }
+
+priv fn start_rlm() -> Rlm needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(enter(WORK, [KERNEL.clone()]), std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    })?
+    Rlm { child: move child, pending: std.bytes.Bytes.new() }
+}
+
+priv fn stop_rlm(move slot: Option<Rlm>) needs { std.sys.Process } {
+    let .Some(rlm) = move slot else { return }
+    let Rlm { child, .. } = move rlm
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn failure(code: u64, text: str) -> Report { Report { kind: "done", code, text: text.clone() } }
+
+priv fn lost(code: u64, text: str) -> Report { Report { interrupted: true, ..failure(code, "$text The kernel was restarted without a text. Load it again.") } }
+
+/// The work of a cell is limited, so that an endless one stops while the text is kept.
+priv fn trouble(kind: str, message: str) -> str {
+    if message != "fuel_exhausted" { return "$kind: $message" }
+    "$kind: $message. The cell never ends or does too much work. Check that every loop moves on, or cover a part of the text."
+}
+
+/// Pass one line to the kernel. While its pipe is full, read what it says, so neither side waits for the other forever.
+priv fn tell_rlm(mut rlm: Rlm, line: str, deadline: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let frame = "$line\n"
+    let bytes = std.bytes.of_str(frame)
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let full = false
+        sent += rlm.child.write_some(bytes[sent..bytes.len()]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { full = true; 0 }
+            e => fail e
+        }
+        if full {
+            if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, KERNEL) }
+            let count = rlm.child.read_stdout_within(mut rlm.pending, PAUSE) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => 1
+                e => fail e
+            }
+            if count == 0 { fail std.sys.io(.BrokenPipe, KERNEL) }
+        }
+    }
+}
+
+/// Send one request and wait until the kernel is done with it. An error without an ID has no `done`.
+priv fn converse_rlm(mut rlm: Rlm, request: str, deadline: u64) -> Report needs { std.sys.Clock } fails { std.sys.IoError } {
+    if request.len() > FRAME { return failure(1, "The request is larger than 1 MiB.") }
+    tell_rlm(mut rlm, request, deadline)?
+    let report = Report { kind: "done" }
+    loop {
+        let line = match control(mut rlm.child, mut rlm.pending, deadline)? {
+            .Line { text } => text
+            .Expired => fail std.sys.io(.TimedOut, KERNEL)
+            .Closed => fail std.sys.io(.BrokenPipe, KERNEL)
+        }
+        let event = std.json.Doc.parse(line) ?? return lost(125, "The RLM kernel sent an invalid event.")
+        let root = event.root()
+        match text_at(root, ["event"]) {
+            "done" => return report
+            "result" => report.text = text_at(root, ["text"])
+            "error" => {
+                report = failure(1, trouble(text_at(root, ["ename"]), text_at(root, ["evalue"])))
+                if text_at(root, ["id"]).is_empty() { return report }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Put a slice of the text to a fresh model. The guest asks the host itself, like `ask` in the shell.
+priv fn ask_slice(mut rlm: Rlm, request: str, deadline: u64) -> Report needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let doc = std.json.Doc.parse(request) ?? return failure(1, "The question is no JSON object.")
+    let slice = converse_rlm(mut rlm, text_at(doc.root(), ["slice"]), deadline)?
+    if slice.code != 0 { return slice }
+    let prompt = "${text_at(doc.root(), ["question"])}\n\n${slice.text}"
+    if prompt.len() > ASK_LIMIT { return failure(1, "ask: expected at most $ASK_LIMIT bytes of input") }
+    let exhausted = false
+    let answer = ask_host(prompt, mut exhausted)?
+    failure(answer.code, answer.text)
+}
+
+/// Text of the same length, so that byte offsets found with other tools stay right. The second part tells what changed.
+priv fn as_text(raw: [u8]) -> (str, str) {
+    if (try std.text.from_utf8_slice(raw)) is .Ok(text) { return (text, "") }
+    let plain = std.bytes.Bytes.new()
+    for byte in raw { plain.push_byte(if byte < 128 { byte } else { '?' }) }
+    (std.text.from_utf8_lossy(plain.view_of()), " The file is no UTF-8, so every byte outside ASCII is a question mark.")
+}
+
+/// Read a file with the rights and the view of the shell. A failure does not concern the kernel.
+priv fn staged_text(order: Order) -> Result<(str, str), Report> needs { std.sys.Process, std.sys.Fs } {
+    let path = if order.text == "-" { "./-" } else { order.text.clone() }
+    let cmd = enter(WORK, ["/bin/timeout", "${order.seconds}", "/bin/head", "-c", "${TEXT_LIMIT + 1}", "--", path])
+    cmd.stdout = .File { path: LOADED.clone() }
+    defer std.sys.Fs.remove(LOADED) ?? ()
+    try {
+        let copied = std.sys.Process.run_status(cmd)?
+        if copied.status == std.sys.Exit.Code(124) { return .Err(failure(124, "The file could not be read in time.")) }
+        if copied.status != std.sys.Exit.Code(0) { return .Err(failure(1, copied.stderr.trim())) }
+        if std.sys.Fs.stat(LOADED)?.len > TEXT_LIMIT { return .Err(failure(1, "The file is larger than 64 MiB. Select a part with bash first.")) }
+        .Ok(as_text(std.sys.Fs.read(LOADED)?))
+    } catch { std.sys.IoError { path: place, .. } => .Err(failure(1, "The file could not be copied to $place.")) }
+}
+
+/// Make a text of a known size the text of the kernel. The first piece replaces the previous one.
+priv fn load_text(mut rlm: Rlm, text: str, deadline: u64) -> Report needs { std.sys.Clock } fails { std.sys.IoError } {
+    let open: u64 = if text.is_empty() || text.ends_with("\n") { 0 } else { 1 }
+    let lines = std.bytes.count_byte(std.bytes.of_str(text), '\n') + open
+    let start: u64 = 0
+    loop {
+        let end = text.floor_char_boundary(std.num.min(start + PIECE, text.len()))
+        let request = object([("type", quote("context")), ("id", quote("piece-$start")), ("text", quote(text[start..end])), ("append", if start > 0 { "true" } else { "false" })])
+        let report = converse_rlm(mut rlm, request, deadline)?
+        if report.code != 0 { return if start == 0 { report } else { lost(report.code, "The text could not be loaded (${report.text}).") } }
+        if end == text.len() { return Report { text: "Loaded ${text.len()} bytes in $lines lines.", ..report } }
+        start = end
+    }
+}
+
+/// Serve one order with the running kernel or a new one. A kernel that failed is not used again.
+priv fn with_kernel(mut slot: Option<Rlm>, order: Order, deadline: u64) -> Report needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let rlm = match std.mem.replace(mut slot, .None) {
+        .Some(running) => running
+        .None => start_rlm() catch { std.sys.IoError { path, .. } => return lost(125, "The RLM kernel did not start at $path.") }
+    }
+    let report = try {
+        match order.op {
+            "load" => load_text(mut rlm, order.text, deadline)?
+            "ask" => ask_slice(mut rlm, order.text, deadline)?
+            _ => converse_rlm(mut rlm, order.text, deadline)?
+        }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => lost(124, "The request exceeded its time limit.")
+        std.sys.IoError { kind: .BrokenPipe, .. } => lost(125, "The RLM kernel ended.")
+        std.sys.IoError { path, .. } => lost(125, "The RLM kernel failed at $path.")
+    }
+    stop_rlm(if report.interrupted { .Some(move rlm) } else { std.mem.replace(mut slot, .Some(move rlm)) })
+    report
+}
+
+priv fn use_rlm(mut slot: Option<Rlm>, order: Order) -> Report needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let deadline = start + order.seconds * SECOND
+    let report = if order.op != "load" { with_kernel(mut slot, order, deadline) } else {
+        match staged_text(order) {
+            .Ok((text, change)) => {
+                let loaded = with_kernel(mut slot, Order { text, ..order.clone() }, deadline)
+                if loaded.code == 0 { loaded.text.push(change) }
+                loaded
+            }
+            .Err(refused) => refused
+        }
+    }
+    let text = shortened(report.text, order.limit)
+    let gap = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
+    Report { text: "$text$gap[exit ${report.code} · ${since(start)}]", ..report }
+}
+
+/// Keep both ends of a text that is longer than the model may see at once.
+priv fn shortened(text: str, limit: u64) -> str {
+    if limit == 0 || text.len() <= limit { return text.clone() }
+    let head = text[0..text.floor_char_boundary(limit / 2)].clone()
+    let tail = text[text.floor_char_boundary(text.len() - limit / 2)..text.len()].clone()
+    "$head\n[${text.len() - head.len() - tail.len()} of ${text.len()} bytes omitted. Ask for a shorter answer or a smaller slice.]\n$tail"
+}
+
+test "bytes that are no UTF-8 do not move the text behind them" {
+    assert as_text(std.bytes.of_str("nät")) == ("nät", "")
+    let latin: [u8] = [255, 'A', 'B']
+    let (text, change) = as_text(latin)
+    assert text == "?AB" && change.contains("no UTF-8")
+}
+
+test "a long text keeps both of its ends" {
+    assert shortened("short", 8000) == "short" && shortened("aaaaäzzzz", 0) == "aaaaäzzzz"
+    assert shortened("aaaaaaäzzzzz", 10) == "aaaaa\n[3 of 13 bytes omitted. Ask for a shorter answer or a smaller slice.]\nzzzzz"
+}
+
+test "a request reaches a busy kernel in time or fails" {
+    provide { std.sys.Host } {
+        let line = "x".repeat(1_000_000)
+        let cases: Vec<(str, u64, Option<std.sys.IoKind>)> = [("cat", 20, .None), ("sleep 5", 0, .Some(.TimedOut)), ("true", 20, .Some(.BrokenPipe))]
+        for (script, seconds, kind) in cases {
+            let cmd = std.sys.command("sh")
+            cmd.args = ["-c", "exec $script"]
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+            let rlm = Rlm { child: move child, pending: std.bytes.Bytes.new() }
+            let failed: Option<std.sys.IoKind> = try { tell_rlm(mut rlm, line, std.sys.Clock.now() + seconds * SECOND)?; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+            stop_rlm(.Some(move rlm))
+            assert failed == kind
+        }
+    }
+}

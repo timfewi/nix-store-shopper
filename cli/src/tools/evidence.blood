@@ -1,0 +1,317 @@
+/// Read-only questions to the host, the project memory, the locked inputs and Fly.io.
+namespace nix_store_shopper
+
+priv const SCRIPT_LIMIT: u64 = 262144
+priv const INPUTS_LIMIT: u64 = 4096
+priv const FLY_TOPICS: str = "overview,apps,machine,volumes,sprites,sprites create,sprites checkpoint,sprites fork,sprites exec,sprites services,sprites list"
+priv const FLY_PREFIX: str = "nix-store-shopper-"
+
+/// Run a helper with nothing but `env` as its environment and with a time limit.
+priv fn helper(program: str, args: Vec<str>, env: Vec<str>, seconds: u64, reason: str) -> str needs { std.sys.Process } fails { Trouble } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    std.sys.timeout(mut cmd, seconds * SECOND)
+    let output = std.sys.Process.run(cmd) ?? fail Trouble { text: reason.clone() }
+    if output.stdout.len() > SCRIPT_LIMIT { fail Trouble { text: reason.clone() } }
+    output.stdout
+}
+
+/// One look at a service.
+@derive(Eq)
+priv struct Sight {
+    state: str
+    fragment: str = ""
+    executable: str = ""
+    unavailable: str = ""
+}
+
+priv fn observe(unit: str) -> Sight needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let state = show(unit)
+    if state.is_empty() { fail Trouble { text: "systemd is unavailable" } }
+    let sight = Sight { state }
+    if field(sight.state, "LoadState") != "loaded" { return sight }
+    let path = field(sight.state, "FragmentPath")
+    sight.fragment = if path.is_empty() { "" } else { std.sys.Fs.resolve(path) ?? "" }
+    let pid = field(sight.state, "MainPID")
+    if pid.is_empty() || pid == "0" { return sight }
+    sight.executable = std.sys.Fs.read_link("/proc/$pid/exe") catch {
+        std.sys.IoError { kind, .. } => {
+            sight.unavailable = if kind == std.sys.IoKind.Denied { "EACCES" } else { "ENOENT" }
+            ""
+        }
+    }
+    sight
+}
+
+/// Two equal looks around the store query rule out a restart in between.
+priv fn unchanged(before: Sight, after: Sight) fails { Trouble } {
+    if before != after { fail Trouble { text: "Service changed during inspection. Retry the observation." } }
+}
+
+priv fn quote_present(text: str) -> str { if text.is_empty() { "" } else { quote(text) } }
+
+/// `references` are the store paths that the unit's store object names directly.
+priv fn service_report(unit: str, sight: Sight, references: Vec<str>) -> str {
+    let loaded = field(sight.state, "LoadState")
+    let root = store_root(sight.fragment)
+    let live = store_root(sight.executable)
+    let relation = if loaded != "loaded" || sight.fragment.is_empty() { "unknown" }
+        else if root.is_empty() { "unit-outside-store" }
+        else if live.is_empty() { "unknown" }
+        else if references.contains(live) { "direct" }
+        else { "no-direct-reference" }
+    object([
+        ("unit", quote(unit)), ("load", quote(loaded)), ("active", quote(field(sight.state, "ActiveState"))),
+        ("needsReload", quote(field(sight.state, "NeedDaemonReload"))), ("relation", quote(relation)),
+        ("unitFile", quote_present(sight.fragment)),
+        ("unitStore", if sight.fragment.is_empty() { "" } else if root.is_empty() { "null" } else { quote(root) }),
+        ("references", if root.is_empty() { "" } else { std.json.encode(references) }),
+        ("executable", quote_present(sight.executable)), ("unavailable", quote_present(sight.unavailable)),
+    ])
+}
+
+priv fn service_snapshot(unit: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    if !service_name(unit) { fail Trouble { text: "Expected a simple system service name ending in .service" } }
+    let before = observe(unit)?
+    let root = store_root(before.fragment)
+    let references: Vec<str> = []
+    if !root.is_empty() {
+        for line in helper("nix-store", ["--query", "--references", root], child_environment([]), 5, "The Nix store query failed")?.lines() { if !line.is_empty() { references.push(line.clone()) } }
+    }
+    unchanged(before, observe(unit)?)?
+    service_report(unit, before, references)
+}
+
+/// A member of the scope. An empty name and null identify nothing.
+priv fn scope_part(reply: std.json.DocNode, name: str) -> str {
+    let value = raw_at(reply, ["result", "scope", name.clone()])
+    if value == quote("") { "" } else { value }
+}
+
+/// Context counts only if it belongs to the project and worktree of the first reply.
+priv fn memory_report(status: str, context: Option<str>) -> str fails { Trouble } {
+    let first = std.json.Doc.parse(status) ?? fail Trouble { text: "Ichnora request failed" }
+    let project = scope_part(first.root(), "project_id")
+    let worktree = scope_part(first.root(), "worktree")
+    if project.is_empty() || worktree.is_empty() {
+        let gap = text_at(first.root(), ["result", "scope_gap"])
+        return object([("available", "false"), ("reason", quote(if gap.is_empty() { "No project scope" } else { gap }))])
+    }
+    let .Some(reply) = context else { fail Trouble { text: "Ichnora request failed" } }
+    let second = std.json.Doc.parse(reply) ?? fail Trouble { text: "Ichnora request failed" }
+    if scope_part(second.root(), "project_id") != project || scope_part(second.root(), "worktree") != worktree {
+        fail Trouble { text: "Ichnora scope changed. Discarding context." }
+    }
+    let found = raw_at(second.root(), ["result", "context"])
+    object([("available", "true"), ("scope", raw_at(first.root(), ["result", "scope"])), ("context", if found.is_empty() { "null" } else { found })])
+}
+
+priv fn ichnora(program: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { Trouble } {
+    let reply = helper(program, args, child_environment(["ICHNORA_SOCKET"]), 5, "Ichnora request failed")?
+    let doc = std.json.Doc.parse(reply) ?? fail Trouble { text: "Ichnora request failed" }
+    if raw_at(doc.root(), ["ok"]) != "true" { fail Trouble { text: "Ichnora request failed" } }
+    reply
+}
+
+priv fn recall(goal: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let bundled = installed("ichnora")?
+    recall_with(if std.sys.Fs.exists(bundled) ?? false { bundled } else { "ichnora" }, goal)?
+}
+
+/// Without a project scope nothing is asked for.
+priv fn recall_with(program: str, goal: str) -> str needs { std.sys.Process, std.sys.Env } fails { Trouble } {
+    let status = ichnora(program, ["status"])?
+    let doc = std.json.Doc.parse(status) ?? fail Trouble { text: "Ichnora request failed" }
+    let known = !scope_part(doc.root(), "project_id").is_empty() && !scope_part(doc.root(), "worktree").is_empty()
+    memory_report(status, if known { .Some(ichnora(program, ["context", "--max-bytes", "3000", "--", goal.clone()])?) } else { .None })?
+}
+
+/// Whole entries only. A cut report says so.
+priv fn summarize_inputs(text: str) -> str {
+    if text.len() <= INPUTS_LIMIT { return text.clone() }
+    let notice = "[Truncated flake inputs. Omitted pins may exist. Check the full flake.lock.]"
+    let head = text[0..text.floor_char_boundary(INPUTS_LIMIT - notice.len() - 1)].clone()
+    let end = std.text.rfind(head, "\n\n") ?? return notice
+    "${head[0..end]}\n$notice"
+}
+
+priv fn send_rpc(mut child: std.sys.IoChild, message: Vec<(str, str)>) fails { std.sys.IoError } {
+    let members: Vec<(str, str)> = [("jsonrpc", quote("2.0"))]
+    for (key, value) in message { members.push((key.clone(), value.clone())) }
+    child.write_all("${object(members)}\n")?
+}
+
+/// One fixed operation. The model cannot select a path or a command.
+priv fn query_inputs(mut child: std.sys.IoChild) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 5 * SECOND
+    send_rpc(mut child, [("id", "1"), ("method", quote("initialize")), ("params", object([
+        ("protocolVersion", quote("2025-11-25")), ("capabilities", "{}"),
+        ("clientInfo", object([("name", quote("nix-store-shopper")), ("version", quote("0.2.0"))])),
+    ]))])?
+    let frame = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline || child.read_stdout_within(mut frame, deadline - now)? == 0 { return "" }
+        if !complete(frame)? { continue }
+        let lines = (frame.to_str() ?? "").split("\n")
+        frame.clear()
+        for line in lines {
+            let doc = std.json.Doc.parse(line) ?? continue
+            if !raw_at(doc.root(), ["error"]).is_empty() || raw_at(doc.root(), ["result", "isError"]) == "true" { return "" }
+            let id = count_at(doc.root(), ["id"])
+            if id == 1 {
+                send_rpc(mut child, [("method", quote("notifications/initialized"))])?
+                send_rpc(mut child, [("id", "2"), ("method", quote("tools/call")), ("params", object([
+                    ("name", quote("nix")), ("arguments", "{\"action\":\"flake-inputs\",\"type\":\"lock\",\"flake_dir\":\".\"}"),
+                ]))])?
+            }
+            if id == 2 { return content_text(doc.root()) }
+        }
+    }
+}
+
+priv fn content_text(root: std.json.DocNode) -> str {
+    let result = root.get("result") ?? return ""
+    let content = result.get("content") ?? return ""
+    let parts: Vec<str> = []
+    for i in 0..content.len() {
+        if content.at(i) is .Some(item) { if text_at(item, ["type"]) == "text" { parts.push(text_at(item, ["text"])) } }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn locked_inputs(server: str, directory: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    let refusal = "Unable to read locked inputs with mcp-nixos. Check flake.lock."
+    let cmd = std.sys.command(server)
+    std.sys.in_dir(mut cmd, directory)
+    cmd.env = .Some(child_environment([]))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) ?? fail Trouble { text: refusal }
+    let text = query_inputs(mut child) ?? ""
+    std.sys.IoChild.abort(move child)
+    if text.is_empty() { fail Trouble { text: refusal } }
+    summarize_inputs(text)
+}
+
+/// Only the list of Sprites needs the login, so help pages run without it.
+priv fn fly_environment(login: bool) -> Vec<str> needs { std.sys.Env } {
+    let env = child_environment(if login { ["SSL_CERT_FILE", "SPRITE_TOKEN"] } else { ["SSL_CERT_FILE"] })
+    env.push("FLY_NO_UPDATE_CHECK=1")
+    env.push("FLY_NO_PROMPT=1")
+    env
+}
+
+/// The fixed command for a topic.
+priv fn fly_arguments(topic: str, organization: str) -> Vec<str> fails { Trouble } {
+    if topic == "project-sprites" { return ["sprites", "list", "--org", organization.clone(), "--prefix", FLY_PREFIX, "--quiet"] }
+    if !FLY_TOPICS.split(",").contains(topic) { fail Trouble { text: "Unsupported Fly.io topic" } }
+    let args: Vec<str> = if topic == "overview" { [] } else { topic.split(" ") }
+    args.push("--help")
+    args
+}
+
+/// Help pages and the names of project Sprites. Nothing here changes a machine.
+priv fn fly_read(topic: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let args = fly_arguments(topic, std.sys.Env.var_non_empty("FLY_ORG") ?? "personal")?
+    let projects = topic == "project-sprites"
+    let text = helper(installed("flyctl")?, args, fly_environment(projects), 15, "Fly.io query failed. Check flyctl, the organization and login.")?
+    if projects { project_names(text) } else { text[0..text.floor_char_boundary(std.num.min(text.len(), 6000))].clone() }
+}
+
+priv fn project_names(text: str) -> str {
+    let names: Vec<str> = []
+    for line in text.lines() {
+        let name = line.trim()
+        if name.starts_with(FLY_PREFIX) && plain_name(name) && name != FLY_PREFIX { names.push(name.clone()) }
+    }
+    std.json.encode(names)
+}
+
+test "a store relation needs a loaded unit, a store object and a visible process" {
+    let root = "/nix/store/${"a".repeat(32)}-example-1"
+    let sight = Sight { state: "LoadState=loaded\nActiveState=active\nMainPID=12", fragment: "$root-unit/x.service", executable: "$root/bin/x" }
+    let relation: fn(Sight, Vec<str>) -> str = { sight, references =>
+        let doc = std.json.Doc.parse(service_report("x.service", sight, references)) ?? return ""
+        text_at(doc.root(), ["relation"])
+    }
+    assert relation(sight, [root.clone()]) == "direct"
+    assert relation(sight, ["$root-wrapper"]) == "no-direct-reference"
+    assert relation(Sight { executable: "", unavailable: "EACCES", ..sight.clone() }, [root.clone()]) == "unknown"
+    assert relation(Sight { fragment: "/etc/x.service", ..sight.clone() }, []) == "unit-outside-store"
+    assert relation(Sight { state: "LoadState=not-found" }, []) == "unknown"
+    assert service_report("x.service", Sight { fragment: "/etc/x.service", ..sight }, []).contains("\"unitStore\":null")
+}
+
+test "a service that restarted during the inspection gives no report" {
+    let before = Sight { state: "LoadState=loaded\nMainPID=12\nInvocationID=first", executable: "/bin/x" }
+    unchanged(before, before)?
+    for after in [Sight { state: "LoadState=loaded\nMainPID=12\nInvocationID=second", ..before.clone() }, Sight { executable: "/bin/y", ..before.clone() }] {
+        assert (try unchanged(before, after)) is .Err(_)
+    }
+}
+
+test "a helper gets no credentials unless it is named for them" {
+    provide { std.sys.Host } {
+        let given = std.sys.EnvPatch.new().set("HOME", "/home/x")?.set("SPRITE_TOKEN", "hidden")?.set("FLY_API_TOKEN", "hidden")?.set("OPENAI_API_KEY", "hidden")?.set("ANTHROPIC_API_KEY", "hidden")?.set("OTHER_SECRET", "hidden")?
+        provide { std.sys.Env.Overlay(given) } {
+            let entries = std.text.join(child_environment([]), "\n")
+            assert entries.contains("HOME=/home/x") && !entries.contains("hidden")
+            assert child_environment(["OTHER_SECRET"]).contains("OTHER_SECRET=hidden")
+        }
+    }
+}
+
+priv fn memory_reply(project: str, worktree: str) -> str {
+    "{\"ok\":true,\"result\":{\"scope\":{\"project_id\":\"$project\",\"worktree\":\"$worktree\"},\"context\":\"history\"}}"
+}
+
+test "memory of another project or worktree is discarded" {
+    let status = "{\"ok\":true,\"result\":{\"scope\":{\"project_id\":\"p\",\"worktree\":\"w\"}}}"
+    assert memory_report(status, .Some(memory_reply("p", "w")))?.contains("\"context\":\"history\"")
+    for (project, worktree) in [("p", "new"), ("other", "w")] { 
+        let other = memory_reply(project, worktree)
+        assert (try memory_report(status, .Some(other))) is .Err(_)
+    }
+    assert memory_report(memory_reply("", "w"), .None)? == "{\"available\":false,\"reason\":\"No project scope\"}"
+    assert memory_report(memory_reply("p", ""), .None)?.contains("No project scope")
+    for (project, worktree) in [("null", "\"w\""), ("\"p\"", "null"), ("\"\"", "\"w\"")] {
+        let gap = "{\"ok\":true,\"result\":{\"scope\":{\"project_id\":$project,\"worktree\":$worktree}}}"
+        assert memory_report(gap, .Some(gap.clone()))? == "{\"available\":false,\"reason\":\"No project scope\"}"
+    }
+    assert memory_report("{\"ok\":true,\"result\":{\"scope\":null}}", .None)? == "{\"available\":false,\"reason\":\"No project scope\"}"
+}
+
+test "a helper comes only from the installation" {
+    provide { std.sys.Host } {
+        for name in ["flyctl", "ichnora"] {
+            let found: Result<str, Trouble> = try installed(name)
+            assert found is .Err(Trouble { text }) && text.contains(name)
+        }
+        assert (try fly_read("project-sprites")) is .Err(Trouble { text }) && text.contains("installation is incomplete")
+    }
+}
+
+test "the login of Fly.io goes only to the query that needs it" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("SPRITE_TOKEN", "hidden")?) } {
+            assert fly_environment(true).contains("SPRITE_TOKEN=hidden")
+            let help = std.text.join(fly_environment(false), "\n")
+            assert !help.contains("hidden") && help.contains("FLY_NO_PROMPT=1")
+        }
+    }
+}
+
+test "Fly.io topics are fixed commands and foreign names stay out" {
+    assert fly_arguments("sprites exec", "o")? == ["sprites", "exec", "--help"] && fly_arguments("overview", "o")? == ["--help"]
+    assert fly_arguments("project-sprites", "o")? == ["sprites", "list", "--org", "o", "--prefix", "nix-store-shopper-", "--quiet"]
+    for topic in ["sprites destroy", "", "--help", "sprites list --org x"] { assert (try fly_arguments(topic, "o")) is .Err(_) }
+    assert project_names("unrelated\nnix-store-shopper-lab\nnix-store-shopper-\nnix-store-shopper-a b\n") == "[\"nix-store-shopper-lab\"]"
+}
+
+test "long lock reports keep whole entries and say that they are cut" {
+    let entry = "Input: package\nLock revision: ${"a".repeat(40)}"
+    assert summarize_inputs(entry) == entry
+    let page = summarize_inputs("$entry\n\n".repeat(80))
+    assert page.len() <= INPUTS_LIMIT && page.contains("${"a".repeat(40)}\n[Truncated flake inputs.")
+    for long in ["z".repeat(6000), "Input: package\nLocked URL: ${"z".repeat(6000)}\n\n$entry"] { assert summarize_inputs(long).starts_with("[Truncated flake inputs.") }
+}

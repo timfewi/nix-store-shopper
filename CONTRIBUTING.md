@@ -17,7 +17,7 @@ These checks use fixtures and the scripted provider. They need no model
 weights, provider account, memory service or KVM. Include new source files
 in Git so Nix sees them.
 
-For trusted local changes, use `just host-test` to check host integration,
+For trusted local changes, use `just program-test` to check the built program,
 `just shell-test` for the guest shell with KVM, `just vm-test` for the
 disposable NixOS guest or `just bench-local` for
 a real GGUF benchmark in the development shell. Report which checks ran.

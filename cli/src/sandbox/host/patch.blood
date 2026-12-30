@@ -1,0 +1,59 @@
+/// The names of files in a Git patch.
+namespace nix_store_shopper
+
+priv fn octal(byte: u8) -> bool { byte >= '0' && byte <= '7' }
+
+/// Git puts a name with special characters into quotes. Letters come back, control characters stay escaped.
+priv fn git_name(text: str) -> str {
+    if text.len() < 2 || !text.starts_with("\"") || !text.ends_with("\"") { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 1
+    let end = text.len() - 1
+    while at < end {
+        let byte = text.byte(at)
+        let next = if byte == '\\' && at + 1 < end { text.byte(at + 1) } else { 0 }
+        if next == '"' || next == '\\' {
+            out.push_byte(next)
+            at += 2
+        } else if (next == '2' || next == '3') && at + 3 < end && octal(text.byte(at + 2)) && octal(text.byte(at + 3)) {
+            out.push_byte((next - '0') * 64 + (text.byte(at + 2) - '0') * 8 + (text.byte(at + 3) - '0'))
+            at += 4
+        } else {
+            out.push_byte(byte)
+            at += 1
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The file that `a/x b/x` in the header of a patch names. Empty for two names, as after a rename.
+priv fn header_name(pair: str) -> str {
+    let middle = pair.len() / 2
+    if pair.len() % 2 == 0 || pair.byte(middle) != ' ' { return "" }
+    let name = std.text.strip_prefix(git_name(pair[0..middle].clone()), "a/") ?? return ""
+    if git_name(pair[middle + 1..pair.len()].clone()) == "b/$name" { name } else { "" }
+}
+
+/// The names in the headers of a patch. Lines of the content always start with another character.
+priv fn patch_names(patch: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for line in patch.split("\n") {
+        if !line.starts_with("diff --git ") { continue }
+        let pair = std.text.strip_prefix(line, "diff --git ") ?? ""
+        let name = header_name(pair)
+        names.push(if name.is_empty() { pair } else { name })
+    }
+    names
+}
+
+test "patch names are complete" {
+    assert patch_names("diff --git a/a b/c b/a b/c\n--- a/x\ndiff --git a/old b/new\n+diff --git a/no b/no\n") == ["a b/c", "a/old b/new"]
+    assert patch_names("diff --git \"a/\\303\\251\\\"\\n\" \"b/\\303\\251\\\"\\n\"\n") == ["é\"\\n"]
+    assert header_name("a/a b/ééé").is_empty() && header_name("a/ééé b/ééé") == "ééé"
+}
+
+test "a broken name in a patch stays as it is" {
+    for pair in ["", " ", "a b", "a/a b/ééé", "\"a/\\3\" \"b/\\3\""] { let _ = header_name(pair) }
+    for name in ["\"\\3zz\"", "\"\\3 !\"", "\"\\388\"", "\"\\2\""] { assert git_name(name) == name[1..name.len() - 1] }
+    assert git_name("\"\\303\\244\"") == "ä"
+}

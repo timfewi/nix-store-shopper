@@ -3,13 +3,14 @@
     "ichnora-memory",
     "linux-engineer",
     "process-debugging",
-    "computer-use",
     "nix-native",
+    "git-expert",
     "blood",
     "sangulum-build",
     "sangulum-engine",
     "nixos-mcp-rust",
-    "rlm"
+    "rlm",
+    "rlm-blood"
   ],
   "aliases": {
     "sangulum.build": "sangulum-build"

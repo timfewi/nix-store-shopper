@@ -1,0 +1,98 @@
+/// What has to stop and disappear when a signal ends the program. The task that waits for signals
+/// runs next to the chat, so this service is shared between tasks.
+namespace nix_store_shopper
+
+/// The start time tells a process from a later one with the same number.
+priv struct Owned {
+    pid: u64
+    start: str
+}
+
+priv struct Leftovers {
+    processes: Vec<Owned> = []
+    directories: Vec<str> = []
+    /// Creations under way. None starts once the program is closing.
+    busy: u64 = 0
+    closing: bool = false
+}
+
+priv shareable service Cleanup {
+    fn process(pid: u32);
+    fn directory(path: str);
+    /// Whatever has to disappear again is created between `enter` and `leave`. This fails once a signal ends the program.
+    fn enter() fails { std.sys.IoError };
+    fn leave();
+    /// Wait for the creations under way, stop every process, then remove every directory. The wait has no limit,
+    /// because a process that starts later would outlive the program. When a process cannot be stopped the directories
+    /// stay, so the next chat finds its record.
+    fn run();
+}
+
+priv fn new_leftovers() -> std.sync.Mutex<Leftovers> { std.sync.Mutex.new<Leftovers>(Leftovers {}) }
+
+priv fn drop_leftovers(move state: std.sync.Mutex<Leftovers>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv const NO_SUCH_PROCESS: i32 = 3
+
+/// False when the process could still run: the signal was refused or nobody can tell what has this number.
+/// Only Linux has start times.
+priv fn end_process(owned: Owned) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if owned.start.is_empty() && std.os.linux() { return false }
+    if start_time("${owned.pid}") != owned.start { return abandoned("/proc", "${owned.pid}", owned.start) }
+    try {
+        std.sys.Process.kill(owned.pid, 9)?
+        true
+    } catch { std.os.Errno { code } => code == NO_SUCH_PROCESS }
+}
+
+/// A file that arrives during the removal can keep a directory alive, so it gets more than one try.
+priv fn discard_whole(path: str) needs { std.sys.Fs } {
+    for _ in 0..5 {
+        discard(path)
+        if !(std.sys.Fs.exists(path) ?? false) { return }
+    }
+}
+
+priv layer LiveCleanup: Cleanup needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let state: std.sync.Mutex<Leftovers> = new_leftovers()
+    defer drop_leftovers(move state)
+
+    fn process(pid: u32) {
+        let start = born("$pid")
+        std.sync.Mutex.with(state, { mut left => left.processes.push(Owned { pid: pid.to_u64(), start: start.clone() }) })
+    }
+    fn directory(path: str) { std.sync.Mutex.with(state, { mut left => left.directories.push(path.clone()) }) }
+    fn enter() fails { std.sys.IoError } {
+        let closing = std.sync.Mutex.with(state, { mut left =>
+            if !left.closing { left.busy += 1 }
+            left.closing
+        })
+        if closing { fail std.sys.io(.Invalid, "the program is ending") }
+    }
+    fn leave() { std.sync.Mutex.with(state, { mut left => left.busy -= 1 }) }
+    fn run() {
+        std.sync.Mutex.with(state, { mut left => left.closing = true })
+        while std.sync.Mutex.with(state, { mut left => left.busy }) > 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        let left = std.sync.Mutex.with(state, { mut left => left.clone() })
+        let stopped = true
+        for owned in left.processes { if !end_process(owned) { stopped = false } }
+        if stopped { for path in left.directories { discard_whole(path) } }
+    }
+}
+
+/// A private directory that lasts no longer than the program. One that exists already belongs to someone else and stays.
+priv fn temporary_directory(path: str) needs { Cleanup, std.sys.Fs } fails { std.sys.IoError } {
+    Cleanup.enter()?
+    defer Cleanup.leave()
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    Cleanup.directory(path)
+}
+
+/// A process that lasts no longer than the program.
+priv fn temporary_process(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> std.sys.IoChild needs { Cleanup, std.sys.Process } fails { std.sys.IoError } {
+    Cleanup.enter()?
+    defer Cleanup.leave()
+    let child = std.sys.spawn_io(cmd, options)?
+    Cleanup.process(child.pid())
+    child
+}

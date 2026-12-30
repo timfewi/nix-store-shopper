@@ -1,0 +1,17 @@
+#!/bin/bash
+set -u
+output=$NIXR_RESULT
+unset NIXR_RESULT
+cd /work || exit 1
+case $1 in
+  bash) bash "$2" 2>&1 | tr -d '\0'; code=${PIPESTATUS[0]} ;;
+  ask)
+    question=$(cat "$2"; printf .)
+    answer=$(/boot/ask "${question%.}" < "$3")
+    code=$?
+    printf '%s' "$answer"
+    ;;
+  read) cat < "$2"; code=$? ;;
+  write) cat "$3" > "$2" && echo "wrote $2"; code=$? ;;
+esac > "$output" 2>&1 < /dev/null
+printf 'let text = builtins.readFile %s; in builtins.seq text { code = %s; inherit text; }\n' "$output" "$code"

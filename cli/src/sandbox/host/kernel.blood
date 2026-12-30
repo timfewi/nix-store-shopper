@@ -1,0 +1,286 @@
+namespace nix_store_shopper
+
+priv const BOOT_LIMIT: u64 = 30
+priv const GRACE: u64 = 15
+priv const BOOT_ATTEMPTS: u64 = 3
+
+/// Where one guest belongs. The parent entry changes when the chat dies.
+priv struct Place {
+    session: str,
+    dir: str,
+    parent: str,
+}
+
+priv fn parent() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for line in (std.sys.Fs.read_text("/proc/self/status") ?? "").split("\n") {
+        if line.starts_with("PPid:") { return line.clone() }
+    }
+    fail std.sys.io(.NotFound, "parent process")
+}
+
+/// The chat names itself as the owner of the session directory that it prepared for this kernel.
+priv fn require_owner(session: str, parent: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let owner = std.sys.Fs.read_text("$session/owner") ?? ""
+    let parts = session.split("/")
+    let named = parts[parts.len() - 1].starts_with("session-")
+    if !named || owner.is_empty() || !parent.ends_with("\t$owner") { fail std.sys.io(.Denied, session) }
+}
+
+priv fn discard(session: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(session) ?? () }
+
+/// Half of the headroom up to 4 GiB. QEMU's microvm machine never boots with exactly 2048 MiB.
+priv fn guest_memory(mib: u64) -> u64 {
+    let half = std.num.min(mib / 2, 4096)
+    if half == 2048 { 2047 } else { half }
+}
+
+/// Read one guest frame. None means the guest stopped or missed the deadline.
+priv fn hear(mut vm: std.sys.IoChild, place: Place, deadline: u64) -> Option<Report> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        if parent()? != place.parent { fail std.sys.io(.UnexpectedEof, "chat") }
+        let count = vm.read_stdout_within(mut frame, std.num.min(deadline - now, SECOND)) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            std.sys.IoError { .. } => return .None
+        }
+        if count == 0 { return .None }
+        if complete(frame) ?? return .None {
+            return .Some(std.json.decode<Report>(frame.to_str() ?? return .None) ?? return .None)
+        }
+    }
+}
+
+/// Place the text in the inbox and announce it. The small frame cannot block on a stalled guest.
+priv fn say(mut vm: std.sys.IoChild, place: Place, order: Order) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text("${place.dir}/inbox/text", order.text)?
+        vm.write_all("${std.json.encode(Order { text: "", ..order.clone() })}\n")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn advance(mut ledger: Ledger, event: Event) -> bool {
+    let .Some(next) = successor(ledger, event) else { return false }
+    ledger = move next
+    true
+}
+
+/// Forward an order and serve its sub-queries. None means that the guest is lost.
+/// Only a budgeted sub-query extends the deadline. A guest that asks again after a refusal
+/// breaks the protocol, so the number of frames per order is bounded.
+priv fn drive(mut vm: std.sys.IoChild, place: Place, mut ledger: Ledger, order: Order) -> Option<Report> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + (order.seconds + GRACE) * SECOND
+    if !say(mut vm, place, order) { return .None }
+    let refused = false
+    loop {
+        let .Some(report) = hear(mut vm, place, deadline)? else { return .None }
+        if report.kind == "done" { return .Some(report) }
+        if report.kind != "ask" || refused { return .None }
+        let answer = Order { op: "refuse", text: "ask: no sub-queries left in this turn", code: 1 }
+        if advance(mut ledger, .Ask) {
+            let paused = std.sys.Clock.now()
+            reply(Report { kind: "ask", text: report.text.clone() })?
+            answer = receive()? ?? fail std.sys.io(.UnexpectedEof, "chat")
+            if !advance(mut ledger, .Answer) { return .None }
+            deadline += std.sys.Clock.now() - paused
+        } else { refused = true }
+        if !say(mut vm, place, answer) { return .None }
+    }
+}
+
+priv fn start_guest(place: Place) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let runner = "${library()?}/guest/bin/run-guest"
+    if !std.sys.Fs.exists(runner)? { fail Trouble { text: "The guest is not installed. Use the with-guest package or run `just guest`." } }
+    if !std.sys.Fs.exists("/dev/kvm")? { fail Trouble { text: "The shell requires x86-64 Linux with access to /dev/kvm." } }
+    let (cpu, mib, _) = resources()
+    if mib < 2048 { fail std.sys.io(.Other { code: 12 }, "2 GiB of free memory for the guest") }
+    std.sys.Fs.make_dir_all("${place.dir}/inbox")?
+    let cmd = std.sys.command(runner)
+    cmd.args = [
+        place.session.clone(), "${place.dir}/inbox", std.sys.Process.self_path()?,
+        "${std.num.min(cpu, 4)}", "${guest_memory(mib)}",
+    ]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .File { path: "${place.dir}/console.log" }, own_group: false, reset_sigpipe: true,
+    })?
+}
+
+/// Rebuild a snapshot in a fresh guest and return its tree.
+priv fn rebuild(mut vm: std.sys.IoChild, place: Place, patch: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let ready = hear(mut vm, place, start + BOOT_LIMIT * SECOND)? ?? Report { kind: "missing" }
+    if ready.kind != "ready" { fail std.sys.io(.TimedOut, "guest start") }
+    if !say(mut vm, place, Order { op: "restore", text: patch.clone() }) { fail std.sys.io(.UnexpectedEof, "guest") }
+    let report = hear(mut vm, place, start + 2 * BOOT_LIMIT * SECOND)? ?? fail std.sys.io(.TimedOut, "guest restore")
+    report.tree
+}
+
+/// The live guest may add files to its patch that an ignore rule hides from the tree.
+/// Only a patch that the fresh guest writes identically counts.
+priv fn reproduces(claimed: Report, fresh: Report) -> bool { claimed.tree == fresh.tree && claimed.patch == fresh.patch }
+
+/// A result for other bytes than the snapshot is no result, whatever the check returned. An interrupted check never passed.
+priv fn verdict(state: Report, tree: str, report: Report) -> Report {
+    let differs = !report.interrupted && (tree != state.tree || !reproduces(state, report))
+    let code = if differs || (report.interrupted && report.code == 0) { 125 } else { report.code }
+    let text = if differs { "The patch does not reproduce the snapshot." } else { report.text.clone() }
+    let interrupted = report.interrupted || differs
+    Report { kind: "done", code, interrupted, text, tree: state.tree.clone(), patch: state.patch.clone() }
+}
+
+/// Run the check in a guest that the model never touched.
+priv fn verify(main: Place, mut ledger: Ledger, state: Report, order: Order) -> Report needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Trouble } {
+    let place = Place { dir: "${main.session}/check", ..main.clone() }
+    let vm = start_guest(place)?
+    defer std.sys.IoChild.abort(move vm)
+    let tree = rebuild(mut vm, place, state.patch)?
+    let lost = Report { kind: "done", code: 125, interrupted: true, text: "The check stopped its guest or exceeded the time limit." }
+    let report = drive(mut vm, place, mut ledger, order)? ?? lost
+    verdict(state, tree, report)
+}
+
+/// Report a check guest that fails to start like any other failed check.
+priv fn attempt(place: Place, mut ledger: Ledger, state: Report, order: Order) -> Report needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let text = try { return verify(place, mut ledger, state, order)? } catch {
+        std.sys.IoError { path, .. } => "The check guest failed at $path."
+        Trouble { text } => text
+    }
+    Report { kind: "done", code: 125, interrupted: true, tree: state.tree.clone(), text }
+}
+
+priv fn judge(mut vm: std.sys.IoChild, place: Place, mut ledger: Ledger, order: Order) -> Option<Report> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(state) = drive(mut vm, place, mut ledger, Order { op: "snapshot", seconds: 60 })? else { return .None }
+    if state.code != 0 { return .Some(state) }
+    .Some(attempt(place, mut ledger, state, order))
+}
+
+/// Serve one guest lifetime. Returns the report to send once a replacement runs, or None at the end of the chat.
+priv fn session_with(mut vm: std.sys.IoChild, place: Place, mut ledger: Ledger, mut patch: str, check: str) -> Option<Report> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let .Some(order) = receive()? else { return .None }
+        let checking = order.op == "check" || order.op == "verify"
+        let event: Event = match order.op {
+            "turn" => .Turn
+            "check" => .Check { closing: false }
+            "verify" => .Check { closing: true }
+            "snapshot" => .Run { closing: true }
+            _ => .Run { closing: false }
+        }
+        if !advance(mut ledger, event) {
+            reply(Report { kind: "refused", text: "No shell steps left in this turn. Finish with the evidence you have." })?
+            continue
+        }
+        if order.op == "turn" {
+            reply(balance(ledger, Report { kind: "done" }))?
+            continue
+        }
+        if order.op == "restore" {
+            if !advance(mut ledger, .Done) { fail std.sys.io(.Invalid, "ledger") }
+            let text = "A fresh guest runs at the last accepted snapshot. Files outside /work, background jobs and a loaded text are gone."
+            return .Some(Report { kind: "done", text, tree: ledger.accepted.clone(), patch: patch.clone() })
+        }
+        let result: Option<Report> = if checking {
+            judge(mut vm, place, mut ledger, Order { op: "check", text: check.clone(), ..order.clone() })?
+        } else {
+            drive(mut vm, place, mut ledger, order)?
+        }
+        let .Some(report) = result else {
+            let _ = advance(mut ledger, .Lost)
+            let text = "The guest stopped and was replaced. The workspace is back at the last accepted snapshot."
+            return .Some(Report { kind: "done", code: 125, interrupted: true, text, tree: ledger.accepted.clone(), patch: patch.clone() })
+        }
+        let passed = report.code == 0 && !report.interrupted
+        let finished: Event = if checking { .Verdict { tree: report.tree.clone(), passed } } else { .Done }
+        if !advance(mut ledger, finished) { fail std.sys.io(.Invalid, "ledger") }
+        if checking && passed { patch = report.patch.clone() }
+        reply(balance(ledger, report))?
+    }
+}
+
+/// Attach the budget that the model can still spend.
+priv fn balance(ledger: Ledger, report: Report) -> Report {
+    Report { steps: std.u64.saturating_sub(ledger.steps, CLOSING_STEPS), asks: ledger.asks, ..report.clone() }
+}
+
+/// Decide whether another boot is worth it. The first guest gets one, so setup errors show at once.
+priv fn retry(mut attempts: u64, ledger: Ledger) -> bool needs { std.sys.Clock } {
+    attempts += 1
+    if ledger.accepted.is_empty() || attempts >= BOOT_ATTEMPTS { return false }
+    std.sys.Clock.sleep(std.time.millis(500))
+    true
+}
+
+/// Own the guest, the budget and the last accepted snapshot of one chat.
+/// The session directory goes with it, so nothing stays behind when the chat is killed.
+/// The chat learns the reason of a failure as a report. Messages into a pipe that nobody reads could keep the kernel alive.
+priv fn kernel(session: str, check: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ledger = Ledger { phase: .Idle, steps: 0, asks: 0, accepted: "" }
+    let owned = false
+    let text = try {
+        let place = Place { session: session.clone(), dir: "$session/main", parent: parent()? }
+        require_owner(session, place.parent)?
+        owned = true
+        serve_chat(place, mut ledger, check)?
+        ""
+    } catch {
+        Trouble { text } => text
+        std.sys.IoError { path, kind } => "The shell kernel stopped: $path (${kind.message()})"
+    }
+    let console = if owned && ledger.accepted.is_empty() { std.sys.Fs.read_text("$session/main/console.log") ?? "" } else { "" }
+    if owned { discard(session) }
+    if text.is_empty() { return 0 }
+    let end = console[console.floor_char_boundary(std.u64.saturating_sub(console.len(), 4096))..console.len()].trim()
+    reply(Report { kind: "failed", text: if end.is_empty() { text } else { "$text\n$end" } }) ?? ()
+    1
+}
+
+priv fn serve_chat(place: Place, mut ledger: Ledger, check: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, Trouble } {
+    let patch = ""
+    let pending = Report { kind: "ready" }
+    let attempts: u64 = 0
+    loop {
+        let vm = start_guest(place) catch {
+            e => { if retry(mut attempts, ledger) { continue } else { fail e } }
+        }
+        defer std.sys.IoChild.abort(move vm)
+        let tree = rebuild(mut vm, place, patch) catch {
+            e => { if retry(mut attempts, ledger) { continue } else { fail e } }
+        }
+        attempts = 0
+        if ledger.accepted.is_empty() { ledger.accepted = tree.clone() }
+        if tree != ledger.accepted { fail std.sys.io(.Invalid, "restored snapshot") }
+        reply(balance(ledger, Report { tree, ..pending.clone() }))?
+        let .Some(next) = session_with(mut vm, place, mut ledger, mut patch, check)? else { return }
+        pending = next
+    }
+}
+
+test "a patch with more than the checked tree is rejected" {
+    let checked = Report { kind: "done", tree: "t", patch: "p" }
+    assert reproduces(checked, checked)
+    assert !reproduces(Report { patch: "p and an ignored file", ..checked.clone() }, checked)
+    assert !reproduces(Report { tree: "other", ..checked.clone() }, checked)
+}
+
+test "a failed check of other bytes is an interruption and no verdict" {
+    let state = Report { kind: "done", tree: "t", patch: "p" }
+    let failed = Report { code: 1, text: "failed", ..state.clone() }
+    assert verdict(state, "t", failed).code == 1
+    assert !verdict(state, "t", failed).interrupted
+    let other = verdict(state, "t", Report { patch: "q", ..failed.clone() })
+    assert other.code == 125 && other.interrupted
+    assert verdict(state, "other", failed).interrupted
+    let stopped = Report { kind: "done", code: 124, interrupted: true }
+    assert verdict(state, "t", stopped).code == 124
+    let odd = verdict(state, "other", Report { code: 0, ..stopped })
+    assert odd.code == 125 && odd.interrupted
+}
+
+test "the guest gets half of the headroom and never the size that QEMU cannot boot" {
+    assert guest_memory(2048) == 1024
+    assert guest_memory(4096) == 2047
+    assert guest_memory(4098) == 2049
+    assert guest_memory(1000000) == 4096
+}
