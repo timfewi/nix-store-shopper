@@ -1,0 +1,785 @@
+/// The view for a person at a terminal. Finished cells stay in the scrollback and only the last line moves.
+namespace nix_store_shopper
+
+priv const PREVIEW: u64 = 4
+priv const SOURCE_PREVIEW: u64 = 8
+priv const CHANGE_PREVIEW: u64 = 60
+
+@derive(Copy, Eq, Show)
+priv enum Block { Quiet, Text, Explore, Cell }
+
+priv struct Canvas {
+    width: u64 = 80
+    color: bool = true
+    phase: Block = Block.Quiet
+    /// The line that moves: what runs, since when, and what is on the screen now.
+    working: bool = false
+    started: u64 = 0
+    activity: str = ""
+    drawn: str = ""
+    /// The blank start of a line that shows up only if text follows.
+    lead: str = ""
+    /// The Markdown state of the text that streams in.
+    word: str = ""
+    gap: u64 = 0
+    column: u64 = 0
+    hang: u64 = 2
+    /// Nothing of the current line is drawn yet, except the bullet of the first one.
+    start: bool = true
+    /// How many backticks opened the block of code that is not closed yet.
+    fence: u64 = 0
+    skip: bool = false
+    code: bool = false
+    bold: bool = false
+    title: bool = false
+    /// The full result of the last tool call for /show.
+    last: str = ""
+}
+
+priv fn spaces(count: u64) -> str { " ".repeat(count) }
+
+priv fn erase(mut c: Canvas) -> str {
+    if c.drawn.is_empty() { return "" }
+    c.drawn = ""
+    "\r${escape()}[K"
+}
+
+/// End what is open and leave one empty line before the next block.
+priv fn open_block(mut c: Canvas, phase: Block) -> str {
+    let out = erase(mut c)
+    if c.phase == Block.Text { out.push(end_text(mut c)) }
+    if c.phase != Block.Quiet { out.push("\n") }
+    c.phase = phase
+    c.lead = ""
+    out
+}
+
+priv fn end_text(mut c: Canvas) -> str {
+    let out = flush_text(mut c, true)
+    if c.column > 0 { out.push("\n") }
+    c.column = 0
+    c.gap = 0
+    c.fence = 0
+    c.skip = false
+    c.code = false
+    c.bold = false
+    c.title = false
+    out
+}
+
+/// Stand for the marks around bold text and code. Text for the screen has no control characters of its own.
+priv fn bold_mark() -> str { std.text.from_scalar(1) }
+
+priv fn code_mark() -> str { std.text.from_scalar(2) }
+
+/// The end of a run of the same character.
+priv fn run_end(text: str, at: u64) -> u64 {
+    let end = at
+    while end < text.len() && text.byte(end) == text.byte(at) { end += 1 }
+    end
+}
+
+/// More backticks than this never begin code.
+priv const TICKS_LIMIT: u64 = 64
+
+/// Every run of backticks and the next one of the same length, or the end of the text when there is none.
+/// This takes one pass from the end, because many runs can be without a partner.
+priv fn tick_runs(text: str) -> Vec<(u64, u64)> {
+    let runs: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = if text.byte(at) == '`' { run_end(text, at) } else { at }
+        if end > at { runs.push((at, end - at)) }
+        at = std.num.max(end, at + 1)
+    }
+    let next: Vec<u64> = []
+    for _ in 0..TICKS_LIMIT + 1 { next.push(text.len()) }
+    for back in 1..runs.len() + 1 {
+        let i = runs.len() - back
+        let (start, ticks) = runs[i]
+        if ticks <= TICKS_LIMIT {
+            runs[i] = (start, next[ticks])
+            next[ticks] = start
+        } else { runs[i] = (start, text.len()) }
+    }
+    runs
+}
+
+/// Replace the marks around code and bold text. All others belong to the text, for example in `src/**/*.nix` or `2**3`.
+/// Code ends with as many backticks as it began with. The second value says that a mark still waits for its partner.
+priv fn mark_text(text: str) -> (str, bool) {
+    let parts: Vec<str> = []
+    let runs = tick_runs(text)
+    let run: u64 = 0
+    let opened: Option<u64> = .None
+    let lonely = false
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let mark = text.byte(at)
+        if mark != '`' && mark != '*' {
+            at += 1
+            continue
+        }
+        let first = at
+        at = run_end(text, first)
+        if mark == '`' {
+            while runs[run].0 < first { run += 1 }
+            let stop = runs[run].1
+            if stop < text.len() {
+                parts.push("${text[start..first]}${code_mark()}${text[at..stop]}${code_mark()}")
+                start = stop + at - first
+                at = start
+            } else { lonely = true }
+            continue
+        }
+        if at - first != 2 && at - first != 3 { continue }
+        let before = if first == 0 { ' ' } else { text.byte(first - 1) }
+        let after = if at < text.len() { text.byte(at) } else { ' ' }
+        let closes = before != ' ' && !letter(after) && !digit(after)
+        let opens = !letter(before) && !digit(before) && before != '/' && after != ' ' && after != '/'
+        if opened is .Some(place) && closes {
+            parts[place] = bold_mark()
+            opened = .None
+            parts.push(text[start..first].clone())
+            parts.push(bold_mark())
+            start = first + 2
+        } else if opened.is_none() && opens {
+            parts.push(text[start..first].clone())
+            opened = .Some(parts.len())
+            parts.push("**")
+            start = first + 2
+        }
+    }
+    parts.push(text[start..text.len()].clone())
+    (std.text.join(parts, ""), lonely || opened.is_some())
+}
+
+/// Draw a word with its marks for code and bold text. The marks themselves are not shown.
+priv fn styled_word(mut c: Canvas, word: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let style: fn(Canvas) -> str = { c => if c.code { GREEN } else if c.bold || c.title { BOLD } else { "" } }
+    for at in 0..word.len() {
+        let mark = word.byte(at)
+        if mark != 1 && mark != 2 { continue }
+        out.push(paint(c.color, style(c), word[start..at].clone()))
+        if mark == 1 { c.bold = !c.bold } else { c.code = !c.code }
+        start = at + 1
+    }
+    out.push(paint(c.color, style(c), word[start..word.len()].clone()))
+    out
+}
+
+priv fn list_mark(word: str) -> bool {
+    if word == "-" || word == "*" || word == "+" { return true }
+    let digits: u64 = 0
+    while digits < word.len() && digit(word.byte(digits)) { digits += 1 }
+    digits > 0 && digits < 4 && digits + 1 == word.len() && (word.ends_with(".") || word.ends_with(")"))
+}
+
+/// Where the next lines of a paragraph begin. They stay in the left half, whatever the first one does.
+priv fn hang_at(c: Canvas, column: u64) -> u64 { std.num.min(column, std.num.max(c.width / 2, 2)) }
+
+priv fn flush_word(mut c: Canvas) -> str {
+    if c.word.is_empty() { return "" }
+    let word = c.word.clone()
+    c.word = ""
+    if c.skip { return "" }
+    let out = ""
+    let first = c.start
+    let opening = first && c.column > 0
+    c.start = false
+    if first {
+        out.push(spaces(2 + c.gap - c.column))
+        c.column = 2 + c.gap
+        c.hang = hang_at(c, c.column)
+        c.gap = 0
+    }
+    if c.fence > 0 {
+        out.push(spaces(c.gap))
+        out.push(paint(c.color, CYAN, word))
+        c.column += c.gap + std.text.str_width(word)
+        c.gap = 0
+        return out
+    }
+    if first && word.replace("#", "").is_empty() && word.len() < 7 {
+        c.title = true
+        return out
+    }
+    let size = std.text.str_width(word.replace(code_mark(), "").replace(bold_mark(), ""))
+    if c.column + c.gap + size > c.width && c.column > c.hang {
+        out.push("\n${spaces(c.hang)}")
+        c.column = c.hang
+    } else if c.title && c.column == c.hang {
+        c.column = c.hang
+    } else {
+        out.push(spaces(c.gap))
+        c.column += c.gap
+    }
+    c.gap = 0
+    if first && list_mark(word) {
+        out.push(paint(c.color, DIM, if word.len() == 1 && !opening { "•" } else { word }))
+        c.hang = hang_at(c, c.column + size + 1)
+    } else { out.push(styled_word(mut c, word)) }
+    c.column += size
+    out
+}
+
+priv fn space_width(ch: u32) -> u64 { if ch == 9 { 4 } else { 1 } }
+
+/// The most text that waits for the partner of a mark.
+priv const WAITING_LIMIT: u64 = 500
+
+/// Code and bold text wait until their last word is there, because marks without a partner belong to the text.
+/// A line that can open or close a fence waits for its end.
+priv fn waits(c: Canvas) -> bool {
+    if c.skip || c.word.len() >= WAITING_LIMIT { return false }
+    (c.start && c.word.starts_with("```")) || (c.fence == 0 && mark_text(c.word).1)
+}
+
+/// At least as many backticks close a fence, with nothing after them. A line that opens one has no more of them after
+/// the first ones.
+priv fn is_fence(c: Canvas) -> bool {
+    if !c.start || !c.word.starts_with("```") { return false }
+    let ticks = run_end(c.word, 0)
+    let rest = c.word[ticks..c.word.len()]
+    if c.fence > 0 { ticks >= c.fence && rest.trim().is_empty() } else { !rest.contains("`") }
+}
+
+/// Draw everything that waits. Only a whole line can be a fence.
+priv fn flush_text(mut c: Canvas, line_end: bool) -> str {
+    if line_end && is_fence(c) {
+        c.fence = if c.fence > 0 { 0 } else { run_end(c.word, 0) }
+        c.skip = true
+        c.word = ""
+        return ""
+    }
+    if c.fence > 0 || c.skip { return flush_word(mut c) }
+    let (text, _) = mark_text(c.word)
+    let out = ""
+    c.word = ""
+    for ch in text.chars() {
+        if ch == 32 || ch == 9 {
+            out.push(flush_word(mut c))
+            c.gap += space_width(ch)
+        } else { c.word.push(std.text.from_scalar(ch)) }
+    }
+    out.push(flush_word(mut c))
+    out
+}
+
+/// Text appears word by word, so a line can break before a word that does not fit.
+priv fn draw_text(mut c: Canvas, delta: str) -> str {
+    let out = ""
+    let text = safe_output(delta)
+    if c.phase != Block.Text {
+        let blank = text[0..text.len() - std.text.trim_start(text).len()].clone()
+        let line = try { std.text.rfind(blank, "\n")? + 1 } catch { std.NotFound { .. } => 0 }
+        if line > 0 { c.lead = "" }
+        c.lead.push(text[line..text.len()])
+        if blank.len() == text.len() { return "" }
+        text = c.lead.clone()
+        out.push(open_block(mut c, .Text))
+        out.push("${paint(c.color, DIM, "•")} ")
+        c.column = 2
+        c.hang = 2
+        c.start = true
+    } else { out.push(erase(mut c)) }
+    for ch in text.chars() {
+        if ch == 10 {
+            out.push(flush_text(mut c, true))
+            if !c.skip && !(c.start && c.column > 0) {
+                out.push("\n")
+                c.column = 0
+            }
+            c.skip = false
+            c.start = true
+            c.gap = 0
+            c.title = false
+        } else if (ch == 32 || ch == 9) && !waits(c) {
+            out.push(flush_text(mut c, false))
+            c.gap += space_width(ch)
+        } else { c.word.push(std.text.from_scalar(ch)) }
+    }
+    out
+}
+
+priv fn argument(input: str, name: str) -> str {
+    let doc = std.json.Doc.parse(input) ?? return ""
+    let node = doc.root().get(name) ?? return ""
+    node.as_str() ?? node.encode()
+}
+
+/// Take the last line off a text when it is a note in brackets with this start and end.
+priv fn split_note(text: str, start: str, end: str) -> (str, str) {
+    let body = std.text.trim_end(text)
+    let at: u64 = 0
+    for i in 0..body.len() { if body.byte(i) == '\n' { at = i + 1 } }
+    let last = body[at..body.len()]
+    if !last.starts_with("[$start") || !last.ends_with("$end]") { return (body.clone(), "") }
+    (std.text.trim_end(body[0..at]).clone(), last[1..last.len() - 1].clone())
+}
+
+/// The guest ends every result with `[exit N · T s]`.
+priv fn split_status(text: str) -> (str, str) { split_note(text, "exit ", "") }
+
+/// The first lines below a cell, dimmed, and how many more there are.
+priv fn preview(c: Canvas, text: str, limit: u64) -> str {
+    let out = ""
+    let lines: Vec<str> = []
+    for line in safe_output(text).replace("\t", "    ").split("\n") { if !line.trim().is_empty() { lines.push(line.clone()) } }
+    let shown = if lines.len() == limit + 1 { limit + 1 } else { std.num.min(lines.len(), limit) }
+    for i in 0..shown {
+        let lead = if i == 0 { "  └ " } else { "    " }
+        out.push("${paint(c.color, DIM, "$lead${clip(lines[i], std.u64.saturating_sub(c.width, 5))}")}\n")
+    }
+    if lines.len() > shown { out.push("${paint(c.color, DIM, "    … +${lines.len() - shown} lines (/show)")}\n") }
+    out
+}
+
+/// A heading such as `• Ran make test`. Further lines of the source follow behind a bar.
+priv fn heading(c: Canvas, tone: str, verb: str, source: str, shell: bool) -> str {
+    let lines: Vec<str> = []
+    for line in safe_output(source).replace("\t", "    ").split("\n") { if !line.trim().is_empty() { lines.push(line.clone()) } }
+    let out = "${paint(c.color, tone, "•")} ${paint(c.color, BOLD, verb)}"
+    let limit = if lines.len() > SOURCE_PREVIEW + 1 { SOURCE_PREVIEW } else { lines.len() }
+    for i in 0..limit {
+        let room = std.u64.saturating_sub(c.width, if i == 0 { std.text.str_width(verb) + 4 } else { 5 })
+        let line = clip(lines[i], room)
+        let tokens = if shell { shell_tokens(line) } else { code_tokens(line) }
+        out.push(if i == 0 { " " } else { "\n${paint(c.color, DIM, "  │ ")}" })
+        out.push(paint_tokens(c.color, tokens, ""))
+    }
+    if lines.len() > limit { out.push("\n${paint(c.color, DIM, "  │ … +${lines.len() - limit} lines")}") }
+    "$out\n"
+}
+
+priv fn guest_source(tool: str, input: str) -> str { argument(input, if tool == "bash" { "command" } else { "code" }) }
+
+/// Show all text so far, so the moving line can appear below it.
+priv fn close_text(mut c: Canvas) -> str {
+    let out = erase(mut c)
+    if c.phase == Block.Text {
+        out.push(end_text(mut c))
+        c.phase = .Cell
+    }
+    out
+}
+
+priv fn draw_start(mut c: Canvas, tool: str, input: str) -> str {
+    c.activity = match tool {
+        "bash" | "blood" | "nix" => "Running ${one_line(guest_source(tool, input))}"
+        "check" => "Checking the project in a fresh guest"
+        "define" => "Compiling ${one_line(argument(input, "name"))}"
+        "rollback" => "Starting a fresh guest"
+        _ => "Using ${one_line(tool)}"
+    }
+    close_text(mut c)
+}
+
+priv fn draw_result(mut c: Canvas, tool: str, input: str, result: ToolResult) -> str {
+    c.activity = ""
+    c.last = result.text.clone()
+    let (body, status) = split_status(split_note(result.text, "", " sub-queries left").0)
+    let good = !result.failed && result.code == 0
+    let seen: Option<(str, str)> = if tool == "bash" { looks_at(guest_source(tool, input)) } else if tool == "read" { .Some(("Read", argument(input, "path"))) } else { .None }
+    if good && result.change.is_empty() && seen is .Some((verb, object)) {
+        let out = ""
+        let first = c.phase != Block.Explore
+        if first {
+            out.push(open_block(mut c, .Explore))
+            out.push("${paint(c.color, DIM, "•")} ${paint(c.color, BOLD, "Explored")}\n")
+        } else { out.push(erase(mut c)) }
+        let line = clip(one_line(object), std.u64.saturating_sub(c.width, verb.len() + 6))
+        out.push("${paint(c.color, DIM, if first { "  └ " } else { "    " })}${paint(c.color, BLUE, verb)} $line\n")
+        return out
+    }
+    let out = open_block(mut c, .Cell)
+    let change = draw_change(c, result.change)
+    if good && !change.is_empty() && readable(result.change) { return "$out$change" }
+    let tone = if good { GREEN } else { RED }
+    out.push(match tool {
+        "bash" => heading(c, tone, "Ran", guest_source(tool, input), true)
+        "blood" | "nix" => heading(c, tone, if tool == "nix" { "Evaluated" } else { "Ran" }, guest_source(tool, input), false)
+        "define" => heading(c, tone, if good { "Defined" } else { "Rejected" }, argument(input, "name"), false)
+        "check" => heading(c, tone, if good { "Check passed" } else { "Check failed" }, "", false)
+        "rollback" => heading(c, tone, if good { "Rolled back to the last accepted state" } else { "Rollback failed" }, "", false)
+        _ => heading(c, tone, "Used ${one_line(tool)}", if input == "{}" { "" } else { input }, false)
+    })
+    if tool != "rollback" || !good { out.push(preview(c, body, PREVIEW)) }
+    if !good && !status.is_empty() { out.push("    ${paint(c.color, RED, safe_output(status))}\n") }
+    out.push(change)
+    out
+}
+
+priv struct Change {
+    path: str
+    /// The header names one file, or a later line says what it is called now.
+    known: bool = true
+    added: u64 = 0
+    removed: u64 = 0
+    lines: Vec<str> = []
+}
+
+/// A patch with other headers than Git writes says too little to stand for the command that made it.
+priv fn readable(patch: str) -> bool {
+    for file in changes(patch) { if !file.known { return false } }
+    true
+}
+
+/// Read a unified diff. Every kept line starts with its number and its sign.
+priv fn changes(patch: str) -> Vec<Change> {
+    let files: Vec<Change> = []
+    let old: u64 = 0
+    let new: u64 = 0
+    let left: u64 = 0
+    let right: u64 = 0
+    for raw in patch.split("\n") {
+        let line = plain_line(raw)
+        if left == 0 && right == 0 {
+            if line.starts_with("diff --git ") {
+                let names = std.text.strip_prefix(line, "diff --git ") ?? ""
+                let name = header_name(names)
+                files.push(Change { known: !name.is_empty(), path: if name.is_empty() { names } else { plain_line(name) } })
+            }
+            if files.is_empty() { continue }
+            let last = files.len() - 1
+            for (mark, note) in [("deleted file", " (deleted)"), ("new file", " (new)"), ("GIT binary patch", " (binary)")] {
+                if line.starts_with(mark) { files[last].path.push(note) }
+            }
+            if line.starts_with("rename to ") {
+                files[last].path = plain_line(git_name(std.text.strip_prefix(line, "rename to ") ?? ""))
+                files[last].known = true
+            }
+            if line.starts_with("@@ -") {
+                let words = line.split(" ")
+                let before = span(words[1])
+                let after = span(if words.len() > 2 { words[2].clone() } else { "" })
+                old = before.0
+                left = before.1
+                new = after.0
+                right = after.1
+                if !files[last].lines.is_empty() { files[last].lines.push("") }
+            }
+            continue
+        }
+        let last = files.len() - 1
+        let text = if line.starts_with(" ") || line.starts_with("+") || line.starts_with("-") { line[1..line.len()] } else { line }
+        if line.starts_with("+") {
+            files[last].added += 1
+            files[last].lines.push("${number(new)} +$text")
+            new += 1
+            right = std.u64.saturating_sub(right, 1)
+        } else if line.starts_with("-") {
+            files[last].removed += 1
+            files[last].lines.push("${number(old)} -$text")
+            old += 1
+            left = std.u64.saturating_sub(left, 1)
+        } else if !line.starts_with("\\") {
+            files[last].lines.push("${number(new)}  $text")
+            old += 1
+            new += 1
+            left = std.u64.saturating_sub(left, 1)
+            right = std.u64.saturating_sub(right, 1)
+        }
+    }
+    files
+}
+
+priv fn number(value: u64) -> str {
+    let text = "$value"
+    "${spaces(std.u64.saturating_sub(5, text.len()))}$text"
+}
+
+/// The start and the length of `-12,5`. A missing length is one line. The guest can send anything as a patch.
+priv fn span(text: str) -> (u64, u64) {
+    let parts = text.split(",")
+    let read: fn(str) -> u64 = { digits => std.num.min(std.num.parse_u64(digits) ?? 0, 1 << 40) }
+    let start = std.text.strip_prefix(parts[0], "-") ?? std.text.strip_prefix(parts[0], "+") ?? ""
+    (read(start), if parts.len() > 1 { read(parts[1]) } else { 1 })
+}
+
+priv fn counts(c: Canvas, added: u64, removed: u64) -> str { "(${paint(c.color, GREEN, "+$added")} ${paint(c.color, RED, "-$removed")})" }
+
+/// The line number and a space are at the front.
+priv fn draw_line(c: Canvas, line: str) -> str {
+    if line.is_empty() { return "${paint(c.color, DIM, "        ⋮")}\n" }
+    let at: u64 = 6
+    while line[at - 1..at] != " " { at += 1 }
+    let lead = line[0..at].clone()
+    let sign = line[at..at + 1].clone()
+    let text = line[at + 1..line.len()].clone()
+    let source = clip(text, std.u64.saturating_sub(c.width, at + 5))
+    let ground = if sign == "+" { ADDED } else if sign == "-" { REMOVED } else { "" }
+    let body = paint_tokens(c.color, code_tokens(source), ground)
+    if ground.is_empty() || !c.color { return "  ${paint(c.color, DIM, lead)}$sign $body\n" }
+    "  ${sgr("$ground;$DIM")}$lead${sgr("0")}${paint(true, "$ground;${if sign == "+" { GREEN } else { RED }}", "$sign ")}$body${sgr(ground)}${escape()}[K${sgr("0")}\n"
+}
+
+priv fn draw_change(c: Canvas, patch: str) -> str {
+    let files = changes(patch)
+    if files.is_empty() { return "" }
+    let added: u64 = 0
+    let removed: u64 = 0
+    for file in files { added += file.added; removed += file.removed }
+    let subject = if files.len() == 1 { files[0].path.clone() } else { "${files.len()} files" }
+    let out = "${paint(c.color, GREEN, "•")} ${paint(c.color, BOLD, "Edited")} $subject ${counts(c, added, removed)}\n"
+    let room = CHANGE_PREVIEW
+    for file in files {
+        if files.len() > 1 { out.push("${paint(c.color, DIM, "  └ ")}${file.path} ${counts(c, file.added, file.removed)}\n") }
+        let shown = std.num.min(room, file.lines.len())
+        for line in file.lines[0..shown] { out.push(draw_line(c, line)) }
+        if file.lines.len() > shown { out.push("${paint(c.color, DIM, "        … +${file.lines.len() - shown} lines")}\n") }
+        room -= shown
+    }
+    out
+}
+
+priv fn seconds(ns: u64) -> str {
+    let s = ns / SECOND
+    if s < 60 { "${s}s" } else { "${s / 60}m ${s % 60}s" }
+}
+
+/// The moving line. It gives way while a line of text is still open.
+priv fn draw_status(mut c: Canvas, now: u64) -> str {
+    if !c.working || !c.color || c.width < 4 || (c.phase == Block.Text && (c.column > 0 || !c.word.is_empty())) { return "" }
+    let elapsed = std.u64.saturating_sub(now, c.started)
+    let room = std.u64.saturating_sub(c.width, 3)
+    let full = " (${seconds(elapsed)} · Ctrl+C to stop)"
+    let tail = if std.text.str_width(full) + 10 > room { "" } else { full }
+    let label = clip(if c.activity.is_empty() { "Working" } else { c.activity }, std.u64.saturating_sub(room, std.text.str_width(tail)))
+    let bullet = if elapsed / 600_000_000 % 2 == 0 { "•" } else { "◦" }
+    let line = "$bullet ${paint(true, BOLD, label)}${paint(true, DIM, tail)}"
+    if line == c.drawn { return "" }
+    c.drawn = line.clone()
+    "\r${escape()}[K$line"
+}
+
+test "text wraps at words, hides its marks and keeps lists aligned" {
+    let c = Canvas { width: 20, color: false }
+    let out = draw_text(mut c, "Use `make` and\n\n- **one** two three fo")
+    out.push(draw_text(mut c, "ur\n1. x\n```sh\n  a   b\n```\nend"))
+    out.push(end_text(mut c))
+    assert out == "• Use make and\n\n  • one two three\n    four\n  1. x\n    a   b\n  end\n"
+}
+
+test "only marks around text make it bold and all others stay" {
+    for (text, shown) in [
+        ("Read src/**/*.blood and **/*.nix", "Read src/**/*.blood and **/*.nix"),
+        ("f(**kwargs, **more) and 2**3 ****", "f(**kwargs, **more) and 2**3 ****"),
+        ("**one two** (**a**, `x**y`): **b\nc**", "one two (a, x**y): **b\n  c**"),
+    ] {
+        let c = Canvas { color: false }
+        let out = draw_text(mut c, text)
+        out.push(end_text(mut c))
+        assert out == "• $shown\n"
+    }
+    let c = Canvas {}
+    let out = draw_text(mut c, "**one ")
+    assert !out.contains("one")
+    out.push(draw_text(mut c, "two**, x "))
+    let e = escape()
+    assert out == "$e[2m•$e[0m $e[1mone$e[0m $e[1mtwo$e[0m, x"
+}
+
+test "a cell shows the status of a failed command and not the budget of the model" {
+    let c = Canvas { color: false }
+    let out = draw_result(mut c, "bash", "{\"command\":\"make\"}", ToolResult { id: "", text: "broken\n[exit 2 · 0.1 s]\n[31 steps, 16 sub-queries left]", failed: false, code: 2 })
+    assert out.ends_with("• Ran make\n  └ broken\n    exit 2 · 0.1 s\n")
+}
+
+test "an answer can begin with code, a title or a list" {
+    for (text, shown) in [
+        ("```sh\nls  -l\n# all\n```\nDone", "• ls  -l\n  # all\n  Done\n"),
+        ("# Result\nFine", "• Result\n  Fine\n"),
+        ("- one\n- two", "• - one\n  • two\n"),
+        ("\nHello", "• Hello\n"),
+    ] {
+        let c = Canvas { color: false }
+        let out = draw_text(mut c, text)
+        out.push(end_text(mut c))
+        assert out == shown
+    }
+}
+
+test "text after a cell is complete when the text before it ended with a fence" {
+    let c = Canvas { color: false }
+    let out = draw_text(mut c, "```sh\nls\n```")
+    out.push(draw_result(mut c, "check", "{}", ToolResult { id: "", text: "[exit 0 · 0.1 s]" }))
+    c.phase = Block.Cell
+    let after = draw_text(mut c, "First line\nSecond line\n")
+    assert after.contains("First line") && after.contains("Second line")
+}
+
+test "colours follow the marks across words" {
+    let c = Canvas {}
+    let out = draw_text(mut c, "`a b` **c** d ")
+    let e = escape()
+    assert out == "$e[2m•$e[0m $e[32ma$e[0m $e[32mb$e[0m $e[1mc$e[0m d"
+}
+
+test "commands that only read share one cell" {
+    let c = Canvas { color: false }
+    let good = ToolResult { id: "", text: "x\n[exit 0 · 0.1 s]" }
+    let out = draw_result(mut c, "bash", "{\"command\":\"ls src\"}", good)
+    out.push(draw_result(mut c, "bash", "{\"command\":\"cat a.rs\"}", good))
+    out.push(draw_result(mut c, "bash", "{\"command\":\"make test\"}", ToolResult { id: "", text: "1\n2\n3\n4\n5\n6\n[exit 2 · 1.5 s]", code: 2 }))
+    assert out == "• Explored\n  └ List src\n    Read a.rs\n\n• Ran make test\n  └ 1\n    2\n    3\n    4\n    … +2 lines (/show)\n    exit 2 · 1.5 s\n"
+}
+
+test "a failed rollback says so and gives the reason" {
+    let c = Canvas { color: false }
+    assert draw_result(mut c, "rollback", "{}", ToolResult { id: "", text: "The guest did not start.", failed: true }) == "• Rollback failed\n  └ The guest did not start.\n"
+    let fine = Canvas { color: false }
+    assert draw_result(mut fine, "rollback", "{}", ToolResult { id: "", text: "restored\n[exit 0 · 0.1 s]" }) == "• Rolled back to the last accepted state\n"
+}
+
+test "a patch shows its files with counts and line numbers" {
+    let patch = "diff --git a/x.rs b/x.rs\nindex 1..2 100644\n--- a/x.rs\n+++ b/x.rs\n@@ -3,2 +3,3 @@ fn a\n one\n--- old\n+new\n+ more\ndiff --git a/n b/n\nnew file mode 100644\n--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+z\n"
+    let files = changes(patch)
+    assert files.len() == 2 && files[0].path == "x.rs" && files[1].path == "n (new)"
+    assert files[0].added == 2 && files[0].removed == 1
+    for broken in ["@@ -1 +1 @@\né", "@@ -1 é @@\n+a", "@@ -é,é +é @@\n a", "@@ -18446744073709551615,2 +18446744073709551615,2 @@\n a\n b", "@@ -"] {
+        let text = draw_change(Canvas { color: false, width: 40 }, "diff --git a/x b/x\n$broken\n")
+        assert text.starts_with("• Edited x")
+    }
+    let moved = changes("diff --git a/a b/ééé\nsimilarity index 100%\nrename from a\nrename to ééé\ndiff --git \"a/\\303\\251\\t\" \"b/\\303\\251\\t\"\ndeleted file mode 100644\n")
+    assert moved.len() == 2 && moved[0].path == "ééé" && moved[1].path == "é\\t (deleted)"
+    assert draw_change(Canvas { color: false }, patch) == "• Edited 2 files (+3 -1)\n  └ x.rs (+2 -1)\n      3   one\n      4 - -- old\n      4 + new\n      5 +  more\n  └ n (new) (+1 -0)\n      1 + z\n"
+}
+
+test "long line numbers keep the sign of a change" {
+    let c = Canvas { color: false }
+    for start in [99_999u64, 100_000, 1_000_000] {
+        assert draw_change(c, "diff --git a/n b/n\n@@ -$start +$start @@\n-a 1\n+b\n").ends_with("  $start - a 1\n  $start + b\n")
+    }
+    assert draw_line(Canvas { color: true }, "100000 +b").contains(ADDED)
+}
+
+test "a mark without a partner does not hold a long paragraph back" {
+    let c = Canvas { color: false, width: 80 }
+    let shown = draw_text(mut c, "**open ${"word ".repeat(1000)}")
+    assert shown.contains("**open") && std.text.count(shown, "word") > 900
+}
+
+test "the moving line fits into every width" {
+    for width in 0..4u64 {
+        let c = Canvas { working: true, width }
+        assert draw_status(mut c, SECOND).is_empty()
+    }
+    for width in 4..100 {
+        let c = Canvas { working: true, width, activity: "Running a command with a long name" }
+        let line = draw_status(mut c, 61 * SECOND)
+        for mark in ["\r", "${escape()}[K", sgr("0"), sgr(BOLD), sgr(DIM)] { line = line.replace(mark, "") }
+        assert std.text.str_width(line) < width && line.contains("Ctrl+C") == (width > 37)
+    }
+}
+
+test "text before a tool is complete while the tool runs" {
+    let c = Canvas { working: true }
+    let _ = draw_text(mut c, "I am Checking")
+    assert draw_start(mut c, "bash", "{\"command\":\"sleep 60\"}") == " Checking\n"
+    assert draw_status(mut c, SECOND).contains("Running sleep 60")
+}
+
+test "code ends with as many backticks as it began with" {
+    let c = Canvas { color: false }
+    assert "${draw_text(mut c, "Use `` ` `` and ``a`b`` as `x`\nit`s\n**b**")}${end_text(mut c)}" == "• Use  `  and a`b as x\n  it`s\n  b\n"
+    for text in ["`", "``` a", "a `` b ` c ``` d", "`**a"] {
+        let c = Canvas { color: false, start: false }
+        assert "${draw_text(mut c, "x $text")}${end_text(mut c)}" == "• x $text\n"
+    }
+    let c = Canvas {}
+    assert !"${draw_text(mut c, "`` ` `` plain")}${end_text(mut c)}".contains(paint(true, GREEN, "plain"))
+}
+
+test "a failure and an unreadable patch stay visible" {
+    let patch = "diff --git a/x b/x\n@@ -1 +1 @@\n-a\n+b\n"
+    let shown: fn(ToolResult) -> str = { result =>
+        let c = Canvas { color: false }
+        draw_result(mut c, "bash", "{\"command\":\"make\"}", result)
+    }
+    let failed = shown(ToolResult { id: "", text: "broken\n[exit 1 · 0.1 s]", code: 1, change: patch.clone() })
+    assert failed.contains("Ran make") && failed.contains("broken") && failed.contains("Edited x")
+    assert shown(ToolResult { id: "", text: "done", change: "garbage" }).contains("done")
+    let bogus = shown(ToolResult { id: "", text: "Built package", change: "diff --git bogus\n" })
+    assert bogus.contains("Ran make") && bogus.contains("Built package")
+    assert !shown(ToolResult { id: "", text: "", change: "diff --git a/x b/y\nrename from x\nrename to y\n" }).contains("Ran make")
+    let c = Canvas { color: false }
+    assert draw_result(mut c, "bash", "{\"command\":\"cat a\"}", ToolResult { id: "", text: "", change: patch }).contains("Edited x")
+}
+
+test "a long line that begins like a fence keeps its text" {
+    let c = Canvas { color: false }
+    let long = "a".repeat(WAITING_LIMIT)
+    let shown = "${draw_text(mut c, "```$long b``` c\n**d**")}${end_text(mut c)}"
+    assert shown.contains("• ```aaa") && shown.contains(" b``` c\n") && shown.ends_with("  d\n")
+}
+
+test "an answer looks the same however it arrives" {
+    let text = "\n \n    foo `a b` **c d**\n    bar"
+    let whole_text = Canvas { color: false }
+    let expected = "${draw_text(mut whole_text, text)}${end_text(mut whole_text)}"
+    assert expected == "•     foo a b c d\n      bar\n"
+    let c = Canvas { color: false }
+    let shown = ""
+    for ch in text.chars() { shown.push(draw_text(mut c, std.text.from_scalar(ch))) }
+    assert "$shown${end_text(mut c)}" == expected
+}
+
+test "a wide indentation is drawn only once" {
+    for start in ["", "- "] {
+        let c = Canvas { color: false }
+        let text = "${" ".repeat(9000)}$start${"x ".repeat(2000)}"
+        let shown = "${draw_text(mut c, text)}${end_text(mut c)}"
+        assert shown.len() < 3 * 9000 && std.text.count(shown, "x") == 2000
+    }
+}
+
+test "many marks in one word take one pass" {
+    let (text, open) = mark_text("**a**,".repeat(20_000))
+    assert !open && text.len() == 80_000 && !text.contains("*")
+    let lonely = ""
+    for count in 1..TICKS_LIMIT + 9 { lonely.push("${"`".repeat(count)}x") }
+    let (text, open) = mark_text(lonely)
+    assert open && text == lonely
+    let (text, open) = mark_text("$lonely$lonely")
+    assert open && text != "$lonely$lonely"
+    assert tick_runs("`a``b`c```") == [(0u64, 5u64), (2, 10), (5, 10), (7, 10)]
+}
+
+test "code in one line is no fence" {
+    let c = Canvas { color: false }
+    let shown = ""
+    for part in ["``", "`hello wor", "ld``` you\n```sh title\n", "x  y\n```\nend"] { shown.push(draw_text(mut c, part)) }
+    assert "$shown${end_text(mut c)}" == "• hello world you\n  x  y\n  end\n"
+    let c = Canvas { color: false }
+    assert "${draw_text(mut c, "````text\n```hello world```\n``` x\n```\n**literal**\n````  \nend")}${end_text(mut c)}" == "• ```hello world```\n  ``` x\n  ```\n  **literal**\n  end\n"
+}
+
+test "names from the model and from a patch cannot move the cursor" {
+    let c = Canvas { color: false, working: true }
+    let _ = draw_start(mut c, "a\rb", "{}")
+    assert c.activity == "Using ab" && draw_result(mut c, "a\rb", "{}", ToolResult { id: "", text: "" }).contains("Used ab")
+    let quoted = "\"a/\\302\\205x\" \"b/\\302\\205x\""
+    assert draw_change(c, "diff --git $quoted\n") == "• Edited x (+0 -0)\n"
+    assert draw_change(c, "diff --git a/y b/z\nrename to \"\\302\\205x\"\n") == "• Edited x (+0 -0)\n"
+}
+
+test "tool output cannot move the cursor" {
+    let c = Canvas { color: false }
+    let text = "a${escape()}[2Jb\r\n[exit 0 · 0.1 s]"
+    let out = draw_result(mut c, "bash", "{\"command\":\"make ${escape()}[H\"}", ToolResult { id: "", text })
+    assert !out.contains(escape()) && !out.contains("\r")
+    let ended = ToolResult { id: "", text: "a\n[exit 1 ${escape()}[2J]", code: 1 }
+    assert !draw_result(mut c, "bash", "{\"command\":\"make\"}", ended).contains(escape())
+}
+
+test "the moving line waits for the end of a line" {
+    let c = Canvas { working: true }
+    assert draw_status(mut c, 61 * SECOND).contains("(1m 1s · Ctrl+C to stop)")
+    assert draw_status(mut c, 61 * SECOND).is_empty()
+    assert draw_text(mut c, "half").starts_with("\r")
+    assert draw_status(mut c, 62 * SECOND).is_empty()
+}

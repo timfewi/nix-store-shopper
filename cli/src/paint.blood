@@ -1,0 +1,346 @@
+/// Colours for a terminal. Every function takes plain text without control characters and keeps its width.
+namespace nix_store_shopper
+
+priv const DIM: str = "2"
+priv const BOLD: str = "1"
+priv const RED: str = "31"
+priv const GREEN: str = "32"
+priv const YELLOW: str = "33"
+priv const BLUE: str = "34"
+priv const MAGENTA: str = "35"
+priv const CYAN: str = "36"
+priv const ADDED: str = "48;5;22"
+priv const REMOVED: str = "48;5;52"
+priv const BAND: str = "48;5;236"
+
+priv fn escape() -> str { std.text.from_scalar(27) }
+
+priv fn sgr(code: str) -> str { "${escape()}[${code}m" }
+
+priv fn paint(color: bool, code: str, text: str) -> str {
+    if !color || text.is_empty() || code.is_empty() { text.clone() } else { "${sgr(code)}$text${sgr("0")}" }
+}
+
+/// Tool output and model text may hold escape sequences. Only this module writes them.
+priv fn one_line(text: str) -> str { std.text.join(safe_output(text).split_whitespace(), " ") }
+
+priv fn plain_line(text: str) -> str { safe_output(text).replace("\t", "    ").replace("\n", " ") }
+
+/// Shorten a line to `width` columns.
+priv fn clip(text: str, width: u64) -> str {
+    if width == 0 { return "" }
+    if std.text.str_width(text) <= width { return text.clone() }
+    let out = ""
+    let used: u64 = 1
+    for c in text.chars() {
+        let piece = std.text.from_scalar(c)
+        used += std.text.str_width(piece)
+        if used > width { break }
+        out.push(piece)
+    }
+    "$out…"
+}
+
+@derive(Copy, Eq, Show)
+priv enum Shade { Plain, Program, Flag, Text, Operator, Word, Comment, Number }
+
+priv struct Token { shade: Shade, text: str }
+
+priv fn letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The end of a quoted string that starts at `from`. An open string ends with the line.
+priv fn string_end(text: str, from: u64) -> u64 {
+    let quote = text.byte(from)
+    let at = from + 1
+    while at < text.len() {
+        if text.byte(at) == '\\' && quote == '"' { at += 2; continue }
+        if text.byte(at) == quote { return at + 1 }
+        at += 1
+    }
+    text.len()
+}
+
+priv fn part(text: str, from: u64, to: u64) -> str { text[from..text.floor_char_boundary(std.num.min(to, text.len()))].clone() }
+
+/// Split a shell command. The first word of every command is its program.
+priv fn shell_tokens(text: str) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let program = true
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let from = at
+        if b == ' ' {
+            while at < text.len() && text.byte(at) == ' ' { at += 1 }
+            tokens.push(Token { shade: .Plain, text: part(text, from, at) })
+            continue
+        }
+        if b == '"' || b == '\'' {
+            at = string_end(text, at)
+            tokens.push(Token { shade: .Text, text: part(text, from, at) })
+            program = false
+            continue
+        }
+        if b == '#' && (from == 0 || text.byte(from - 1) == ' ') {
+            tokens.push(Token { shade: .Comment, text: part(text, from, text.len()) })
+            break
+        }
+        if "|&;<>()".contains(std.text.from_scalar(b.to_u32())) {
+            while at < text.len() && "|&;<>()".contains(std.text.from_scalar(text.byte(at).to_u32())) { at += 1 }
+            let operator = part(text, from, at)
+            program = !operator.contains("<") && !operator.contains(">") && !operator.ends_with(")")
+            tokens.push(Token { shade: .Operator, text: operator })
+            continue
+        }
+        while at < text.len() && !" \"'|&;<>()".contains(std.text.from_scalar(text.byte(at).to_u32())) { at += if text.byte(at) == '\\' { 2 } else { 1 } }
+        let word = part(text, from, at)
+        let assigns = program && word.contains("=") && !word.starts_with("=")
+        let keyword = word == "if" || word == "then" || word == "do" || word == "else" || word == "while" || word == "!" || word == "sudo" || word == "time"
+        let shade: Shade = if program && !assigns { .Program } else if word.starts_with("-") { .Flag } else { .Plain }
+        if !assigns && !keyword { program = false }
+        tokens.push(Token { shade, text: word })
+    }
+    tokens
+}
+
+priv const KEYWORDS: str = " fn let pub priv struct enum match if else for while loop return use mod impl trait import export const var function class def from with as in then do done fi true false null None Some Ok Err rec inherit assert test needs fails provide service layer namespace type async await try catch except finally raise pass lambda and or not is self "
+
+/// A rough split of source code in any language.
+priv fn code_tokens(text: str) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let from = at
+        let rest = text[at..text.len()]
+        if rest.starts_with("//") || rest.starts_with("# ") || (b == '#' && at == 0) {
+            tokens.push(Token { shade: .Comment, text: rest.clone() })
+            break
+        }
+        if b == '"' || b == '\'' {
+            let end = string_end(text, at)
+            let closed = end > at + 1 && text.byte(end - 1) == b
+            at = if closed { end } else { at + 1 }
+            tokens.push(Token { shade: if closed { .Text } else { .Plain }, text: part(text, from, at) })
+            continue
+        }
+        if letter(b) {
+            while at < text.len() && (letter(text.byte(at)) || digit(text.byte(at))) { at += 1 }
+            let word = part(text, from, at)
+            tokens.push(Token { shade: if KEYWORDS.contains(" $word ") { .Word } else { .Plain }, text: word })
+            continue
+        }
+        if digit(b) {
+            while at < text.len() && (digit(text.byte(at)) || text.byte(at) == '.') { at += 1 }
+            tokens.push(Token { shade: .Number, text: part(text, from, at) })
+            continue
+        }
+        at += 1
+        while !text.is_char_boundary(at) { at += 1 }
+        tokens.push(Token { shade: .Plain, text: part(text, from, at) })
+    }
+    tokens
+}
+
+priv fn shade_code(shade: Shade) -> str {
+    match shade {
+        .Program => BLUE, .Text => GREEN, .Operator => CYAN, .Word => MAGENTA, .Comment => DIM, .Number => YELLOW
+        .Flag => CYAN, .Plain => ""
+    }
+}
+
+/// `ground` is a background that every token keeps.
+priv fn paint_tokens(color: bool, tokens: Vec<Token>, ground: str) -> str {
+    let out = ""
+    for token in tokens {
+        let shade = shade_code(token.shade)
+        let code = if ground.is_empty() || shade.is_empty() { "$ground$shade" } else { "$ground;$shade" }
+        out.push(paint(color, code, token.text))
+    }
+    out
+}
+
+/// A flag that makes a reading program write or start something. In doubt the whole command is shown.
+priv fn acts(program: str, flag: str) -> bool {
+    match program {
+        "sort" | "tree" => flag.contains("o")
+        "sed" => flag != "-n"
+        "fd" => flag.lower().contains("x")
+        "rg" => flag.starts_with("--pre") || flag.starts_with("--host")
+        "find" => {
+            for word in ["-exec", "-ok", "-delete", "-fprint", "-fls"] { if flag.starts_with(word) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// A script such as `1,20p`. Other scripts of sed can write files and run commands.
+priv fn prints_lines(script: str) -> bool {
+    for c in script.chars() { if !"0123456789,$$p".contains(std.text.from_scalar(c)) { return false } }
+    script.ends_with("p")
+}
+
+/// Whether Bash can turn this part of a command into other words.
+priv fn expands(text: str) -> bool {
+    if text.starts_with("'") { return false }
+    if text.contains("$$") || text.contains("`") { return true }
+    if text.starts_with("\"") { return false }
+    let first = text.byte(0)
+    let glob = text.contains("*") || text.contains("?") || text.contains("[")
+    text.contains("{") || text.contains("\\") || (glob && (first == '-' || first == '*' || first == '?' || first == '['))
+}
+
+/// A flag such as `-20`, `-n20` or `-c20`.
+priv fn counted(flag: str) -> bool {
+    let from: u64 = if flag.starts_with("-n") || flag.starts_with("-c") { 2 } else { 1 }
+    for i in from..flag.len() { if !digit(flag.byte(i)) { return false } }
+    from < flag.len()
+}
+
+/// Whether a flag takes no separate value, so the other words keep their meaning. Others show the whole command.
+priv fn stands_alone(program: str, flag: str) -> bool {
+    let letters = match program {
+        "cat" => "AbeEnstTuv"
+        "ls" => "aAbBcCdfFgGhHiklLmnNopqQrRsStuUvxXZ1"
+        "tree" => "adDfFghiprstu"
+        "rg" => "nilwFcovsHhSuUz0N"
+        "grep" => "nilrRwFEGPcovsHhLqxzT"
+        "fd" => "HIaLpsigFul01"
+        "head" | "tail" => return flag == "-n" || flag == "-c" || (flag.len() > 1 && counted(flag))
+        "nl" => return flag == "-ba"
+        "sed" => return flag == "-n"
+        "sort" => "bdfghinrsuzMRV"
+        "wc" => "clmwL"
+        _ => return true
+    }
+    if flag.len() < 2 { return false }
+    for c in flag[1..flag.len()].chars() { if !letters.contains(std.text.from_scalar(c)) { return false } }
+    true
+}
+
+/// One program between two pipes with the arguments that are no flags. None when it could do more than read.
+priv fn reader(words: Vec<str>, piped: bool) -> Option<Vec<str>> {
+    if words.is_empty() { return .None }
+    let known = if piped { " head tail sort wc " } else { " cat head tail nl sed ls tree rg grep fd find " }
+    if !known.contains(" ${words[0]} ") { return .None }
+    let objects: Vec<str> = []
+    for word in words[1..words.len()] {
+        if word.starts_with("-") && (acts(words[0], word) || !stands_alone(words[0], word)) { return .None }
+        if !word.starts_with("-") { objects.push(word.clone()) }
+    }
+    if words[0] == "sed" && (words.len() < 4 || objects.is_empty() || words[1] != "-n" || words[2] != objects[0] || !prints_lines(objects[0])) { return .None }
+    .Some(objects)
+}
+
+/// The files of a command that reads. The value of a flag and the script of sed are none.
+priv fn read_files(words: Vec<str>) -> Vec<str> {
+    let files: Vec<str> = []
+    let takes = words[0] == "head" || words[0] == "tail" || words[0] == "sed"
+    for i in 1..words.len() {
+        if !words[i].starts_with("-") && !(takes && (words[i - 1] == "-n" || words[i - 1] == "-c")) { files.push(words[i].clone()) }
+    }
+    files
+}
+
+/// What a command only looks at, as a verb with its object. None for everything that could change something.
+priv fn looks_at(command: str) -> Option<(str, str)> {
+    if command.contains("\n") || command.contains("\t") || command.contains(">") { return .None }
+    let stages: Vec<Vec<str>> = [[]]
+    let apart = true
+    for token in shell_tokens(command.trim()) {
+        if token.shade == Shade.Operator {
+            if token.text != "|" { return .None }
+            stages.push([])
+            apart = true
+            continue
+        }
+        if token.text.trim().is_empty() {
+            apart = true
+            continue
+        }
+        let word = std.text.trim_matches(std.text.trim_matches(token.text, "'"), "\"")
+        if !apart || word.is_empty() || token.shade == Shade.Comment || expands(token.text) { return .None }
+        stages[stages.len() - 1].push(word.clone())
+        apart = false
+    }
+    for i in 1..stages.len() { if reader(stages[i], true).is_none() || !read_files(stages[i]).is_empty() { return .None } }
+    let .Some(objects) = reader(stages[0], false) else { return .None }
+    let every = std.text.join(objects, " ")
+    match stages[0][0] {
+        "ls" | "tree" => .Some(("List", if objects.is_empty() { "." } else { every }))
+        "find" => .Some(("Search", if stages[0].len() == 1 { "." } else { std.text.join(stages[0].slice(1, stages[0].len()), " ") }))
+        "rg" | "grep" | "fd" => if objects.is_empty() { .None } else {
+            let place = std.text.join(objects.slice(1, objects.len()), " ")
+            .Some(("Search", if place.is_empty() { objects[0].clone() } else { "${objects[0]} in $place" }))
+        }
+        _ => {
+            let files = read_files(stages[0])
+            if files.is_empty() { .None } else { .Some(("Read", std.text.join(files, " "))) }
+        }
+    }
+}
+
+test "a shell command splits into programs, strings, flags and operators" {
+    let shown: fn(str) -> str = { text =>
+        let out: Vec<str> = []
+        for token in shell_tokens(text) { if token.shade != Shade.Plain { out.push("${std.text.strip_prefix("${token.shade}", "Shade.") ?? ""}:${token.text}") } }
+        std.text.join(out, " ")
+    }
+    assert shown("cd a && rg -n \"x y\" src | head -3") == "Program:cd Operator:&& Program:rg Flag:-n Text:\"x y\" Operator:| Program:head Flag:-3"
+    assert shown("A=1 make > out.txt # done") == "Program:make Operator:> Comment:# done"
+    for text in ["echo 'open", "ä \"ö\\", "\\", "a\\ü|b"] {
+        let all = ""
+        for token in shell_tokens(text) { all.push(token.text) }
+        assert all == text
+    }
+}
+
+test "no combination of words breaks the short form of a command" {
+    let words: Vec<str> = ["", "-n", "-ba", "1p", "a", "|", "-", "''", "-c", "5"]
+    let short: u64 = 0
+    for program in ["cat", "head", "tail", "nl", "sed", "ls", "tree", "rg", "grep", "fd", "find", "cat a | sort", "cat a | wc", "cat a | head"] {
+        for choice in 0..1000u64 {
+            if looks_at("$program ${words[choice / 100]} ${words[choice / 10 % 10]} ${words[choice % 10]}") is .Some((verb, object)) {
+                short += 1
+                assert !verb.is_empty() && !object.is_empty()
+            }
+        }
+    }
+    assert short > 100
+}
+
+test "source code keeps its text and unclosed quotes" {
+    for text in ["let x = \"a\" // c", "it's fine", "ü = 1.5", "\"", ""] {
+        let all = ""
+        for token in code_tokens(text) { all.push(token.text) }
+        assert all == text
+    }
+    assert paint_tokens(true, code_tokens("let n"), "") == "${escape()}[35mlet${escape()}[0m n"
+}
+
+test "only commands that read count as exploring" {
+    assert looks_at("sed -n '1,20p' src/a.rs") == .Some(("Read", "src/a.rs"))
+    assert looks_at("cat a b") == .Some(("Read", "a b")) && looks_at("head -n 3 a b") == .Some(("Read", "a b")) && looks_at("head -n 3").is_none()
+    assert looks_at("rg -n \"fn main\" src | head -20") == .Some(("Search", "fn main in src"))
+    assert looks_at("ls -la") == .Some(("List", "."))
+    assert looks_at("cat a | sort -u | wc -l") == .Some(("Read", "a"))
+    assert looks_at("cat src/*.rs") == .Some(("Read", "src/*.rs"))
+    assert looks_at("rg 'a$$' \"b c\"") == .Some(("Search", "a$$ in b c"))
+    assert looks_at("find src -name '*.rs'") == .Some(("Search", "src -name *.rs")) && looks_at("rg -in x src") == .Some(("Search", "x in src"))
+    assert looks_at("head -n3 a") == .Some(("Read", "a")) && looks_at("tail -20 a") == .Some(("Read", "a"))
+    for command in ["sed 1p -n a", "sed -n -n 1p a", "sed -n -s 1p a", "cat a | head -n 1 b", "cat a | tail b", "cat a | sort b", "cat a | wc --files0-from=b", "cat a | head -qn 3", "head -qn 3 a", "tail - a", "rg -g '*.rs' needle src", "cat -- -a b", "grep -A 3 x f", "tree -L 2", "fd -e rs x", "rg --files src", "nl -b a f", "ls -I x", "cat a > b", "cat a; rm b", "find . -delete", "sed -i s/a/b/ f", "cat $$(rm x)", "rg x | xargs rm", "make", "",
+        "cat a | sort -o b", "cat a | sort -uo b", "cat a | sort '-o' b", "cat a | sort --output=b", "sed -n 'w b' a", "sed -n '1e rm b' a", "sed -ni 1p a",
+        "tree -o b", "fd a -x rm", "fd a --exec rm", "rg --pre rm x", "find . -fprint b", "find . -ok rm", "cat a | \\sort -o b", "| cat", "cat a |",
+        "cat a | sort -'o' b", "cat a | sort ''-o b", "cat a | sort {-o,b}", "cat a | sort x\t-o\tb", "cat a | sort $$X", "cat a | sort \"$$X\"", "cat a # b",
+        "cat a | sort -*", "cat a | sort *", "cat a | sort ?o", "cat a | sort [-]o"] {
+        assert looks_at(command).is_none()
+    }
+}
+
+test "a long line is cut at its display width" {
+    assert clip("abcdef", 4) == "abc…" && clip("abcd", 4) == "abcd" && clip("ab", 1) == "…" && clip("a", 0).is_empty()
+    assert std.text.str_width(clip("界界界界", 5)) <= 5
+}
