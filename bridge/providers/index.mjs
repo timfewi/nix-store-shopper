@@ -14,9 +14,9 @@ export async function connect(modelId) {
     models.setProvider(anthropicProvider())
     model = models.getModel('anthropic', modelId)
     if (!model) throw new Error('Unknown Anthropic model in Pi catalog')
-    if (!process.env.ANTHROPIC_API_KEY) throw new Error('Use the SecretSpec anthropic profile')
+    if (!process.env.ANTHROPIC_API_KEY) throw new Error('Set ANTHROPIC_API_KEY to use this model')
   } else {
-    if (!process.env.OPENAI_API_KEY) throw new Error('Set OPENAI_API_KEY through the SecretSpec chat profile')
+    if (!process.env.OPENAI_API_KEY) throw new Error('Set OPENAI_API_KEY to use this model')
     models.setProvider(openaiProvider())
     model = models.getModel('openai', modelId)
     if (!model) throw new Error('Unknown OpenAI model in Pi catalog')

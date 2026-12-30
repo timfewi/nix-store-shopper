@@ -19,9 +19,9 @@ a model that skipped the work.
 | `tests/` | Offline integration checks and the host smoke test. Blood unit tests live beside the functions they cover. |
 | `benchmarks/` | Real-model experiments with independently checked outcomes |
 
-The repository root holds the entry points for Nix, devenv, SecretSpec
-and Just. The model file is runtime data. The package and guest contain
-no weights, prompts from sessions or credentials.
+The repository root holds the entry points for Nix and Just. The model file is
+runtime data. The package and guest contain no weights, prompts from sessions
+or credentials.
 
 ## One chat turn today
 

@@ -253,9 +253,8 @@ just check
 build/shopper
 ```
 
-`devenv shell` is an alternative to `nix develop`. Both provide the same
-project tools, including Blood, Clang, Node, llama.cpp, SecretSpec, mcp-nixos and Fly.io's
-`flyctl`. No npm install is required. The Pi SDK uses the layout of the
+`nix develop` provides all project tools, including Blood, Clang, Node, llama.cpp,
+mcp-nixos and Fly.io's `flyctl`. No npm install is required. The Pi SDK uses the layout of the
 pinned nixpkgs package.
 
 | Command                                        | Result                                                                                            |
@@ -304,19 +303,17 @@ guest shell on x86-64. The optional CLI setting also puts
 
 ## Use a cloud model
 
-Run the following inside the development shell in a trusted checkout.
-Enter the key at the hidden prompt. The [SecretSpec keyring provider](https://secretspec.dev/providers/keyring/)
-stores it outside the repository.
+Put the key into the environment of the chat, for example from a secret manager.
+Models of Anthropic read `ANTHROPIC_API_KEY`, models of OpenAI `OPENAI_API_KEY`.
+Keep keys out of the repository. In a trusted checkout this asks for the key
+without showing it.
 
 ```sh
-secretspec set --profile anthropic --provider keyring --reason "Model setup" ANTHROPIC_API_KEY
-secretspec check --profile anthropic --reason "Check model access" --no-prompt
-just sonnet cli/src/budget.blood
+read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
+build/shopper chat claude-sonnet-5-6 cli/src/budget.blood
 ```
 
-The first free-form message can incur charges. `just sonnet` selects
-`claude-sonnet-5-6`. The separate `just chat MODEL FILE` recipe uses the
-OpenAI profile with a locally configured SOPS provider.
+The first free-form message can incur charges.
 
 - **Read** selected regular files by passing paths such as `cli/src/main.blood`.
   Add `--edit` to allow changes to those files. Review the diff afterward.
@@ -340,23 +337,16 @@ nix run .#flyctl -- version
 nix run .#flyctl -- tokens create sprites --help
 ```
 
-Inside the development shell, `just sonnet --fly cli/src/main.blood` enables
-the optional `fly_read` tool. It exposes selected help topics and names
-of Sprites starting with `nix-store-shopper-`. The organization defaults
+Inside the development shell, add `--fly` to a chat to enable the optional
+`fly_read` tool. It exposes selected help topics and names of Sprites
+starting with `nix-store-shopper-`. The organization defaults
 to `personal`. Set `FLY_ORG` to choose another. Help for a command does
 not grant the model permission to run it. Creating, destroying, deploying
 and remote execution are unavailable through the tool.
 
 For automation, use a short-lived [Sprites token](https://docs.fly.io/flyctl/cmd/fly_tokens_create_sprites)
 limited to the intended resources. Store it separately from model keys.
-
-```sh
-secretspec set --profile sprites --provider keyring --reason "Sprites setup" SPRITE_TOKEN
-secretspec run --profile sprites --reason "List project Sprites" -- flyctl sprites list --org personal --prefix nix-store-shopper-
-```
-
-The Sprites profile is separate from the Sonnet recipe. The chat tool uses
-an existing Fly.io login or an explicitly supplied `SPRITE_TOKEN`.
+The chat tool uses an existing Fly.io login or an explicitly supplied `SPRITE_TOKEN`.
 
 ## Disposable guest
 
@@ -378,8 +368,8 @@ None of these observations alone justifies restarting a service.
 Compare fresh sessions with identical files, tasks, models and limits.
 
 ```sh
-just sonnet --plain cli/src/budget.blood
-just sonnet cli/src/budget.blood
+build/shopper chat claude-sonnet-5-6 --plain cli/src/budget.blood
+build/shopper chat claude-sonnet-5-6 cli/src/budget.blood
 ```
 
 The baseline omits the startup budget and service tool. The second variant

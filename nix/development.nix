@@ -30,9 +30,6 @@ in
     clang
     just
     nodejs
-    secretspec
-    sops
-    age
     jq
     nixfmt
     coreutils

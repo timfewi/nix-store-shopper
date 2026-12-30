@@ -1,6 +1,8 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set positional-arguments
 
+import? 'local.just'
+
 [default]
 [private]
 default:
@@ -38,19 +40,6 @@ sangulum checkout: bridge
 local *args: build
     @build/nix-store-shopper chat local "$@"
 
-[arg("args", help="Arguments passed to the chat command.")]
-[arg("model", help="Model ID to use for the session.")]
-[doc('Start a session with the selected model.')]
-[group('Chat')]
-chat model *args: build
-    @secretspec run --profile chat --reason "Run coding session" -- build/nix-store-shopper chat "$@"
-
-[arg("args", help="Arguments passed to the chat command.")]
-[doc('Start a Claude Sonnet session.')]
-[group('Chat')]
-sonnet *args: build
-    @secretspec run --profile anthropic --reason "Run Sonnet coding session" -- build/nix-store-shopper chat claude-sonnet-5-6 "$@"
-
 [doc('Fetch and link the VM for guest modes.')]
 [group('Virtual Machines')]
 guest: build
@@ -62,13 +51,10 @@ guest: build
 vm:
     @runner=$(nix-build nix/microvm.nix --arg interactive true --no-out-link --max-jobs 1 --cores 2); exec "$runner/bin/microvm-run"
 
-[doc('Check the CLI, run unit tests and validate secret schemas.')]
+[doc('Check the CLI and run unit tests.')]
 [group('Testing')]
 check: build check-cli
     node --test tests/*.test.mjs
-    secretspec schema --profile chat > /dev/null
-    secretspec schema --profile anthropic > /dev/null
-    secretspec schema --profile sprites > /dev/null
 
 [doc('Run host integration tests.')]
 [group('Testing')]
