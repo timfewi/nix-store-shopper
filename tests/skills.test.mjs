@@ -12,6 +12,7 @@ test("the installed allowlist resolves aliases and preserves file arguments", ()
     "linux-engineer",
     "process-debugging",
     "nix-native",
+    "git-expert",
     "blood",
     "sangulum-build",
     "sangulum-engine",

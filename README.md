@@ -204,8 +204,10 @@ a real Rust MCP lockfile query and a Linux Ichnora client check. To exercise
 inference with the local GGUF, run `just bench-local`. Pipe one prompt per
 line to `build/shopper chat local` for headless use.
 
-The [skill catalog](skills/catalog.json) is the allowlist. Only requested
-skills enter the model prompt. Repeat `--skill NAME` to combine them.
+The [skill catalog](skills/catalog.json) is the allowlist. The default guest
+prompt lists names and descriptions. The model reads individual guides from
+`/context/skills/NAME.md` as needed. Use `--skill git-expert` to put a full
+guide directly in the prompt, including in host chat. Repeat `--skill NAME` to combine them.
 `sangulum.build` is an alias for `sangulum-build`. Add a skill by creating
 `skills/NAME/SKILL.md` with a name and a one-line description and including
 the name in the catalog. The installed package uses its bundled catalog.
@@ -214,6 +216,7 @@ Rebuild after editing. No home-directory skill search is performed.
 | Guidance                                            | Capabilities                                                                                                |
 | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | `linux-engineer`, `process-debugging`, `nix-native` | Linux evidence, process diagnosis and Nix build reasoning                                                   |
+| `git-expert`                                        | Repository discovery, worktrees, history, object storage and optional Git tools                             |
 | `blood`, `sangulum-build`, `sangulum-engine`        | Blood development, affected targets and workspace forks                                                     |
 | `ichnora-memory`                                    | Add `--memory` to enable service history for the current worktree.                                          |
 | `nixos-mcp-rust`                                    | Add `--nix` to enable `nix_inputs` for the current flake.lock.                                              |
