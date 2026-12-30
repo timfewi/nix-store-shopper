@@ -12,6 +12,68 @@ dollar if it can query operating system state? This project includes a
 baseline, per-turn measurements and an offline NixOS test guest. No cost
 or performance improvement has been established.
 
+## What makes it different
+
+Most coding agents run commands on your computer and edit your checkout directly.
+With a [guest mode](#guest-shell), Shopper gives the model its own **offline virtual
+machine with a copy of your project**. You get a patch back and decide.
+
+```text
+your checkout ──copy──▶ virtual machine ──check──▶ patch ──git apply──▶ your checkout
+                        no network, no keys        you review it
+```
+
+### Three examples
+
+**1. A command goes wrong.** The model runs `rm -rf *`. That only hits the copy.
+`rollback` brings back the last accepted state. Your files were never in reach.
+
+**2. "All tests pass."** With `--check 'just test'` you do not have to take the
+word of the model for it. A fresh machine applies the patch to the original files
+and runs the command. If it fails, you get no patch. Read the patch anyway,
+because a model can also change the tests.
+
+**3. A log with 60 MB.** With `--blood` the log stays outside the conversation. The
+model writes a small program that finds the place and reads only the answer.
+
+```blood
+pub fn main(ctx: [u8]) -> [u8] {
+    let at = ctx.find(0, ctx.len(), "ERR ")
+    ctx[at..ctx.find_byte(at, ctx.len(), '\n')]
+}
+```
+
+### Compared with other agents
+
+|                        | Shopper in a guest mode   | [Claude Code][cc]                      | [Codex CLI][cx]                      | [Prime Agent][pa]                 |
+| ---------------------- | ------------------------- | -------------------------------------- | ------------------------------------ | --------------------------------- |
+| **Commands run**       | In an offline VM          | On your computer                       | On your computer                     | On your computer                  |
+| **Protection**         | The VM, always on         | Permissions, sandbox if you turn it on | Sandbox, on by default               | Your user rights, no sandbox      |
+| **Changes arrive as**  | A patch for `git apply`   | Edits in your checkout                 | Edits in your checkout               | Edits in your checkout            |
+
+As described in their documentation in December 2026. You can also run any of them
+in a virtual machine that you set up yourself.
+
+[cc]: https://code.claude.com/docs/en/sandboxing
+[cx]: https://developers.openai.com/codex/concepts/sandboxing
+[pa]: https://github.com/PrimeIntellect-ai/prime-agent
+
+### Strengths and weaknesses
+
+| 👍 Good at | 👎 Not good at |
+| --- | --- |
+| **Risky commands.** Your files, keys and network are out of reach. | **Anything online.** No web search and no `npm install` or `cargo fetch` in the guest. |
+| **Checked results.** With `--check` only a patch that passed reaches you. | **Many toolchains.** The guest has Bash, Git, Python, Node, Clang, Nix and Blood, but no Rust, Go or Java. |
+| **Long logs and files.** Up to 64 MiB without filling the context. | **Other systems.** Guest modes need x86-64 Linux with KVM and about 4 GiB of disk. |
+| **Linux and NixOS questions.** Answers can rest on systemd state and store paths. | **Comfort.** No editor extension, no images and no saved chats to resume. |
+| **Predictable cost.** Fixed limits per turn, and each turn shows its tokens and cost. | **Track record.** It is young, and only Anthropic was tested with real requests. |
+
+**Choose Shopper** if an agent should work on its own without touching your system,
+or if a change must pass a check before you see it. **Choose another agent** if
+the work needs the internet, a different toolchain or a polished interface.
+
+We have not shown that Shopper solves more tasks or costs less than the others.
+
 ## Quick start
 
 From the repository root with Nix flakes enabled, try the local tools
@@ -20,12 +82,34 @@ without a model account.
 ```sh
 nix run . -- budget
 nix run . -- inspect systemd-journald.service
-nix run . -- chat offline cli/src/budget.blood
+nix run . -- chat offline cli/src/tools/budget.blood
 ```
 
 Type a message and press Enter. The offline provider reads the first line
 of the first selected file and echoes the prompt. It exercises the real
 tool loop without sending data to a model. Use `/quit` to exit.
+
+## Where is what
+
+```text
+cli/src/
+├── main.blood     The commands of the program
+├── agent/         The chat, the loop of one turn, options and measurements
+├── prompts/       What the model knows: the system prompt and the skills
+├── tools/         What the model can do: tools, files and questions to the host
+├── providers/     Who answers: the choice of a model, prices and the local model
+│   ├── api/       One conversation in the three API formats
+│   └── network/   HTTPS, TLS and retries
+├── sandbox/
+│   ├── host/      The session on your computer: budget, checks and patches
+│   └── guest/     The agent inside the virtual machine and the RLM kernel
+├── terminal/      What you see: cells, colours and panes
+└── tests/         Tests of the whole program. Those in vm/ start guests
+```
+
+`guest/` holds the scripts that boot the virtual machine and run its shell,
+`skills/` the guides for the model and `nix/` the packages. The
+[architecture](docs/architecture.md) explains how the parts work together.
 
 ## Terminal workspace
 
@@ -44,8 +128,10 @@ workspace. Both chats run as your user in the same directory.
 On a terminal, each tool call is a cell with its command, its status and a
 short excerpt of the result. Patches appear as a diff. `/show` prints the full
 result of the last call. The line above the input shows the model, the size
-of the context and the estimated cost. Ctrl-C stops the chat, its guest and its
-local model. Set `NO_COLOR=1` for output without colors.
+of the context and the estimated cost. When the context is full, `/forget`
+removes the last turn from the chat and leaves all files as they are. Ctrl-C
+stops the chat, its guest and its local model. Set `NO_COLOR=1` for output
+without colors.
 
 Redirect chat stderr to collect full JSON measurement lines. On a
 terminal, each turn shows compact timing, call and token counts.
@@ -58,6 +144,11 @@ Try it without a model. The offline provider runs each message as a command.
 
 ```sh
 nix run .#with-guest -- chat offline --shell
+```
+
+The [local model](#local-inference) works in every mode.
+
+```sh
 nix run .#with-guest -- chat local --nix-rlm
 nix run .#with-guest -- chat local --blood
 nix run .#with-guest -- chat local --shell --check 'cd cli && blood --frozen test --skip-tag program,vm'
@@ -191,8 +282,8 @@ separate NixOS guest of `just vm` runs the scripted provider.
 
 Use `SHOPPER_THREADS` to tune CPU usage. The default is six threads or
 fewer on smaller machines. The local profile uses an 8192-token context,
-512 output tokens per call and up to four calls per turn, or 32 with
-`--shell`. Start a new session for unrelated work. Small models can skip tools or guess answers.
+512 output tokens per call and up to four calls per turn, or 32 in a
+guest mode. Start a new session for unrelated work. Small models can skip tools or guess answers.
 
 Read the [architecture and experiment plan](docs/architecture.md) for
 the execution path, trust boundaries and comparison method.
@@ -291,7 +382,8 @@ about five seconds each time. `just build` is faster because it reuses results.
 Keep `build/lib` beside the development binary. The program itself runs the
 model turns and tools. With a guest mode it starts a second copy of itself as
 the kernel of the guest. When input is not a terminal, a failed turn ends the chat with a
-nonzero status. For unattended runs set a deadline in the calling process.
+nonzero status. A patch that could not be saved is tried again after the next turn
+and gives a nonzero status if it is still unsaved at the end. For unattended runs set a deadline in the calling process.
 
 ## NixOS module
 
@@ -358,14 +450,16 @@ without showing it.
 
 ```sh
 read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
-build/shopper chat claude-sonnet-5-6 cli/src/budget.blood
+build/shopper chat claude-sonnet-5-6 cli/src/tools/budget.blood
 ```
 
 The first free-form message can incur charges.
 
 - **Read** selected regular files by passing paths such as `cli/src/main.blood`.
   Add `--edit` to allow changes to those files. Review the diff afterward.
-  Path checks assume a trusted, stable directory. They are not a sandbox.
+  An edit stops if the file changed since the model read it. Only a save in
+  the same instant can be lost. Path checks assume a trusted, stable directory.
+  They are not a sandbox.
 - **Inspect** with `/system`, `/budget`, `/cluster`, `/network`, `/inference`
   or `/inspect UNIT.service`. Cluster data covers the current node only.
   Slash commands display results locally. The model can also request
@@ -400,7 +494,7 @@ The chat tool uses an existing Fly.io login or an explicitly supplied `SPRITE_TO
 
 On x86-64 Linux with KVM, `just vm` boots a NixOS MicroVM with a read-only
 store image, a temporary writable overlay and its own Nix database. An
-unprivileged service copies `cli/src/budget.blood` to a guest working directory.
+unprivileged service copies `cli/src/tools/budget.blood` to a guest working directory.
 Try `/inspect shopper-sample.service`, enter a message and use `/quit` to
 power off. The guest has no network adapter, host directory mount, API
 key or persistent disk. Every boot starts from the same image. There is
@@ -416,8 +510,8 @@ None of these observations alone justifies restarting a service.
 Compare fresh sessions with identical files, tasks, models and limits.
 
 ```sh
-build/shopper chat claude-sonnet-5-6 --plain cli/src/budget.blood
-build/shopper chat claude-sonnet-5-6 cli/src/budget.blood
+build/shopper chat claude-sonnet-5-6 --plain cli/src/tools/budget.blood
+build/shopper chat claude-sonnet-5-6 cli/src/tools/budget.blood
 ```
 
 The baseline omits the startup budget and service tool. The second variant

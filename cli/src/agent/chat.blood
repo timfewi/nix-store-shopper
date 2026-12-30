@@ -121,10 +121,11 @@ priv fn report_interrupt(label: Label) needs { Meter, Screen, std.sys.Clock } {
 /// A reader that stopped reading can hold the report up, but never the end of the processes behind the chat.
 priv fn watch(label: Label, token: std.tasks.CancelToken) needs { Meter, Screen, Cleanup, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let code: u8 = 130
+    let trouble = ""
     provide { std.sys.Signals.Live } {
         let signalled = await_signal(token) catch {
             std.sys.IoError { kind, .. } => {
-                Screen.notice("Ctrl-C cannot be handled, so the session ends (${kind.message()})")
+                trouble = "Ctrl-C cannot be handled, so the session ends (${kind.message()})"
                 code = 1
                 true
             }
@@ -133,7 +134,10 @@ priv fn watch(label: Label, token: std.tasks.CancelToken) needs { Meter, Screen,
         Meter.note(.Halt)
     }
     scope {
-        let report = fork { report_interrupt(label) }
+        let report = fork {
+            if !trouble.is_empty() { Screen.notice(trouble) }
+            report_interrupt(label)
+        }
         let deadline = std.sys.Clock.now() + REPORT_SECONDS * SECOND
         while !std.tasks.Task.is_finished(report) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(5)) }
         Cleanup.run()
@@ -153,9 +157,9 @@ priv fn chat(args: Vec<str>, unit: str) -> u8 needs { std.sys.Process, std.sys.F
     let label = Label { model: options.model.clone(), mode: mode_name(options.mode), plain: options.plain, tools: session_tools(options) }
     provide { LiveMeter, LiveCleanup } {
         if std.sys.Stdio.is_tty(1) {
-            provide { CellScreen(colorful()) } { watched(options, unit, label)? }
+            provide { CellScreen(colorful(), !unit.is_empty()) } { watched(options, unit, label)? }
         } else {
-            provide { PlainScreen(options.model == "local", options.mode != Mode.Host) } { watched(options, unit, label)? }
+            provide { PlainScreen(options.model == "local" && unit.is_empty(), options.mode != Mode.Host) } { watched(options, unit, label)? }
         }
     }
 }
@@ -201,7 +205,8 @@ priv fn outline_for(options: Options, target: Target, session: str) -> Outline {
 }
 
 priv fn chat_model(options: Options, unit: str) -> () needs { Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
-    if options.mode != Mode.Host || options.model == "local" { let _ = clean_state()? }
+    // Only a session with its own directory has to have a private state directory.
+    if options.mode != Mode.Host || options.model == "local" { let _ = clean_state()? } else { remove_abandoned(state_directory()) ?? () }
     for file in options.files { let _ = project_file(file)? }
     let session = std.enc.hex_str(std.sys.Random.bytes(16) ?? [])
     if options.model == "offline" {
@@ -286,14 +291,14 @@ priv fn chat_guest(options: Options, unit: str, outline: Outline) -> () needs { 
     }
 }
 
-priv fn next_prompt(options: Options, spent: Spent) -> Option<str> needs { Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Tty } fails { std.sys.IoError } {
+priv fn next_prompt(mut talk: Talk, mut hands: Hands, spent: Spent) -> Option<str> needs { Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Tty } fails { std.sys.IoError } {
     loop {
-        Screen.prompt(footer(options, spent), terminal_width())
+        Screen.prompt(footer(hands.options, spent), terminal_width())
         let .Some(line) = next_line()? else { return .None }
         if line == "/quit" || line == "/exit" { return .None }
         if line.is_empty() { continue }
         if !line.starts_with("/") { return .Some(line) }
-        if line == "/show" { Screen.show() } else { Screen.say(local_action(line)) }
+        if line == "/show" { Screen.show() } else { Screen.say(if line == "/forget" { forget_turn(mut talk, mut hands) } else { local_action(line) }) }
     }
 }
 
@@ -306,7 +311,7 @@ priv fn converse(mut talk: Talk, mut hands: Hands, skills: Vec<Skill>) -> () nee
     let unsaved = ""
     Screen.ready(ready_line(options, hands, skills))
     loop {
-        let .Some(message) = next_prompt(options, spent)? else {
+        let .Some(message) = next_prompt(mut talk, mut hands, spent)? else {
             if !unsaved.is_empty() && !person { fail Trouble { text: unsaved } }
             return
         }
@@ -388,7 +393,7 @@ test "no turn starts after a signal and the running one can still end" {
             Meter.note(.Begin)
             Meter.note(.Halt)
             provide { std.sys.Stdio.Capture } {
-                provide { CellScreen(false) } { report_turn(Meter.claim() ?? Turn {}, Label { model: "m", mode: "shell", plain: false, tools: [] }, 0) }
+                provide { CellScreen(false, false) } { report_turn(Meter.claim() ?? Turn {}, Label { model: "m", mode: "shell", plain: false, tools: [] }, 0) }
                 assert std.sys.Stdio.Capture.stdout_text()?.contains("Interrupted · ")
                 assert std.sys.Stdio.Capture.stderr_text()?.contains("\"interrupted\":true")
             }

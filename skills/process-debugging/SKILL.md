@@ -15,7 +15,7 @@ a process by a partial name. Avoid collecting raw arguments, environments,
 socket peers, file contents or full traces containing user data.
 
 ```sh
-pgrep -x NAME
+pgrep -x NAME   # a pattern for the first 15 characters, with [+] for a plus sign
 ps -p PID -o pid,ppid,user,lstart,etime,stat,comm
 readlink /proc/PID/exe
 readlink /proc/PID/ns/pid /proc/PID/ns/net /proc/PID/ns/mnt
@@ -62,9 +62,11 @@ hidden wait channel is inconclusive.
 - Query TCP with `ss -H -ltnp 'sport = :PORT'`, UDP with
   `ss -H -lunp 'sport = :PORT'`. Compare network namespaces first.
   `lsof -nP -a -p PID -iTCP -sTCP:LISTEN` narrows results to one PID.
-- For an authorized temporary test use the bounded user scope in
-  linux-engineer. Stop the owned scope at completion and repeat the port
-  query. Never terminate unrelated listeners to free a port.
+- Run an authorized temporary test on a systemd host with a time limit,
+  such as `systemd-run --user --scope --quiet --unit=NAME.scope
+  -p RuntimeMaxSec=90s -p TimeoutStopSec=3s -- COMMAND`. Stop it with
+  `systemctl --user stop NAME.scope` and repeat the port query. Never
+  terminate unrelated listeners to free a port.
 
 Report observed identity, interval, deltas, likely cause, competing
 explanation and the next discriminating check. If a signal is explicitly

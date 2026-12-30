@@ -110,6 +110,7 @@ priv struct Hands {
     tools: Vec<Tool>
     unit: str = ""
     guest: Guest = Guest { state: "", session: "" }
+    seen: Vec<Seen> = []
 }
 
 priv fn use_guest(mut guest: Guest, name: str, input: str) -> ToolResult needs { Model, Kernel } fails { Trouble } {
@@ -143,20 +144,20 @@ priv fn asked_unit(bound: str, input: str) -> str fails { Trouble } {
     bound.clone()
 }
 
-priv fn use_host(options: Options, bound: str, name: str, input: str) -> ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } fails { Trouble } {
+priv fn use_host(mut seen: Vec<Seen>, options: Options, bound: str, name: str, input: str) -> ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } fails { Trouble } {
     if name == "read" {
         let small = options.model == "local"
         let doc = open_arguments(input, ["path", "offset", "limit"])?
         let limit = number_argument(doc, "limit", if small { SMALL_LINES } else { PAGE_LINES }, 1_000_000)?
         let path = session_file(options.files, text_argument(doc, "path", false)?)?
-        let text = read_file(path, number_argument(doc, "offset", 1, 1_000_000_000)?, std.num.min(limit, if small { SMALL_LINES } else { PAGE_LINES }), small)?
+        let text = read_file(mut seen, path, number_argument(doc, "offset", 1, 1_000_000_000)?, std.num.min(limit, if small { SMALL_LINES } else { PAGE_LINES }), small)?
         return ToolResult { id: "", text }
     }
     if name == "edit" {
         let doc = open_arguments(input, ["path", "old", "new"])?
         let file = text_argument(doc, "path", false)?
         let path = session_file(options.files, file)?
-        let change = edit_file(path, file, Edit { old: text_argument(doc, "old", false)?, new: text_argument(doc, "new", true)? })?
+        let change = edit_file(mut seen, path, file, Edit { old: text_argument(doc, "old", false)?, new: text_argument(doc, "new", true)? })?
         return ToolResult { id: "", text: "Edited $file.", change }
     }
     let text = match name {
@@ -178,7 +179,7 @@ priv fn use_host(options: Options, bound: str, name: str, input: str) -> ToolRes
 priv fn dispatch(mut hands: Hands, call: Call) -> ToolResult needs { Model, Kernel, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } fails { Trouble } {
     for item in hands.tools {
         if item.name != call.name { continue }
-        if item.place != Origin.Guest { return use_host(hands.options, hands.unit, call.name, call.input)? }
+        if item.place != Origin.Guest { return use_host(mut hands.seen, hands.options, hands.unit, call.name, call.input)? }
         return use_guest(mut hands.guest, call.name, call.input)?
     }
     fail Trouble { text: "Tool ${call.name} not found" }
@@ -188,6 +189,8 @@ priv fn dispatch(mut hands: Hands, call: Call) -> ToolResult needs { Model, Kern
 priv fn perform(mut hands: Hands, call: Call) -> ToolResult needs { Model, Kernel, Meter, Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } {
     Meter.note(.Action { name: call.name.clone() })
     Screen.start(call.name, call.input)
+    // The output can block for any time, also until after an interrupt.
+    if halted() { return ToolResult { id: call.id.clone(), text: INTERRUPTED, failed: true } }
     let result = dispatch(mut hands, call) catch { Trouble { text } => ToolResult { id: "", text, failed: true } }
     Meter.note(.Result { failed: result.failed, code: result.code })
     Screen.result(call.name, call.input, result)

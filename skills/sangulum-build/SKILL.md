@@ -27,8 +27,8 @@ Check the project directory before proposing a new manifest.
 ## Find the smallest affected plan
 
 ```sh
-"$BUILD_CLI" affected --project cli --changed src/kernel.blood --json
-"$BUILD_CLI" explain nix-store-shopper --project cli --changed src/kernel.blood --json
+"$BUILD_CLI" affected --project cli --changed src/sandbox/host/kernel.blood --json
+"$BUILD_CLI" explain nix-store-shopper --project cli --changed src/sandbox/host/kernel.blood --json
 "$BUILD_CLI" plan nix-store-shopper --project cli --json
 ```
 

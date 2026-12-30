@@ -6,8 +6,8 @@ let
   outputOf = package: "${builtins.unsafeDiscardOutputDependency package.drvPath}^out";
   agent = withGuest: outputOf (import ./package.nix { inherit pkgs runtime withGuest; });
   inherit (pkgs.stdenv.hostPlatform) isx86_64;
-  # Sangulum Build gives every action an empty package cache.
-  isolatedBlood = import ./offline-blood.nix { inherit pkgs blood; };
+  # A new machine and every action of Sangulum Build start with an empty package cache.
+  offlineBlood = import ./offline-blood.nix { inherit pkgs blood; };
   # Keep the derivation available even when the CLI does not compile yet.
   launcher = pkgs.writeShellScriptBin "shopper" ''
     set -e
@@ -21,7 +21,7 @@ let
 in
 {
   packages = [
-    blood
+    offlineBlood
     pkgs.tmux
     launcher
     runtime.flyctl
@@ -47,7 +47,7 @@ in
     BLOOD_STD_STORE = "${blood}/libexec/blood/std-store";
     BLOOD_TOOLCHAIN_AUTO = "0";
     SANGULUM_BLOOD_V1_PATH = pkgs.lib.makeBinPath (
-      [ isolatedBlood ]
+      [ offlineBlood ]
       ++ (with pkgs; [
         clang
         bash

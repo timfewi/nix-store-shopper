@@ -68,7 +68,7 @@ sangulum diff trial42 --json
 | Repeat from pre-run input | `sangulum replay RUN_ID --name replay42 --json` executes again with recorded policy and current passed variables |
 | Compare endpoints | `sangulum diff seed42 saved42 --json` lists workspace changes |
 | Export on request | `sangulum export seed42 saved42 --output PATCH_FILE --json` writes a new file outside Engine state |
-| Validate exported patch | `git apply --check PATCH_FILE` against the matching left tree |
+| Validate exported patch | `git -C ROOT apply --check /ABSOLUTE/PATCH_FILE` with ROOT as the top of the matching left tree |
 
 Review the actual diff and verification results before applying anything.
 Private roots stay outside the patch. A leftover file alone cannot prove export success.

@@ -35,8 +35,9 @@ test "a chat exports checked patches only and leaves the checkout alone" {
         assert turns[2].contains(LEFT_OUT) && !turns[2].contains(" apply ") && turns[3].contains("check passed · value · git -C ")
         assert std.sys.Fs.read_text("${bench.project}/value")? == "bad\n"
         let command = turns[3][turns[3].find("git -C ")?..turns[3].len()].clone().split("\n")[0].clone()
-        assert command.starts_with("git -C '${bench.project}' apply ")
-        run_shell("/", command)?
+        let patch = "${bench.root}/state/nix-store-shopper/patches/${names_in("${bench.root}/state/nix-store-shopper/patches")}"
+        assert command == "git -C '${bench.project}' apply ${shell_quote(patch)}"
+        run_git(bench.project, ["apply", patch])?
         assert std.sys.Fs.read_text("${bench.project}/value")? == "good\n"
         assert names_in("${bench.root}/state/nix-store-shopper") == "patches" && names_in("${bench.root}/state/nix-store-shopper/patches").split(" ").len() == 1
         let patches = "${bench.root}/state/nix-store-shopper/patches"
@@ -74,7 +75,8 @@ test "a model drives the shell and answers its sub-queries" {
         let run = planned_chat(bench, program, ["local", "--shell"], "solve\n/quit\n", extra, listener, .Solve, "${bench.root}/installed/environment")?
         assert run.code == 0 && run.out.contains("$$ ask \"Which word?\" < value > value.new")
         assert run.out.contains("\nsolved\n\nPatch · unchecked · value · git -C ")
-        run_git(bench.project, ["apply", word_after(run.out, " apply ")])?
+        let patches = "${bench.root}/state/nix-store-shopper/patches"
+        run_git(bench.project, ["apply", "$patches/${names_in(patches)}"])?
         assert std.sys.Fs.read_text("${bench.project}/value")? == "good\n"
         let report = measured(run.err)
         assert report.contains("\"subQueries\":1") && report.contains("\"tools\":[\"guest/bash\",\"guest/bash\"]")
@@ -179,7 +181,18 @@ test "the kernel removes no directory that its parent did not prepare" {
             if !owner.is_empty() { std.sys.write_text("$unrelated/owner", owner)? }
             let cmd = std.sys.command(bench.program)
             cmd.args = ["kernel", unrelated.clone(), ""]
+            cmd.env = .Some(child_environment([]))
             assert std.sys.Process.run_status(cmd)?.status == .Code(1) && std.sys.Fs.read_text("$unrelated/notes")? == "kept"
         }
+    }
+}
+
+@tag("vm") @timeout(ms: 60000)
+test "a long check does not point to a file that is gone" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let run = run_chat(bench, bench.program, ["offline", "--shell", "--check", "seq 20000; false"], "echo other > value\n/quit\n", [])?
+        assert run.out.contains("bytes omitted. $CHECK_REST]") && !run.out.contains(CHECK_LOG)
     }
 }

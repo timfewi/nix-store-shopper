@@ -54,6 +54,7 @@ priv enum Input {
 priv enum Stop { Done, Calls, Length, Error }
 
 /// `raw` is the response in the JSON of its API, ready to be sent back. It is empty if there is nothing to keep.
+/// `oversize` means that the request does not fit into the model.
 @derive(Eq, Show)
 priv struct Answer {
     raw: str = ""
@@ -61,6 +62,7 @@ priv struct Answer {
     calls: Vec<Call> = []
     stop: Stop = Stop.Done
     error: str = ""
+    oversize: bool = false
     usage: Usage = Usage {}
 }
 
@@ -267,6 +269,7 @@ priv fn settle(wire: Wire, draft: Draft) -> Answer {
     if answer.stop != Stop.Calls { answer.calls.clear() }
     if answer.stop == Stop.Error || answer.stop == Stop.Length { answer.raw = "" }
     for i in 0..answer.calls.len() { if answer.calls[i].input.is_empty() { answer.calls[i].input = "{}" } }
+    answer.oversize = draft.reason == "model_context_window_exceeded"
     answer.usage = draft.usage
     answer
 }
@@ -290,6 +293,8 @@ test "a part of a call with another type breaks the call" {
         let middle = "{\"choices\":[{\"delta\":{\"tool_calls\":[$lost]}}]}"
         assert replay(.Completions, [head.clone(), middle, tail.clone(), ending.clone()]).calls.is_empty()
     }
+    let loose = "{\"choices\":{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"one \"}}]}}}"
+    assert replay(.Completions, [head.clone(), loose, tail.clone(), ending.clone()]).calls.is_empty()
     for lost in ["{\"tool_calls\":{\"index\":0}}", "[]"] {
         assert replay(.Completions, [head.clone(), "{\"choices\":[{\"delta\":$lost}]}", tail.clone(), ending.clone()]).calls.is_empty()
     }

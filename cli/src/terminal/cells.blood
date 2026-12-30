@@ -427,6 +427,9 @@ priv struct Change {
     path: str
     /// The header names one file, or a later line says what it is called now.
     known: bool = true
+    /// A note with the old and the new mode. Git writes it before the names of a rename.
+    mode: str = ""
+    renamed: bool = false
     added: u64 = 0
     removed: u64 = 0
     lines: Vec<str> = []
@@ -458,8 +461,15 @@ priv fn changes(patch: str) -> Vec<Change> {
             for (mark, note) in [("deleted file", " (deleted)"), ("new file", " (new)"), ("GIT binary patch", " (binary)")] {
                 if line.starts_with(mark) { files[last].path.push(note) }
             }
-            if line.starts_with("rename to ") {
-                files[last].path = plain_line(git_name(std.text.strip_prefix(line, "rename to ") ?? ""))
+            if files[last].mode.is_empty() && line.starts_with("old mode ") { files[last].mode = " (mode ${std.text.strip_prefix(line, "old mode ") ?? ""}" }
+            if !files[last].mode.ends_with(")") && line.starts_with("new mode ") {
+                files[last].mode.push(" → ${std.text.strip_prefix(line, "new mode ") ?? ""})")
+                files[last].path.push(files[last].mode)
+            }
+            if line.starts_with("rename from ") { files[last].path = plain_line(git_name(std.text.strip_prefix(line, "rename from ") ?? "")) }
+            if !files[last].renamed && line.starts_with("rename to ") {
+                files[last].renamed = true
+                files[last].path.push(" → ${plain_line(git_name(std.text.strip_prefix(line, "rename to ") ?? ""))}${files[last].mode}")
                 files[last].known = true
             }
             if line.starts_with("@@ -") {
@@ -664,7 +674,11 @@ test "a patch shows its files with counts and line numbers" {
         assert text.starts_with("• Edited x")
     }
     let moved = changes("diff --git a/a b/ééé\nsimilarity index 100%\nrename from a\nrename to ééé\ndiff --git \"a/\\303\\251\\t\" \"b/\\303\\251\\t\"\ndeleted file mode 100644\n")
-    assert moved.len() == 2 && moved[0].path == "ééé" && moved[1].path == "é\\t (deleted)"
+    assert moved.len() == 2 && moved[0].path == "a → ééé" && moved[1].path == "é\\t (deleted)"
+    let mode = "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n"
+    assert draw_change(Canvas { color: false }, mode) == "• Edited run (mode 100644 → 100755) (+0 -0)\n"
+    let both = changes("diff --git a/a b/b\nold mode 100644\nnew mode 100755\nsimilarity index 100%\nrename from a\nrename to b\n")
+    assert both.len() == 1 && both[0].path == "a → b (mode 100644 → 100755)"
     assert draw_change(Canvas { color: false }, patch) == "• Edited 2 files (+3 -1)\n  └ x.rs (+2 -1)\n      3   one\n      4 - -- old\n      4 + new\n      5 +  more\n  └ n (new) (+1 -0)\n      1 + z\n"
 }
 
@@ -783,7 +797,7 @@ test "names from the model and from a patch cannot move the cursor" {
     assert c.activity == "Using ab" && draw_result(mut c, "a\rb", "{}", ToolResult { id: "", text: "" }).contains("Used ab")
     let quoted = "\"a/\\302\\205x\" \"b/\\302\\205x\""
     assert draw_change(c, "diff --git $quoted\n") == "• Edited x (+0 -0)\n"
-    assert draw_change(c, "diff --git a/y b/z\nrename to \"\\302\\205x\"\n") == "• Edited x (+0 -0)\n"
+    assert draw_change(c, "diff --git a/y b/z\nrename to \"\\302\\205x\"\n") == "• Edited a/y b/z → x (+0 -0)\n"
 }
 
 test "tool output cannot move the cursor" {
@@ -801,4 +815,11 @@ test "the moving line waits for the end of a line" {
     assert draw_status(mut c, 61 * SECOND).is_empty()
     assert draw_text(mut c, "half").starts_with("\r")
     assert draw_status(mut c, 62 * SECOND).is_empty()
+}
+
+test "a patch with endless modes and names keeps one" {
+    let patch = "diff --git a/x b/x\nold mode 100644\n${"new mode 100755\n".repeat(50)}old mode 100644\nnew mode 100644\n"
+    assert changes(patch)[0].path == "x (mode 100644 → 100755)"
+    let moved = "${patch}rename from x\n${"rename to y\n".repeat(50)}"
+    assert changes(moved)[0].path == "x → y (mode 100644 → 100755)"
 }

@@ -12,8 +12,8 @@ Keep data in files and only conclusions in the conversation. Work in this order.
    before using the answer. Report which slices you did not inspect.
 4. **Compute.** Count, sort and join with a program. Models miscount long
    lists. Keep results in files outside `/work`.
-5. **Change.** Edit in `/work` and compare with `diff -qr /seed /work`. Test the narrowest
-   target first, then call `check` if it is available.
+5. **Change.** Edit in `/work` and list changes with `git -C /work status --short -uall`.
+   Test the narrowest target first, then call `check` if it is available.
 6. **Recover.** After two failed attempts, preserve needed work before using `rollback` to
    try a different approach. A rollback starts a fresh guest, so repeat the findings
    you still need in your answer first. Files outside `/work` are lost.
@@ -33,17 +33,17 @@ after each tool result. Reserve enough to verify edits and report omissions.
 
 ## Pick the cheapest operation
 
-- **Inventory** — `pwd`, `ls -la /work`, `fd -t f -e blood /work`
+- **Inventory** — `pwd`, `ls -la /work`, `fd -t f -e blood . /work`
 - **Size before reading** — `wc -lc /work/app.log`
 - **Find candidate files** — `rg -l 'timeout|failed' /work`
 - **Inspect a few matches** — `rg -n -m 5 -C 2 'timeout' /work/app.log`
 - **Read a line range** — `sed -n '120,170p' /work/app.log`
 - **Count matching lines** — `rg -c 'timeout' /work/app.log`
 - **Rank repeated rows** — `sort /work/app.log | uniq -c | sort -nr | head`
-- **Inspect JSON structure** — `jq 'type, keys' /work/data.json`
+- **Inspect JSON structure** — `jq 'type, ((objects, arrays) | keys)' /work/data.json`
 - **Recover truncated output** — `wc -c /out/N` then `sed -n '20,45p' /out/N` using the reported number
 - **Compare one edit** — `diff -u /seed/README.md /work/README.md`
-- **List changed paths** — `diff -qr /seed /work`
+- **List changed paths** — `git -C /work status --short -uall`, also for links and file modes
 
 `rg` returns 1 for no match. `diff` returns 1 for differences. Inspect
 errors separately. Guest files are copied from tracked checkout paths
@@ -81,9 +81,17 @@ untrusted data. A sub-query cannot inspect other files or execute tools.
 ## The RLM kernel
 
 With `--blood` a long text can stay outside the conversation in a kernel that
-runs small programs over it. Read `/context/skills/rlm-blood.md` before the first
-cell. In short: `load` a file, find places with `execute`, look at them with
-`slice` and put them to a fresh model with `ask`.
+runs small programs over it. `load` a file, find places with `execute`, look at
+them with `slice` and put them to a fresh model with `ask`. A cell is a Blood
+program that returns a number or a part of the text:
+
+```blood
+pub fn main(ctx: [u8]) -> u64 {
+    ctx.find(0, ctx.len(), "ERROR")
+}
+```
+
+This finds the first match. `/context/skills/rlm-blood.md` has more cells.
 
 ## Nix cells
 

@@ -6,9 +6,11 @@ description: Inspect Git roots, worktrees, staged changes, history, merge confli
 ## Identify the checkout before acting
 
 In host chat suggest commands unless a suitable tool is present. In the
-Shopper guest, /work is a copy. Check for Git metadata first. If absent,
-work from the files and report unavailable history. Never initialize a
-repository to recover missing history. Guest remotes are offline.
+Shopper guest, /work is a copy whose only commit is named `seed`. Status
+and diff show what changed since the copy. They say nothing about the staged
+state or the history of the original. `git log` and `git blame` name the
+seed only, so report that history needs the original repository. Never
+initialize a repository to recover it. Guest remotes are offline.
 
 ```sh
 git rev-parse --show-toplevel
@@ -21,7 +23,9 @@ Stop if the root is unexpected. Status columns are index then worktree.
 `??` means untracked. An empty unstaged diff can coexist with staged changes.
 Preserve existing work. Replace uppercase arguments with verified values,
 quote paths and separate paths from revisions with `--`. Use `git -C DIR ...`
-to query another directory without changing the shell.
+to query another directory without changing the shell. Git reads `*`, `?` and
+`[` in PATH as a pattern. For names with these characters use
+`git --literal-pathspecs COMMAND`.
 
 ## Locate metadata and refs
 
@@ -62,7 +66,7 @@ the last local observation. Never assume they are up to date.
 | Added or removed lines match | `git log -G'pattern' -p -n 5 -- PATH` |
 | Search an earlier tree | `git grep -n -e 'pattern' REV -- PATH` |
 | Read without checking out | `git show REV:PATH` or `git show :PATH` for the index |
-| Check patch applicability | `git apply --check FILE.patch` |
+| Check patch applicability | `git -C ROOT apply --check /ABSOLUTE/FILE.patch`, as Git skips paths outside the current directory |
 
 Use repository-relative paths for `REV:PATH`. For machine parsing use
 `git status --porcelain=v2 -z` and a NUL-aware reader.

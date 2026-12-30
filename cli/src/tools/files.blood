@@ -6,6 +6,7 @@ priv const PAGE_BYTES: u64 = 51200
 priv const SMALL_LINES: u64 = 60
 priv const SMALL_BYTES: u64 = 4096
 priv const FILE_LIMIT: u64 = 16777216
+priv const CHANGED: str = "The file has changed in the meantime. Read it again"
 
 /// The path of a regular project file. Hidden paths and links are refused because they can lead elsewhere.
 priv fn allowed_file(root: str, name: str) -> str needs { std.sys.Fs } fails { Trouble } {
@@ -53,10 +54,45 @@ priv fn page_of(content: str, offset: u64, limit: u64, small: bool) -> str fails
     "$page\n\n[Lines $offset to $at of ${lines.len()}. Use offset=${at + 1} to continue.]"
 }
 
-priv fn read_file(path: str, offset: u64, limit: u64, small: bool) -> str needs { std.sys.Fs } fails { Trouble } {
+/// What a file held when the model last read or changed it. `page` is a version whose text is still on its way to the
+/// model, so an edit in the same response cannot rely on it.
+priv struct Seen { path: str, digest: str = "", page: str = "" }
+
+priv fn digest(content: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(content))) }
+
+priv fn note_seen(mut seen: Vec<Seen>, state: Seen) {
+    for i in 0..seen.len() {
+        if seen[i].path == state.path {
+            seen[i] = state.clone()
+            return
+        }
+    }
+    seen.push(state.clone())
+}
+
+/// The next request carries the pages that were read.
+priv fn deliver_pages(mut seen: Vec<Seen>) {
+    for i in 0..seen.len() {
+        if !seen[i].page.is_empty() { seen[i] = Seen { path: seen[i].path.clone(), digest: seen[i].page.clone() } }
+    }
+}
+
+priv fn known_file(seen: Vec<Seen>, path: str) -> Seen {
+    for file in seen { if file.path == path { return file.clone() } }
+    Seen { path: path.clone() }
+}
+
+priv fn read_file(mut seen: Vec<Seen>, path: str, offset: u64, limit: u64, small: bool) -> str needs { std.sys.Fs } fails { Trouble } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, FILE_LIMIT) ?? fail Trouble { text: "The file cannot be read or is larger than 16 MiB" }
     let content = std.text.from_utf8(bytes.into_vec()) ?? fail Trouble { text: "The file is not UTF-8 text" }
-    page_of(content, offset, limit, small)?
+    // The pages before this one could show an older version.
+    let state = digest(content)
+    let known = known_file(seen, path)
+    let last = if known.page.is_empty() { known.digest.clone() } else { known.page.clone() }
+    if offset > 1 && !last.is_empty() && last != state { fail Trouble { text: "$CHANGED from line 1" } }
+    let page = page_of(content, offset, limit, small)?
+    note_seen(mut seen, Seen { page: state, ..known })
+    page
 }
 
 /// A change of one place in a file.
@@ -86,18 +122,23 @@ priv fn whole_lines(content: str, from: u64, to: u64) -> Vec<str> {
     part.split("\n")
 }
 
-priv fn edit_file(path: str, name: str, edit: Edit) -> str needs { std.sys.Fs } fails { Trouble } {
+/// A model that read an older version must not change the new one, because its passage can now mean something else.
+priv fn edit_file(mut seen: Vec<Seen>, path: str, name: str, edit: Edit) -> str needs { std.sys.Fs } fails { Trouble } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, FILE_LIMIT) ?? fail Trouble { text: "The file cannot be read or is larger than 16 MiB" }
     let content = std.text.from_utf8(bytes.into_vec()) ?? fail Trouble { text: "The file is not UTF-8 text" }
+    let known = known_file(seen, path)
+    if known.digest.is_empty() { fail Trouble { text: "Read the file before you change it" } }
+    if known.digest != digest(content) { fail Trouble { text: CHANGED } }
     let (result, diff) = replace_once(content, edit, name)?
     replace_content(path, content, result)?
+    note_seen(mut seen, Seen { path: path.clone(), digest: digest(result) })
     diff
 }
 
 /// The user can save the same file while the new text is prepared. Their version stays.
 priv fn replace_content(path: str, before: str, after: str) needs { std.sys.Fs } fails { Trouble } {
     let now = std.sys.Fs.read_regular_bounded_nofollow(path, FILE_LIMIT) ?? fail Trouble { text: "The file could not be written" }
-    if (std.text.from_utf8(now.into_vec()) ?? "") != before { fail Trouble { text: "The file has changed in the meantime. Read it again" } }
+    if (std.text.from_utf8(now.into_vec()) ?? "") != before { fail Trouble { text: CHANGED } }
     std.sys.write_text(path, after) ?? fail Trouble { text: "The file could not be written" }
 }
 
@@ -160,4 +201,29 @@ test "an edit needs one exact match and reports whole lines" {
     let trials: Vec<(str, str)> = [("missing", "x"), ("a", "b"), ("x", "x")]
     for (old, new) in trials { assert (try replace_once("a x a", Edit { old: old.clone(), new: new.clone() }, "f")) is .Err(_) }
     assert replace_once("a", Edit { old: "a", new: "" }, "f")?.0.is_empty()
+}
+
+test "an edit needs the version that the model has read" {
+    provide { std.sys.Host } {
+        let place = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move place)
+        let path = "${place.path()}/a"
+        std.sys.write_text(path, "count = 1\n")?
+        let seen: Vec<Seen> = []
+        let edit = Edit { old: "count = 1", new: "count = 2" }
+        assert (try edit_file(mut seen, path, "a", edit)) is .Err(_)
+        let _ = read_file(mut seen, path, 1, 1, false)?
+        assert (try edit_file(mut seen, path, "a", edit)) is .Err(_)
+        deliver_pages(mut seen)
+        std.sys.write_text(path, "count = 10\nmore\n")?
+        assert (try read_file(mut seen, path, 2, 1, false)) is .Err(_)
+        assert (try edit_file(mut seen, path, "a", edit)) is .Err(_)
+        assert std.sys.Fs.read_text(path)? == "count = 10\nmore\n"
+        let _ = read_file(mut seen, path, 1, 10, false)?
+        assert (try edit_file(mut seen, path, "a", edit)) is .Err(_)
+        deliver_pages(mut seen)
+        let _ = edit_file(mut seen, path, "a", edit)?
+        let _ = edit_file(mut seen, path, "a", Edit { old: "20", new: "30" })?
+        assert std.sys.Fs.read_text(path)? == "count = 30\nmore\n" && seen.len() == 1
+    }
 }

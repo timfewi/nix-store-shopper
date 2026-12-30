@@ -121,7 +121,8 @@ priv fn staged_text(order: Order) -> Result<(str, str), Report> needs { std.sys.
 
 /// Make a text of a known size the text of the kernel. The first piece replaces the previous one.
 priv fn load_text(mut rlm: Rlm, text: str, deadline: u64) -> Report needs { std.sys.Clock } fails { std.sys.IoError } {
-    let lines = std.bytes.count_byte(std.bytes.of_str(text), '\n')
+    let open: u64 = if text.is_empty() || text.ends_with("\n") { 0 } else { 1 }
+    let lines = std.bytes.count_byte(std.bytes.of_str(text), '\n') + open
     let start: u64 = 0
     loop {
         let end = text.floor_char_boundary(std.num.min(start + PIECE, text.len()))

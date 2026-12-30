@@ -56,7 +56,7 @@ vm:
 lint: lint-cli
     deadnix --fail flake.nix guest nix
     for path in flake.nix guest nix; do statix check "$path"; done
-    shellcheck --severity=warning $(grep -lE '^#(!.*sh$| shellcheck shell=)' guest/*)
+    shellcheck --severity=warning $(grep -lE '^#(!.*sh$| shellcheck shell=)' guest/* benchmarks/*)
 
 [doc('Lint the sources, check the CLI and run unit tests.')]
 [group('Testing')]

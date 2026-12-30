@@ -16,3 +16,7 @@
 /.secrets/
 *.gguf
 /models/
+/local.just
+*.local.toml
+*.local.nix
+*.local.yaml

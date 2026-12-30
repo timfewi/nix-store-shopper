@@ -10,10 +10,11 @@ errors=$(mktemp)
 ready=$(mktemp)
 trap 'rm -f "$errors" "$ready"' EXIT
 since() { echo "$((($(date +%s%N) - $1) / 1000000))"; }
-# Note when the first line arrives and pass everything on.
+# Note when the first line arrives and pass everything on. A program that ends without one was never ready.
 watch_ready() {
   local first
-  IFS= read -r first || true
+  echo null > "$ready"
+  IFS= read -r first || return 0
   since "$1" > "$ready"
   printf '%s\n' "$first"
   cat

@@ -18,7 +18,7 @@ are disabled, use `nix --extra-experimental-features 'nix-command flakes' flake 
 ## Find the input or output
 
 - **Which files changed?** — `git status --short` and `git diff -- flake.nix flake.lock`
-- **Is the file in Git's index?** — `git ls-files --error-unmatch -- path/to/file.nix`
+- **Is the file in Git's index?** — `git --literal-pathspecs ls-files --error-unmatch -- path/to/file.nix`
 - **Does it parse?** — `nix-instantiate --parse flake.nix > /dev/null`
 - **Which inputs does the root use?** — `jq '.nodes[.root].inputs' flake.lock`
 - **What revisions are locked?** — `jq '.nodes | map_values(.locked.rev)' flake.lock`

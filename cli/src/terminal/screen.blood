@@ -33,7 +33,8 @@ priv shareable service Screen {
 
 priv fn put(text: str) needs { std.sys.Stdio } { if !text.is_empty() { std.sys.Stdio.write_out(text) ?? () } }
 
-@derive(Copy)
+priv const NO_RESULT: str = "No tool result yet."
+
 priv struct Page {
     /// A local model is slow, so its text appears while it arrives, also in the plain form.
     live: bool = false
@@ -41,6 +42,8 @@ priv struct Page {
     streamed: bool = false
     /// The last line of the text has no end yet.
     open: bool = false
+    /// The last tool result for `/show`.
+    last: str = ""
 }
 
 priv fn new_page(live: bool, guest: bool) -> std.sync.Mutex<Page> { std.sync.Mutex.new<Page>(Page { live, guest }) }
@@ -95,10 +98,10 @@ priv layer PlainScreen(live: bool, guest: bool): Screen needs { std.sys.Stdio } 
         }
         put(safe_output(line))
     }
-    fn result(_tool: str, _input: str, _result: ToolResult) {}
+    fn result(_tool: str, _input: str, result: ToolResult) { std.sync.Mutex.with(page, { mut p => p.last = result.text.clone() }) }
     fn finish(ending: Ending) { put(safe_output(std.sync.Mutex.with(page, { mut p => plain_finish(p, ending) }))) }
     fn measure(line: str, json: str) { std.sys.Stdio.eprintln(if std.sys.Stdio.is_tty(2) { safe_output(line) } else { "MEASURE ${safe_output(json)}" }) }
-    fn show() {}
+    fn show() { put("${safe_output(std.sync.Mutex.with(page, { mut p => if p.last.is_empty() { NO_RESULT } else { p.last.clone() } }))}\n") }
     fn tick() {}
     fn close() {}
     fn say(text: str) { put("${safe_output(text)}\n") }
@@ -125,7 +128,8 @@ priv fn draw_note(c: Canvas, note: str) -> str {
 priv fn below_prompt(c: Canvas, text: str) -> str { "${if c.color { "${sgr("0")}${escape()}[K" } else { "" }}\n${safe_output(text)}\n" }
 
 /// Every write happens under the lock, so the moving line never lands inside a cell.
-priv layer CellScreen(color: bool): Screen needs { std.sys.Stdio, std.sys.Clock } {
+/// With `held` nothing of an answer is visible before the end of the turn.
+priv layer CellScreen(color: bool, held: bool): Screen needs { std.sys.Stdio, std.sys.Clock } {
     let canvas: std.sync.Mutex<Canvas> = new_canvas(color)
     defer drop_canvas(move canvas)
 
@@ -155,7 +159,7 @@ priv layer CellScreen(color: bool): Screen needs { std.sys.Stdio, std.sys.Clock 
             c.phase = .Quiet
         }
     }
-    fn text(delta: str) { std.sync.Mutex.with(canvas, { mut c => put(draw_text(mut c, delta)) }) }
+    fn text(delta: str) { if !held { std.sync.Mutex.with(canvas, { mut c => put(draw_text(mut c, delta)) }) } }
     fn notice(line: str) {
         std.sync.Mutex.with(canvas) { mut c =>
             let out = open_block(mut c, .Cell)
@@ -168,7 +172,8 @@ priv layer CellScreen(color: bool): Screen needs { std.sys.Stdio, std.sys.Clock 
     fn finish(ending: Ending) {
         std.sync.Mutex.with(canvas) { mut c =>
             c.working = false
-            let out = close_text(mut c)
+            let out = if held { draw_text(mut c, ending.answer) } else { "" }
+            out.push(close_text(mut c))
             if !ending.patch.is_empty() {
                 out.push(open_block(mut c, .Cell))
                 out.push(draw_change(c, ending.patch))
@@ -191,7 +196,7 @@ priv layer CellScreen(color: bool): Screen needs { std.sys.Stdio, std.sys.Clock 
     }
     fn show() {
         std.sync.Mutex.with(canvas) { mut c =>
-            put(below_prompt(c, if c.last.is_empty() { "No tool result yet." } else { c.last }))
+            put(below_prompt(c, if c.last.is_empty() { NO_RESULT } else { c.last }))
             c.phase = .Cell
         }
     }
@@ -215,19 +220,22 @@ priv layer CellScreen(color: bool): Screen needs { std.sys.Stdio, std.sys.Clock 
 }
 
 test "an answer is complete when the turn ends" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
-        provide { CellScreen(false) } {
-            Screen.begin(80)
-            Screen.text("All **done")
-            Screen.finish(Ending { answer: "All **done" })
+    for held in [false, true] {
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            provide { CellScreen(false, held) } {
+                Screen.begin(80)
+                Screen.text("All **done")
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("All") != held
+                Screen.finish(Ending { answer: "All **done" })
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == "\n• All **done\n"
         }
-        assert std.sys.Stdio.Capture.stdout_text()? == "\n• All **done\n"
     }
 }
 
 test "the background of the input line ends before other text" {
     provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
-        provide { CellScreen(true) } {
+        provide { CellScreen(true, false) } {
             Screen.prompt("", 80)
             Screen.show()
         }
@@ -237,7 +245,7 @@ test "the background of the input line ends before other text" {
 
 test "the line about a turn cannot move the cursor" {
     provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
-        provide { CellScreen(false) } { Screen.measure("m${escape()}]0;x${std.text.from_scalar(7)}", "{\"model\":\"a${std.text.from_scalar(127)}b\"}") }
+        provide { CellScreen(false, false) } { Screen.measure("m${escape()}]0;x${std.text.from_scalar(7)}", "{\"model\":\"a${std.text.from_scalar(127)}b\"}") }
         let shown = std.sys.Stdio.Capture.stdout_text()?
         assert shown.contains("]0;x") && !shown.contains(escape()) && !shown.contains(std.text.from_scalar(7))
         assert std.sys.Stdio.Capture.stderr_text()? == "MEASURE {\"model\":\"ab\"}\n"
@@ -266,4 +274,15 @@ test "the plain form keeps the lines that scripts read" {
     assert plain_finish(Page {}, ending) == "[read] done\n\nPatch · x\n"
     assert plain_finish(guest, ending) == "done\n\nPatch · x\n"
     assert plain_finish(Page { live: true, streamed: true }, ending) == "\n\nPatch · x\n"
+}
+
+test "the plain form shows the last tool result" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        provide { PlainScreen(false, false) } {
+            Screen.show()
+            Screen.result("read", "{}", ToolResult { id: "", text: "one" })
+            Screen.show()
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "$NO_RESULT\none\n"
+    }
 }

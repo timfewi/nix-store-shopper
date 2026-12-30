@@ -119,7 +119,7 @@ systemd-run --user --scope --quiet -p RuntimeMaxSec=90s -p TimeoutStopSec=3s \
 Check `command -v TOOL` for optional tools. Use the actual numeric PID.
 Check start time and executable again if a process disappears or restarts.
 
-- **Exact process name** — `pgrep -x NAME`
+- **Exact process name** — `pgrep -x NAME`. NAME is a pattern, so write `[+]` for a plus sign.
 - **Identity and age** — `ps -p PID -o user,pid,ppid,lstart,etime,stat,comm`
 - **Parent chain and children** — `pstree -sp PID` and `pgrep -P PID`
 - **Highest average CPU** — `ps -eo pid,ppid,pcpu,rss,comm --sort=-pcpu | head`

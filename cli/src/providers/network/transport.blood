@@ -126,23 +126,29 @@ priv fn read_error(mut handle: http.BodyHandle) -> str needs { http.Client } fai
     let body = std.bytes.Bytes.new()
     loop {
         let chunk = http.Client.read_body(mut handle, 16384)?
-        body.push_bytes(chunk.data)
-        if chunk.done || body.len() > ERROR_LIMIT { return body.to_str() ?? "" }
+        body.push_bytes(chunk.data[0..std.num.min(chunk.data.len(), ERROR_LIMIT - body.len())])
+        if chunk.done || body.len() == ERROR_LIMIT { return body.to_str() ?? "" }
     }
+}
+
+priv fn too_long(status: u16, body: str) -> bool {
+    let lower = body.lower()
+    for mark in ["too long", "context_length", "maximum context", "context size", "too large"] {
+        if status == 413 || (status == 400 && lower.contains(mark)) { return true }
+    }
+    false
 }
 
 priv fn plain_complaint(status: u16, body: str) -> str {
-    let lower = body.lower()
-    for mark in ["too long", "context_length", "maximum context", "too large"] {
-        if status == 413 || (status == 400 && lower.contains(mark)) { return "the question is too long for the model" }
-    }
-    "the provider answered with status $status"
+    if too_long(status, body) { "the question is too long for the model" } else { "the provider answered with status $status" }
 }
 
-/// A provider can quote the login in its complaint. The screen must not show it.
+/// A provider can quote the login in its complaint. The screen must not show it. What the replacement joins could
+/// be the login again, and then nothing of the text is left.
 priv fn without_login(text: str, target: Target) -> str {
     let clean = text.clone()
     for word in [target.secret.clone(), target.account.clone()] { if !word.is_empty() { clean = clean.replace(word, "[hidden]") } }
+    for word in [target.secret.clone(), target.account.clone()] { if !word.is_empty() && clean.contains(word) { return "" } }
     clean
 }
 
@@ -166,7 +172,9 @@ priv fn attempt_request(target: Target, outline: Outline, body: str, aloud: bool
     if status != 200 {
         let text = read_error(mut handle) ?? ""
         http.BodyHandle.close_quiet(move handle)
-        return Attempt { again: worth_repeating(status, text), wait, ..refused(complaint(status, text, target), plain_complaint(status, text)) }
+        let failed = Attempt { again: worth_repeating(status, text), wait, ..refused(complaint(status, text, target), plain_complaint(status, text)) }
+        failed.answer.oversize = too_long(status, text)
+        return failed
     }
     let draft = Draft {}
     let result = try stream_events(mut handle, target.provider.wire, mut draft, aloud, STREAM_LIMIT)
@@ -180,10 +188,12 @@ priv fn attempt_request(target: Target, outline: Outline, body: str, aloud: bool
 priv fn pause_before(attempt: u64, wait: Option<u64>) -> u64 { wait ?? (1 << (attempt - 1)) }
 
 /// All attempts of a sub-query together have to fit into its time limit, whatever the provider asks for.
-/// The answer carries the usage of every attempt.
+/// The answer carries the usage of every attempt. The price depends on the size of a single request, so each one is
+/// priced alone.
 priv fn request_answer(target: Target, outline: Outline, body: str, aloud: bool) -> Answer needs { http.Client, std.sys.Clock, Meter, Screen } {
     let deadline = std.sys.Clock.now() + ASK_SECONDS * SECOND
     let expired = "no answer within $ASK_SECONDS seconds"
+    let listed = price(target.provider.name, target.model)
     let usage = Usage {}
     let number: u64 = 1
     loop {
@@ -191,14 +201,17 @@ priv fn request_answer(target: Target, outline: Outline, body: str, aloud: bool)
         if !aloud && left == 0 { return Answer { stop: .Error, error: expired, usage } }
         let attempt = attempt_request(target, outline, body, aloud, if aloud { TURN_SECONDS * 1000 } else { left })
         attempt.answer.error = if aloud { without_login(attempt.answer.error, target) } else { silent_trouble(attempt) }
-        usage = add_usage(usage, attempt.answer.usage)
+        if !aloud { attempt.answer.text = without_login(attempt.answer.text, target) }
+        let spent = attempt.answer.usage
+        if spent != (Usage {}) { spent.usd = cost(spent, listed) }
+        usage = add_usage(usage, spent)
         attempt.answer.usage = usage
         let now = std.sys.Clock.now()
         if !aloud && now >= deadline { return Answer { stop: .Error, error: expired, usage } }
         let pause = pause_before(number, attempt.wait)
         if !attempt.again || number == ATTEMPTS || pause > LONGEST_WAIT { return attempt.answer }
         if !aloud && now + pause * SECOND >= deadline { return attempt.answer }
-        if aloud { Screen.notice("${attempt.answer.error} Next attempt in $pause s.") }
+        if aloud { Screen.notice(without_login("${attempt.answer.error} Next attempt in $pause s.", target)) }
         std.sys.Clock.sleep(std.time.seconds(pause.to_i64()))
         number += 1
     }

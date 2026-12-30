@@ -10,7 +10,7 @@ a model that skipped the work.
 | Directory | Responsibility |
 | --- | --- |
 | `cli/src/` | The whole program: chat, providers, tools, screen, host kernel, guest agent and local diagnostics |
-| `cli/openssl/` | C shim between the TLS provider in `cli/src/openssl/` and OpenSSL. Both come from Blood 0.0.26 under its [MIT license](../cli/openssl/LICENSE) and differ only in the namespace. They are copied because Blood compiles the C code of a fetched package only with headers outside of the Nix store. |
+| `cli/openssl/` | C shim between the TLS provider in `cli/src/providers/network/openssl/` and OpenSSL. Both come from Blood 0.0.26 under its [MIT license](../cli/openssl/LICENSE) and differ only in the namespace. They are copied because Blood compiles the C code of a fetched package only with headers outside of the Nix store. |
 | `guest/` | Init, Bash loop, `ask` and Nix cells inside the guest |
 | `nix/` | Reproducible package, development dependencies, NixOS module, shell guest and disposable NixOS guest |
 | `skills/` | Declarative catalog and per-task guidance. A skill changes the prompt only. |
@@ -18,16 +18,23 @@ a model that skipped the work.
 
 Inside `cli/src/`:
 
-| Files | Responsibility |
+| Folder | Responsibility |
 | --- | --- |
-| `main`, `options`, `chat`, `agent` | Commands, options, the services of a chat and the loop of one turn |
-| `dialog`, `messages`, `responses`, `completions` | One conversation and its form in the three APIs |
-| `providers`, `prices`, `transport`, `https`, `openssl/`, `model`, `local` | Who answers, the connection, retries and llama.cpp |
-| `prompts`, `skills`, `tools`, `files`, `evidence` | What the model knows and can do |
-| `screen`, `cells`, `paint`, `meter` | Output for people and scripts, and measurements |
-| `session`, `seed`, `kernel_client`, `cleanup` | The chat's side of a guest session |
-| `kernel`, `ledger`, `wire`, `guest` | The kernel process, its budget and the guest agent |
-| `*_tests` | Tests of whole parts. The tags `program` and `vm` mark those that start the built program and guests. |
+| `main.blood` | The commands of the program |
+| `agent/` | A chat from its options to its last turn, the loop of one turn and its measurements |
+| `prompts/` | The system prompt and the skills |
+| `tools/` | The tools of a session, files on the host, and read-only questions to the host, the project memory, locked inputs and Fly.io |
+| `providers/` | Which provider serves a model, prices and llama.cpp |
+| `providers/api/` | One conversation and its form in the three APIs |
+| `providers/network/` | Requests with streaming and retries, HTTPS and TLS |
+| `sandbox/host/` | A guest session on the host: the copy of the project, the kernel process with its budget and ledger, patches and cleanup |
+| `sandbox/guest/` | The guest agent and its side of the RLM kernel |
+| `terminal/` | Output for people and scripts, and panes |
+| `tests/` | Tests of the whole program and their helpers. Those in `tests/vm/` start guests. |
+
+All folders share the namespace `nix_store_shopper`, so moving a file changes no
+code. Only the copied TLS provider in `providers/network/openssl/` has its own. Unit tests
+stand below the code that they test or next to it.
 
 The repository root holds the entry points for Nix and Just. The model file is
 runtime data. The package and guest contain no weights, prompts from sessions
@@ -68,7 +75,7 @@ flowchart TD
    checks for changes across the query before reporting a store relation.
 4. **Bound the loop.** Return tool results to the same session until the
    model answers or hits its call limit. The limit is four for local chat,
-   twelve for other chat providers and 32 with a guest shell. Tool errors are counted separately.
+   twelve for other chat providers and 32 in a guest mode. Tool errors are counted separately.
    A completed response can still be incorrect.
 5. **Present and measure.** On a terminal the answer and each tool call
    appear as they arrive. In a pipe the answer follows as a whole, except from a
@@ -157,6 +164,8 @@ changes neither budgets nor the accepted snapshot. Patches are written to
 the state directory and never applied by the program. The kernel removes the
 session directory when the chat ends or is killed. What stays behind when both
 are killed at once is readable by its owner alone and goes with the next chat.
+That chat finds the owner by its process number, so containers with their own
+process numbers need separate state directories.
 On Linux the same holds for a local model whose chat was killed.
 
 Two assumptions remain. The checkout is trusted and stable while the seed is
@@ -173,13 +182,19 @@ compares the tree hash. Nothing else survives, including background
 processes, temporary files and store paths built by the model. The check
 command comes from the user. A patch is limited to 8 MiB.
 
+A check runs the code of the patch, for example its tests, and that guest
+reports the exit code. A passed check means that the command succeeded with
+exactly these files in a guest without leftovers of the session. It is no proof
+against code that was written to fake a success, so review a patch before you
+apply it.
+
 The guest uses virtio over PCI. With virtio-mmio about three percent of
 430 stress boots stopped answering 9p requests. With PCI none of 201 did. The
 cause inside QEMU is unknown.
 
 ### What is formally covered
 
-`cli/src/ledger.blood` models a turn as a state machine with the phases
+`cli/src/sandbox/host/ledger.blood` models a turn as a state machine with the phases
 Idle, Running, Asking and Checking. With `s` steps, `q` sub-queries and
 the open work `w` (0 when Idle, 2 when Asking, otherwise 1), let
 

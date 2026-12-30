@@ -121,10 +121,10 @@ priv fn rebuild(mut vm: std.sys.IoChild, place: Place, patch: str) -> str needs 
 /// Only a patch that the fresh guest writes identically counts.
 priv fn reproduces(claimed: Report, fresh: Report) -> bool { claimed.tree == fresh.tree && claimed.patch == fresh.patch }
 
-/// A result for other bytes than the snapshot is no result, whatever the check returned.
+/// A result for other bytes than the snapshot is no result, whatever the check returned. An interrupted check never passed.
 priv fn verdict(state: Report, tree: str, report: Report) -> Report {
     let differs = !report.interrupted && (tree != state.tree || !reproduces(state, report))
-    let code = if differs { 125 } else { report.code }
+    let code = if differs || (report.interrupted && report.code == 0) { 125 } else { report.code }
     let text = if differs { "The patch does not reproduce the snapshot." } else { report.text.clone() }
     let interrupted = report.interrupted || differs
     Report { kind: "done", code, interrupted, text, tree: state.tree.clone(), patch: state.patch.clone() }
@@ -191,7 +191,7 @@ priv fn session_with(mut vm: std.sys.IoChild, place: Place, mut ledger: Ledger, 
             let text = "The guest stopped and was replaced. The workspace is back at the last accepted snapshot."
             return .Some(Report { kind: "done", code: 125, interrupted: true, text, tree: ledger.accepted.clone(), patch: patch.clone() })
         }
-        let passed = report.code == 0
+        let passed = report.code == 0 && !report.interrupted
         let finished: Event = if checking { .Verdict { tree: report.tree.clone(), passed } } else { .Done }
         if !advance(mut ledger, finished) { fail std.sys.io(.Invalid, "ledger") }
         if checking && passed { patch = report.patch.clone() }
@@ -274,6 +274,8 @@ test "a failed check of other bytes is an interruption and no verdict" {
     assert verdict(state, "other", failed).interrupted
     let stopped = Report { kind: "done", code: 124, interrupted: true }
     assert verdict(state, "t", stopped).code == 124
+    let odd = verdict(state, "other", Report { code: 0, ..stopped })
+    assert odd.code == 125 && odd.interrupted
 }
 
 test "the guest gets half of the headroom and never the size that QEMU cannot boot" {

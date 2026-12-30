@@ -54,15 +54,17 @@ priv fn completions_request(outline: Outline, history: Vec<str>, input: Input) -
 
 /// The reasoning detail that a part goes on with. Not every router sends an index or repeats the ID, and some send the
 /// ID late.
-/// A part without an index belongs to the last detail until its signature came.
+/// A part without an index belongs to the last detail until its signature came. With a new ID it starts a detail,
+/// unless it only completes one that has no ID yet.
 priv fn detail_place(draft: Draft, kind: str, node: std.json.DocNode) -> Option<u64> {
     let id = text_at(node, ["id"])
     let indexed = node.get("index").is_some()
+    let completes = indexed || (text_at(node, ["text"]).is_empty() && text_at(node, ["summary"]).is_empty())
     for back in 0..draft.details.len() {
         let at = draft.details.len() - 1 - back
         let known = draft.details[at]
         let same = if indexed { known.place == count_at(node, ["index"]) } else { back == 0 && known.seal.is_empty() }
-        if same && known.kind == kind && (id.is_empty() || id == known.id || (indexed && known.id.is_empty())) { return .Some(at) }
+        if same && known.kind == kind && (id.is_empty() || id == known.id || (completes && known.id.is_empty())) { return .Some(at) }
     }
     .None
 }
@@ -114,6 +116,12 @@ priv fn call_place(draft: Draft, call: std.json.DocNode) -> Option<u64> {
     .Some(if id.is_empty() || id == last.id { last.place } else { std.u64.saturating_add(last.place, 1) })
 }
 
+priv fn extend_call(mut piece: Piece, call: std.json.DocNode, name: str, text: str) {
+    if piece.raw.is_empty() { piece.raw = raw_at(call, ["extra_content"]) }
+    piece.name.push(name)
+    piece.text.push(text)
+}
+
 /// Servers that give all calls the same index start each one with its own ID and name.
 /// Gemini signs a call in `extra_content` and refuses the next request without it.
 priv fn completions_call(mut draft: Draft, call: std.json.DocNode) {
@@ -125,15 +133,19 @@ priv fn completions_call(mut draft: Draft, call: std.json.DocNode) {
         draft.partial = true
         return
     }
+    for i in 0..draft.pieces.len() {
+        if !id.is_empty() && draft.pieces[i].id == id && (raw_at(call, ["index"]).is_empty() || draft.pieces[i].place == place) {
+            extend_call(mut draft.pieces[i], call, name, text)
+            return
+        }
+    }
     let at: u64 = 0
     while at < draft.pieces.len() && draft.pieces[at].place <= place { at += 1 }
     let known = at > 0 && draft.pieces[at - 1].place == place
     let another = known && !name.is_empty() && !id.is_empty() && !draft.pieces[at - 1].id.is_empty() && draft.pieces[at - 1].id != id
     if known && !another { at -= 1 } else { draft.pieces.insert(at, Piece { place }) ?? () }
     if draft.pieces[at].id.is_empty() { draft.pieces[at].id = id }
-    if draft.pieces[at].raw.is_empty() { draft.pieces[at].raw = raw_at(call, ["extra_content"]) }
-    draft.pieces[at].name.push(name)
-    draft.pieces[at].text.push(text)
+    extend_call(mut draft.pieces[at], call, name, text)
 }
 
 priv fn completions_delta(mut draft: Draft, delta: std.json.DocNode) -> str {
@@ -161,7 +173,8 @@ priv fn completions_delta(mut draft: Draft, delta: std.json.DocNode) -> str {
     "${text_at(delta, ["content"])}$refusal"
 }
 
-/// A request asks for one answer. Parts of any other one do not count.
+/// A request asks for one answer. Parts of any other one do not count. After the end of an answer a call
+/// needs an end of its own.
 priv fn completions_event(mut draft: Draft, root: std.json.DocNode) -> str {
     let failure = raw_at(root, ["error"])
     if !failure.is_empty() {
@@ -170,6 +183,7 @@ priv fn completions_event(mut draft: Draft, root: std.json.DocNode) -> str {
         return ""
     }
     if root.get("usage") is .Some(usage) { completions_usage(mut draft, usage) }
+    expect_shape(mut draft, root, ["choices"], "[")
     let .Some(choices) = root.get("choices") else { return "" }
     let shown = ""
     for i in 0..choices.len() {
@@ -180,9 +194,18 @@ priv fn completions_event(mut draft: Draft, root: std.json.DocNode) -> str {
             if other.is_none() { draft.partial = true }
             continue
         }
+        if text_at(choice, ["finish_reason"]) == "error" || !raw_at(choice, ["error"]).is_empty() {
+            let message = text_at(choice, ["error", "message"])
+            draft.error = if message.is_empty() { "The provider reported an error." } else { message }
+            return ""
+        }
+        let over = !draft.reason.is_empty()
         note_reason(mut draft, text_at(choice, ["finish_reason"]))
         expect_shape(mut draft, choice, ["delta"], "{")
-        if choice.get("delta") is .Some(delta) { shown.push(completions_delta(mut draft, delta)) }
+        if choice.get("delta") is .Some(delta) {
+            if over && text_at(choice, ["finish_reason"]).is_empty() && delta.get("tool_calls") is .Some(calls) && calls.len() > 0 { draft.partial = true }
+            shown.push(completions_delta(mut draft, delta))
+        }
     }
     shown
 }
@@ -308,4 +331,34 @@ test "cache marks and the form of the effort depend on the provider" {
     let local = completions_request(Outline { model: "local", provider: "local", limit: 512, ..outline }, [], .Prompt { text: "hi" })
     assert local.contains("\"temperature\":0,\"max_tokens\":512,\"reasoning_effort\":\"low\"")
     assert local.ends_with("\"messages\":[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":\"hi\"}]}")
+}
+
+test "a signature with a late ID belongs to the open reasoning" {
+    let part: fn(str) -> str = { members => "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",$members}]}}]}" }
+    let ending = "{\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}"
+    let raw = replay(.Completions, [part("\"text\":\"plan\""), part("\"id\":\"r\",\"signature\":\"s\""), ending]).raw
+    assert raw.contains("\"reasoning_details\":[{\"type\":\"reasoning.text\",\"id\":\"r\",\"text\":\"plan\",\"signature\":\"s\"}]")
+}
+
+test "a failed choice shows nothing" {
+    let answer = replay(.Completions, ["{\"choices\":[{\"finish_reason\":\"error\",\"error\":{\"message\":\"broken\"},\"delta\":{\"content\":\"secret\"}}]}"])
+    assert answer.stop == Stop.Error && answer.error == "broken" && answer.text.is_empty()
+}
+
+test "parts of a call find it by its ID and none counts after the end" {
+    let part: fn(str) -> str = { call => "{\"choices\":[{\"delta\":{\"tool_calls\":[$call]}}]}" }
+    let one = part("{\"id\":\"a\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"x\\\":\"}}")
+    let two = part("{\"id\":\"b\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}")
+    let rest = part("{\"id\":\"a\",\"function\":{\"arguments\":\"1}\"}}")
+    let ending: fn(str) -> str = { reason => "{\"choices\":[{\"delta\":{},\"finish_reason\":\"$reason\"}]}" }
+    for index in ["", "\"index\":0,"] {
+        let events: Vec<str> = []
+        for event in [one.clone(), two.clone(), rest.clone()] { events.push(event.replace("{\"id\"", "{$index\"id\"")) }
+        events.push(ending("tool_calls"))
+        let calls = replay(.Completions, events).calls
+        assert calls.len() == 2 && calls[0].input == "{\"x\":1}" && calls[1].input == "{}"
+    }
+    let both = "{\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}},${two[12..two.len()]}"
+    assert replay(.Completions, [both, "[DONE]"]).stop == Stop.Error
+    assert replay(.Completions, [ending("stop").clone(), two]).stop == Stop.Error
 }

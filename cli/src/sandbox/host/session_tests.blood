@@ -371,6 +371,13 @@ test "the seed holds current tracked files and never untracked or ignored ones" 
         assert std.sys.FsSys.readlink("$base/one/seed/link", mut target)?.to_u64() == 2 && target[1] == 255
         let outside: Option<(str, u64)> = try seed_project("/", "$base/one")
         assert outside.is_none()
+        std.sys.Fs.make_dir_all("$base/long")?
+        run_git("$base/long", ["init", "--quiet", "--object-format=sha256"])?
+        let long: (str, u64) = seed_project("$base/long", "$base/one") catch {
+            Trouble { text } => (text, 0)
+            _ => ?
+        }
+        assert long.0.ends_with("SHA-1 objects")
 
         std.sys.write_text("$base/outside/tracked file", "private\n")?
         std.sys.Fs.remove_tree("$root/nested")?

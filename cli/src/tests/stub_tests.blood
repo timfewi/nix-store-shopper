@@ -135,7 +135,7 @@ priv fn stub_installation(bench: Bench, port: u16) -> str needs { std.sys.Fs, st
     std.sys.Fs.make_dir_all("$home/lib")?
     std.sys.Fs.copy_file(bench.program, "$home/shopper")?
     for name in ["skills", "guest"] { if std.sys.Fs.exists("$lib/$name")? { std.sys.Fs.symlink(std.sys.Fs.resolve("$lib/$name")?, "$home/lib/$name")? } }
-    std.sys.write_text("$home/lib/llama-server", "#!/bin/sh\nexport PATH='${std.sys.Env.var("PATH") ?? ""}'\nprintf '%s\\n' \"$$*\" > \"$home/arguments\"\nenv > \"$home/environment\"\necho 'listening on http://127.0.0.1:$port' >&2\nexec sleep 120\n")?
+    std.sys.write_text("$home/lib/llama-server", "#!/bin/sh\nexport PATH=${shell_quote(std.sys.Env.var("PATH") ?? "")}\nprintf '%s\\n' \"$$*\" > \"$home/arguments\"\nenv > \"$home/environment\"\necho 'listening on http://127.0.0.1:$port' >&2\nexec sleep 120\n")?
     std.sys.write_text("$home/piped", "#!/bin/sh\nexec script --quiet --return --log-out /dev/null --command \"printf 'read\\n/quit\\n' | '$home/shopper' $$*\"\n")?
     std.sys.write_text("$home/merged", "#!/bin/sh\nexec '$home/shopper' $$* 2>&1\n")?
     let cmd = std.sys.command("chmod")

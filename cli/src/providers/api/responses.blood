@@ -51,17 +51,25 @@ priv fn cut_call(item: std.json.DocNode) -> bool {
     text_at(item, ["type"]) == "function_call" && !status.is_empty() && status != "completed"
 }
 
+/// A call that the server repeats stays one call.
 priv fn responses_item(mut draft: Draft, item: std.json.DocNode, place: u64) {
     if cut_call(item) { draft.partial = true }
     if !item_text(item, "refusal", "refusal").is_empty() { draft.refused = true }
     let kind = text_at(item, ["type"])
     let input = part_at(mut draft, item, ["arguments"])
-    let at = draft.pieces.len()
-    while at > 0 && draft.pieces[at - 1].place > place { at -= 1 }
-    draft.pieces.insert(at, Piece {
+    let piece = Piece {
         place, id: text_at(item, ["call_id"]), name: text_at(item, ["name"]),
         text: if kind == "message" { "${item_text(item, "output_text", "text")}${item_text(item, "refusal", "refusal")}" } else { input }, kind, raw: item.encode(),
-    }) ?? ()
+    }
+    for i in 0..draft.pieces.len() {
+        if !piece.id.is_empty() && draft.pieces[i].id == piece.id {
+            draft.pieces[i] = piece
+            return
+        }
+    }
+    let at = draft.pieces.len()
+    while at > 0 && draft.pieces[at - 1].place > place { at -= 1 }
+    draft.pieces.insert(at, piece) ?? ()
 }
 
 /// All parts of a message that have this type.
@@ -88,14 +96,18 @@ priv fn failed_response(root: std.json.DocNode) -> str {
 }
 
 /// The items of the last event replace the earlier ones. Some servers send nothing there, others only there.
-/// Returns the text that nobody has seen yet.
+/// Of a shorter list only the calls count, which can have new arguments. Returns the text that nobody has seen yet.
 priv fn responses_output(mut draft: Draft, root: std.json.DocNode) -> str {
     if root.get("response") is .Some(response) && response.get("output") is .Some(output) {
         let whole_list = output.len() >= draft.pieces.len()
         if whole_list { draft.pieces.clear() }
         for i in 0..output.len() {
             let .Some(item) = output.at(i) else { continue }
-            if whole_list { responses_item(mut draft, item, i) } else if cut_call(item) { draft.partial = true }
+            if whole_list || text_at(item, ["type"]) == "function_call" {
+                responses_item(mut draft, item, if whole_list { i } else { std.u64.MAX })
+            } else {
+                if !item_text(item, "refusal", "refusal").is_empty() { draft.refused = true }
+            }
         }
     }
     let full = ""
@@ -127,6 +139,7 @@ priv fn responses_event(mut draft: Draft, root: std.json.DocNode) -> str {
         draft.reason = if complete { "stop" } else if ending(why, true).0 == Stop.Calls { "incomplete" } else { why }
         if !raw_at(root, ["response", "error"]).is_empty() { draft.error = failed_response(root) }
         draft.ended = true
+        if !draft.error.is_empty() || status == "failed" { return "" }
         return responses_output(mut draft, root)
     } else if kind == "response.failed" {
         draft.error = failed_response(root)
@@ -235,4 +248,25 @@ test "a Responses answer can be cut off, filtered or fail" {
     assert ended("content_filter").error == "The provider stopped the response: content_filter."
     assert replay(.Responses, ["{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"down\"}}}"]).error == "down"
     assert replay(.Responses, ["{\"type\":\"error\",\"message\":\"rate\"}"]).error == "rate"
+}
+
+test "a failed response shows nothing and a late refusal stops the calls" {
+    let message: fn(str, str) -> str = { kind, field => "{\"type\":\"message\",\"content\":[{\"type\":\"$kind\",\"$field\":\"secret\"}]}" }
+    let failed = "{\"type\":\"response.done\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"broken\"},\"output\":[${message("output_text", "text")}]}}"
+    for last in [failed.clone(), failed.replace("\"error\":{\"message\":\"broken\"},", "")] {
+        let answer = replay(.Responses, [last.clone()])
+        assert answer.stop == Stop.Error && answer.text.is_empty()
+    }
+    let items = [
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\"}}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"bash\",\"arguments\":\"{}\"}}",
+    ]
+    let last: fn(str) -> str = { output => "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[$output]}}" }
+    assert replay(.Responses, [items[0].clone(), items[1].clone(), items[1].clone(), last("").clone()]).calls.len() == 1
+    let changed = items[1].replace("{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":", "").replace("\"{}\"}}", "\"{\\\"a\\\":1}\"}")
+    let calls = replay(.Responses, [items[0].clone(), items[1].clone(), last(changed).clone()]).calls
+    assert calls.len() == 1 && calls[0].input == "{\"a\":1}"
+    let refusal = message("refusal", "refusal")
+    let refused = replay(.Responses, [items[0].clone(), items[1].clone(), last(refusal).clone()])
+    assert refused.stop == Stop.Error && refused.calls.is_empty()
 }

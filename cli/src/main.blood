@@ -3,11 +3,11 @@ namespace nix_store_shopper
 priv const HELP: str = """
 shopper  |  Linux coding lab
   /system    /cluster    /network    /inference    /budget
-  /inspect UNIT.service    /show    /help    /quit
+  /inspect UNIT.service    /show    /forget    /help    /quit
 CLI: panes [offline|local]
      providers | skills | inspect UNIT.service | budget | system | cluster | inference | network
      chat MODEL [--plain] [--edit] [--memory] [--fly] [--nix] [--skill NAME] [FILE ...]
-     chat MODEL --shell | --blood | --nix-rlm [--check COMMAND] [--host] [--plain]
+     chat MODEL --shell [--plain] | --blood | --nix-rlm [--check COMMAND] [--host]
      chat MODEL ... [--effort low|medium|high|xhigh|max]
      MODEL: local | offline | PROVIDER/MODEL, for example anthropic/claude-haiku-5-5
      demo UNIT.service [--memory] | ask UNIT.service MODEL [--memory]

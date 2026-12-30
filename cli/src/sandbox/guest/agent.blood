@@ -4,6 +4,7 @@ priv const SECOND: u64 = 1_000_000_000
 priv const WORK: str = "/state/work"
 priv const ANSWERS: str = "/run/ask"
 priv const CHECK_LOG: str = "/state/check.log"
+priv const CHECK_REST: str = "The guest of the check is gone. Run its command in /work to see everything"
 priv const ASK_LIMIT: u64 = 1048576
 priv const PATCH_LIMIT: u64 = 8388608
 priv const OUTPUTS: u64 = 32
@@ -28,7 +29,8 @@ priv fn excerpt(head: str, tail: str, total: u64, source: str) -> str {
     "$first[$omitted of $total bytes omitted. $source]$last"
 }
 
-priv fn read_output(path: str, limit: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+/// `rest` tells how to see the whole output. Empty means that the file stays.
+priv fn read_output(path: str, limit: u64, rest: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     let stat = std.sys.Fs.stat_fd(fd)?
@@ -42,7 +44,7 @@ priv fn read_output(path: str, limit: u64) -> str needs { std.sys.Fs } fails { s
     let tail = std.bytes.Bytes.new()
     let _ = std.sys.Fs.read_at(fd, 0, half, mut head)?
     let _ = std.sys.Fs.read_at(fd, stat.len - half, half, mut tail)?
-    let source = if stat.len > OUTPUT_LIMIT { "First 8 MiB: $path" } else { "Full output: $path" }
+    let source = if !rest.is_empty() { rest.clone() } else if stat.len > OUTPUT_LIMIT { "First 8 MiB: $path" } else { "Full output: $path" }
     excerpt(head.into_str_lossy(), tail.into_str_lossy(), stat.len, source)
 }
 
@@ -139,7 +141,7 @@ priv fn verify_tree(tree: str, order: Order) -> Report needs { std.sys.Process, 
     std.sys.timeout(mut cmd, order.seconds * SECOND)
     let start = std.sys.Clock.now()
     let result = std.sys.Process.run_status(cmd)?
-    let output = read_output(CHECK_LOG, order.limit)?
+    let output = read_output(CHECK_LOG, order.limit, CHECK_REST)?
     let status = match result.status { .Code { code } => code.to_u64(), .Signal { number } => 128 + number.to_u64(), .Unknown => 255 }
     let code = if result.timed_out { 124 } else { status }
     Report { kind: "done", code, interrupted: result.timed_out, tree: tree.clone(), text: "$output\n[check exit $code · ${since(start)}]" }
@@ -223,7 +225,7 @@ priv fn execute(mut shell: std.sys.IoChild, mut pending: std.bytes.Bytes, number
             .Expired => (124, true, " · timed out, shell restarted. Use a larger limit or run it in the background")
             .Closed => (255, true, " · shell was replaced and restarted")
         }
-        let output = read_output(path, order.limit) ?? ""
+        let output = read_output(path, order.limit, "") ?? ""
         let gap = if output.is_empty() || output.ends_with("\n") { "" } else { "\n" }
         reply(Report { kind: "done", code, interrupted, text: "$output$gap[exit $code · ${since(start)}$note]" })?
         return note.is_empty()

@@ -55,7 +55,7 @@ test "a refused request leaves the text and the guest as they were" {
         defer stop_machine(move m)
         assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":1}")?.code == 1
         let _ = shell(mut m, "cd /tmp; printf 'text ä' > '-n'; echo later > value; chmod 000 value; ln -s /dev/zero endless; mkfifo pipe; head -c 70M /dev/zero > large; printf '\\377ABCDE\\n' > latin")?
-        assert rlm_call(mut m, "load", "/tmp/-n")?.text.starts_with("Loaded 7 bytes in 0 lines.")
+        assert rlm_call(mut m, "load", "/tmp/-n")?.text.starts_with("Loaded 7 bytes in 1 lines.")
         for path in ["/tmp/absent", "/tmp/value", "/tmp", "/tmp/endless", "/tmp/large", "-"] {
             let refused = rlm_call(mut m, "load", path)?
             assert refused.code == 1 && !refused.interrupted && refused.text.len() > 20
@@ -75,7 +75,7 @@ test "a refused request leaves the text and the guest as they were" {
         assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":7}")?.text.starts_with("text ä\n[exit 0")
         assert rlm_call(mut m, "load", "/tmp/latin")?.text.starts_with("Loaded 7 bytes in 1 lines. The file is no UTF-8")
         assert rlm_call(mut m, "slice", "{\"start\":5,\"end\":6}")?.text.starts_with("E\n[exit 0")
-        assert shell(mut m, "printf data > /work/-")?.code == 0 && rlm_call(mut m, "load", "-")?.text.starts_with("Loaded 4 bytes in 0 lines.")
+        assert shell(mut m, "printf data > /work/-")?.code == 0 && rlm_call(mut m, "load", "-")?.text.starts_with("Loaded 4 bytes in 1 lines.")
     }
 }
 

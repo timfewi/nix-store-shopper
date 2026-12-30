@@ -80,7 +80,7 @@ priv fn messages_event(mut draft: Draft, root: std.json.DocNode) -> str {
         return text_at(root, ["content_block", "text"])
     } else if kind == "content_block_delta" {
         let .Some(at) = block_at(mut draft, root) else { return "" }
-        if !raw_at(root, ["delta"]).starts_with("{") { draft.partial = true }
+        if !raw_at(root, ["delta"]).starts_with("{") || (draft.pieces[at].closed && draft.pieces[at].kind == "tool_use") { draft.partial = true }
         let shown = text_at(root, ["delta", "text"])
         draft.pieces[at].text.push(shown)
         draft.pieces[at].text.push(text_at(root, ["delta", "thinking"]))
@@ -208,4 +208,15 @@ test "a refusal, a full response and a provider error end a turn differently" {
     assert ended("end_turn").stop == Stop.Done && ended("end_turn").raw.is_empty()
     let failed = replay(.Messages, ["{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}"])
     assert failed.stop == Stop.Error && failed.error == "overloaded_error: busy"
+}
+
+test "a part after the end of its call breaks the call" {
+    let start = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"bash\",\"input\":{\"command\":\"echo first\"}}}"
+    let stop = "{\"type\":\"content_block_stop\",\"index\":0}"
+    let late = "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo second\\\"}\"}}"
+    let reason = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}"
+    let end = "{\"type\":\"message_stop\"}"
+    assert replay(.Messages, [start.clone(), stop.clone(), reason.clone(), end.clone()]).calls.len() == 1
+    let answer = replay(.Messages, [start, stop, late, reason, end])
+    assert answer.stop == Stop.Error && answer.calls.is_empty()
 }

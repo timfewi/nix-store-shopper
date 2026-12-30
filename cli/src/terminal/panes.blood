@@ -1,6 +1,6 @@
 namespace nix_store_shopper
 
-priv fn panes(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn panes(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { std.sys.IoError } {
     let model = if args.len() > 1 { args[1].clone() } else { "offline" }
     if args.len() > 2 || (model != "offline" && model != "local") {
         std.sys.Stdio.eprintln("Usage: shopper panes [offline|local]")
@@ -31,9 +31,15 @@ priv fn panes(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys
         ";", "select-pane", "-T", "Linux",
         ";", "select-pane", "-L",
     ]
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer std.sys.Signals.close(move watcher) ?? ()
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
     })?
+    // Without its client the server ends both chats, because no session stays unattached.
+    while (try child.try_wait()) is .Ok(.None) {
+        if (std.sys.Signals.wait(watcher, .Some(100_000_000)) ?? .None).is_some() { std.sys.Process.kill(child.pid().to_u64(), 15) ?? () }
+    }
     if child.wait()? is .Code { code } { return code }
     1
 }

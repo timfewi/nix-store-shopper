@@ -187,6 +187,8 @@ priv fn seed_project(directory: str, session: str) -> (str, u64) needs { Cleanup
     let top = git_bytes(directory, ["rev-parse", "--show-toplevel"], scratch) ?? fail Trouble { text: absent }
     let name = std.text.from_utf8(top) ?? fail Trouble { text: "The shell supports only UTF-8 file names" }
     let root = std.sys.Fs.resolve(std.text.strip_suffix(name, "\n") ?? name)?
+    // The guest numbers its objects with SHA-1, and a binary patch names them in full.
+    if git_bytes(root, ["rev-parse", "--show-object-format"], scratch)? != std.bytes.of_str("sha1\n") { fail Trouble { text: "The shell supports only Git checkouts with SHA-1 objects" } }
     for file in tracked_files(root, scratch)? { seed_file(root, file, "$session/seed/$file")? }
     let untracked = count_untracked(root, scratch)?
     std.sys.Fs.remove(scratch)?

@@ -71,6 +71,7 @@ priv fn parse_options(args: Vec<str>) -> Options fails { Trouble } {
     if !guest && !o.check.is_empty() { refuse("Use --shell, --blood or --nix-rlm with --check COMMAND")? }
     if !guest && o.host { refuse("Use --host with a guest mode. Other sessions always run on the host")? }
     if o.plain && guest && o.mode != Mode.Shell { refuse("Use --plain with --shell")? }
+    if o.plain && o.host { refuse("Use --host without --plain. A plain session has no service snapshots")? }
     o
 }
 
@@ -79,7 +80,7 @@ test "options select one mode and keep host access out of the guest" {
     assert o == Options { model: "claude-haiku-5-5", mode: .Shell, check: "just check", effort: "low", skills: ["blood", "rlm"], memory: true, files: ["a.nix"] }
     let refused: Vec<Vec<str>> = [
         [], ["m", "--shell", "--blood"], ["m", "--shell", "--shell"], ["m", "--shell", "--edit", "a"], ["m", "--shell", "--fly"], ["m", "--blood", "--edit", "a"], ["m", "--blood", "--fly"], ["m", "--nix-rlm", "--edit", "a"], ["m", "--nix-rlm", "--fly"], ["m", "--check", "x"],
-        ["m", "--shell", "--check"], ["m", "--shell", "--check", "--plain"], ["m", "--host"], ["m", "--blood", "--plain"], ["m", "--effort", "huge"], ["m", "--effort"], ["m", "--yolo"],
+        ["m", "--shell", "--check"], ["m", "--shell", "--check", "--plain"], ["m", "--shell", "--host", "--plain"], ["m", "--host"], ["m", "--blood", "--plain"], ["m", "--effort", "huge"], ["m", "--effort"], ["m", "--yolo"],
     ]
     for args in refused { assert (try parse_options(args)) is .Err(_) }
 }
