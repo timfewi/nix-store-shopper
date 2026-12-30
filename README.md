@@ -121,7 +121,7 @@ Bash. It keeps one text of up to 64 MiB outside the conversation.
 | Tool      | Purpose                                                                     |
 | --------- | --------------------------------------------------------------------------- |
 | `load`    | Make a file the text of the kernel, for example `/work/app.log` or `/out/3` |
-| `execute` | Compile a cell and run it over the text. The result is one number           |
+| `execute` | Compile a cell and run it over the text. It returns a number or an excerpt  |
 | `slice`   | Show up to 4096 bytes                                                       |
 | `ask`     | Put up to 4096 bytes and a question to a fresh model context                |
 
@@ -129,13 +129,17 @@ Bash. It keeps one text of up to 64 MiB outside the conversation.
 pub fn main(ctx: [u8]) -> u64 { ctx.count_byte('\n') }
 ```
 
+```blood
+pub fn main(ctx: [u8]) -> [u8] { ctx[0..ctx.find_byte(0, ctx.len(), '\n')] }
+```
+
 [jit-blood](https://github.com/timfewi/jit-blood) compiles a cell within
 milliseconds. It knows numbers and byte slices and neither lists, files nor
 output, so commands and edits go through Bash. Positions are byte offsets in the
 file, also when it is no UTF-8. `load` then shows `?` for every byte outside
-ASCII. The kernel limits the work of a cell. One that reads each byte once covers
-about 10 MB, a more thorough one 1 or 2 MB. A new shell keeps the text and a
-rollback discards it.
+ASCII. An excerpt holds at most 64 KiB. The work of a cell is limited. Splitting
+64 MiB into words takes about a fifth of the limit, and an endless cell stops
+without losing the text. A new shell keeps the text and a rollback discards it.
 
 The revision of the kernel is pinned in `flake.lock`. Use
 `nix flake update rlm-blood` to move to its latest version.

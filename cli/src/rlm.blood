@@ -31,10 +31,10 @@ priv fn failure(code: u64, text: str) -> Report { Report { kind: "done", code, t
 
 priv fn lost(code: u64, text: str) -> Report { Report { interrupted: true, ..failure(code, "$text The kernel was restarted without a text. Load it again.") } }
 
-/// The work of a cell is limited, so one that reads each byte several times covers a few megabytes.
+/// The work of a cell is limited, so that an endless one stops while the text is kept.
 priv fn trouble(kind: str, message: str) -> str {
     if message != "fuel_exhausted" { return "$kind: $message" }
-    "$kind: $message. The cell never ends or does too much work at once. Cover a part of the text, for example ctx[0..1000000], and add the results up."
+    "$kind: $message. The cell never ends or does too much work. Check that every loop moves on, or cover a part of the text."
 }
 
 /// Pass one line to the kernel. While its pipe is full, read what it says, so neither side waits for the other forever.
@@ -84,7 +84,7 @@ priv fn converse_rlm(mut rlm: Rlm, request: str, deadline: u64) -> Report needs 
     }
 }
 
-/// Put a slice of the text to a fresh model. The kernel forwards only 64 questions in its life, so the guest asks itself.
+/// Put a slice of the text to a fresh model. The guest asks the host itself, like `ask` in the shell.
 priv fn ask_slice(mut rlm: Rlm, request: str, deadline: u64) -> Report needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let doc = std.json.Doc.parse(request) ?? return failure(1, "The question is no JSON object.")
     let slice = converse_rlm(mut rlm, text_at(doc.root(), ["slice"]), deadline)?

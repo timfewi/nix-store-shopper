@@ -114,14 +114,14 @@ namely budgets, deadlines and the accepted snapshot.
 `--blood` adds the kernel of [rlm.blood](https://github.com/timfewi/rlm.blood).
 The guest agent starts its kernel `rlm-blood` with the first request, as the
 unprivileged user of the shell, and speaks its JSON lines. The kernel holds one
-text and compiles each cell with a JIT, so a cell takes milliseconds but returns
-a single number and can neither run commands nor edit files. Bash does that. For
-a sub-query the agent takes the slice from the kernel and asks the host itself,
-like an `ask` in the shell and with the same budget. It does not use the
-`host_request` of the kernel, which forwards only 64 questions in its life.
-A cell cannot run forever because the kernel limits its work. If a request still
-exceeds its time limit or the kernel ends, the next request starts a new one
-without a text.
+text and compiles each cell with a JIT, so a cell takes milliseconds. It returns
+a number or a part of the text and can neither run commands nor edit files. Bash
+does that. For a sub-query the agent takes the slice from the kernel and asks the
+host itself, like an `ask` in the shell and with the same budget. The host sends
+a work limit with every cell. It is far below the default of the kernel, so that
+even slow endless cells stop before the time limit of the request. If a request still
+exceeds that time or the kernel ends, the next request starts a new one without
+a text.
 
 `--nix-rlm` offers a single `nix` tool instead. A Nix cell is evaluated like `let` with its
 bindings and an optional body, and the names are added to the scope of a

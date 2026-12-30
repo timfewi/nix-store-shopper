@@ -13,7 +13,7 @@ priv const SHELL_GUIDE: str = r##"You work in an offline virtual machine with a 
 
 priv const BLOOD_GUIDE: str = r##"You work in an offline virtual machine with a persistent bash shell and an RLM kernel that keeps one text outside this conversation.
 Use bash for commands and edits. For a long text write it to a file, `load` it and work on it with `execute`, `slice` and `ask`. All positions are byte offsets.
-A cell is Blood code that sees the text as bytes and returns one number, a count or an offset. It runs in milliseconds. Example that counts lines such as `GET size=1200` above 1000:
+A cell is Blood code that sees the text as bytes and returns a number, such as a count or an offset, or with `-> [u8]` a part of the text such as `ctx[a..b]`. It runs in milliseconds. Example that counts lines such as `GET size=1200` above 1000:
 fn number(s: [u8]) -> u64 {
     let n: u64 = 0
     for c in s { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() } else { return n } }

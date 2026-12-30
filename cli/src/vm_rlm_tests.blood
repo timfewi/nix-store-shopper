@@ -11,6 +11,22 @@ priv fn count_cell(word: str) -> str {
     object([("code", quote("fn has(line: [u8], word: [u8]) -> bool { line.find(0, line.len(), word) < line.len() }\npub fn main(ctx: [u8]) -> u64 {\n    let count: u64 = 0\n    let at: u64 = 0\n    while at < ctx.len() {\n        let line = ctx[at..ctx.next_line(mut at)]\n        if has(line, \"$word\") { count += 1 }\n    }\n    count\n}"))])
 }
 
+/// Look at every byte of the text several times.
+priv const WORDS: str = r##"fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' }
+pub fn main(ctx: [u8]) -> u64 {
+    let words: u64 = 0
+    let at: u64 = 0
+    while at < ctx.len() {
+        let line = ctx[at..ctx.next_line(mut at)]
+        let inside = false
+        for c in line {
+            if !blank(c) && !inside { words += 1 }
+            inside = !blank(c)
+        }
+    }
+    words
+}"##
+
 @tag("vm") @timeout(ms: 240000)
 test "a loaded text answers cells, slices and sub-queries" {
     provide { std.sys.Host, std.sys.FsSys, Posix } {
@@ -20,6 +36,7 @@ test "a loaded text answers cells, slices and sub-queries" {
         assert rlm_call(mut m, "load", "log")?.text.starts_with("Loaded 33 bytes in 4 lines.\n[exit 0 · ")
         assert rlm_call(mut m, "execute", count_cell("error"))?.text.starts_with("2\n[exit 0 · ")
         assert rlm_call(mut m, "slice", "{\"start\":3,\"end\":14}")?.text.starts_with("error: disk\n[exit 0")
+        assert rlm_call(mut m, "execute", "{\"code\":\"pub fn main(ctx: [u8]) -> [u8] { ctx[28..ctx.len()] }\"}")?.text.starts_with("nät\n[exit 0")
         let asked = rlm_call(mut m, "ask", "{\"question\":\"What broke?\",\"start\":3,\"end\":14}")?
         assert asked.text.starts_with("answer 1\n[exit 0") && asked.asks == 15 && m.prompts == ["What broke?\n\nerror: disk"]
 
@@ -44,7 +61,7 @@ test "a refused request leaves the text and the guest as they were" {
             assert refused.code == 1 && !refused.interrupted && refused.text.len() > 20
         }
         assert send(mut m, "load", "/tmp/pipe", 1)?.code == 124 && shell(mut m, "pgrep head")?.code == 1
-        for (code, reason) in [("fn main(", "SourceError: "), ("pub fn main(ctx: [u8]) -> u64 { ctx[99].to_u64() }", "Trap: "), ("pub fn main() -> u64 { while true {}; 0 }", "Cover a part of the text"), ("pub fn main(ctx: [u8]) -> [u8] { ctx }", "main must return u64")] {
+        for (code, reason) in [("fn main(", "SourceError: "), ("pub fn main(ctx: [u8]) -> u64 { ctx[99].to_u64() }", "Trap: "), ("pub fn main() -> u64 { while true {}; 0 }", "Check that every loop moves on"), ("pub fn main() -> bool { true }", "main must return u64 or [u8]"), ("pub fn main(ctx: [u8]) -> [u8] { ctx[0..6] }", "not valid UTF-8")] {
             let refused = rlm_call(mut m, "execute", object([("code", quote(code))]))?
             assert refused.code == 1 && refused.text.contains(reason)
         }
@@ -73,6 +90,10 @@ test "the kernel keeps its text over a new shell and starts again after a time l
         assert send(mut m, "bash", "sleep 30", 1)?.code == 124
         assert rlm_call(mut m, "execute", "{\"code\":\"pub fn main(ctx: [u8]) -> u64 { ctx.len() }\"}")?.text.starts_with("67108864\n")
         assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":4}")?.text.starts_with("1\n2\n[exit 0")
+        let words = shell(mut m, "wc -w < /tmp/large")?.text.split("\n")[0].clone()
+        assert rlm_call(mut m, "execute", object([("code", quote(WORDS))]))?.text.starts_with("$words\n[exit 0")
+        let long = rlm_call(mut m, "execute", "{\"code\":\"pub fn main(ctx: [u8]) -> [u8] { ctx[0..65537] }\"}")?
+        assert long.code == 1 && !long.interrupted && long.text.contains("exceeds 64 KiB")
 
         while rlm_call(mut m, "ask", "{\"question\":\"More?\",\"start\":0,\"end\":2}")?.code == 0 {}
         let refused = rlm_call(mut m, "ask", "{\"question\":\"More?\",\"start\":0,\"end\":2}")?
@@ -105,26 +126,16 @@ test "the examples of the rlm-blood skill give the results that it names" {
         let _ = shell(mut m, "printf '✓\\nERR disk\\nok\\n' > app.log")?
         assert rlm_call(mut m, "load", "/work/app.log")?.text.starts_with("Loaded 16 bytes in 3 lines.")
         let parts = guide.split("```blood\n")
-        assert parts.len() == 5
-        let results: Vec<(u64, str)> = [(1, "4"), (2, "12"), (3, "1")]
+        assert parts.len() == 4
+        let results: Vec<(u64, str)> = [(1, "ERR disk"), (2, "4"), (3, "1")]
         for (at, result) in results {
             let cell = parts[at].split("\n```")[0].clone()
             assert rlm_call(mut m, "execute", object([("code", quote(cell))]))?.text.starts_with("$result\n[exit 0")
         }
-        let second = parts[4].split("\n```")[0].clone()
-        for (last, result) in [("3", "1"), ("4", "0")] {
-            let cell = second.replace("999999", last)
-            assert rlm_call(mut m, "execute", object([("code", quote(cell))]))?.text.starts_with("$result\n[exit 0")
-        }
-        let _ = shell(mut m, "printf 'aaa\\nERR x\\n' > short")?
-        assert rlm_call(mut m, "load", "short")?.code == 0
-        for cell in [parts[3].split("\n```")[0].clone(), second.replace("999999", "3")] {
-            assert rlm_call(mut m, "execute", object([("code", quote(cell))]))?.text.starts_with("0\n[exit 0")
-        }
-        let _ = shell(mut m, "{ yes '' | head -c 1000000; printf 'ERR disk\\n'; } > long")?
-        assert rlm_call(mut m, "load", "long")?.code == 0
-        assert rlm_call(mut m, "execute", object([("code", quote(second))]))?.text.starts_with("1\n[exit 0")
+        assert shell(mut m, "printf 'ERR disk' > app.log")?.code == 0
         let script = guide.split("```sh\n")[1].split("\n```")[0].clone()
-        assert shell(mut m, script)?.text.starts_with("load 16\nfind 4\nend 12\nquote ERR disk\nlines 3\n[exit 0")
+        assert shell(mut m, script)?.text.starts_with("load 8\nfind 0\nend 8\nquote ERR disk\nrest \nlines 0\n[exit 0")
+        let _ = shell(mut m, "printf '✓\\nERR disk\\nok\\n' > app.log")?
+        assert shell(mut m, script)?.text.starts_with("load 16\nfind 4\nend 12\nquote ERR disk\nrest ok\nlines 3\n[exit 0")
     }
 }

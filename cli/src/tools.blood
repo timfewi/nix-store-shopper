@@ -27,7 +27,7 @@ priv fn guest_tools(options: Options) -> Vec<Tool> {
         tools.push(tool("nix", .Guest, NIX_SCHEMA, "Evaluate one cell in the persistent Nix REPL. A cell holds bindings, then an optional expression whose value is shown. Names stay available."))
     } else if options.mode == Mode.Blood {
         tools.push(tool("load", .Guest, LOAD_SCHEMA, "Make a file the text of the RLM kernel, up to 64 MiB. It replaces the previous text and does not enter this conversation. Returns its size."))
-        tools.push(tool("execute", .Guest, EXECUTE_SCHEMA, "Compile a Blood cell and run it over the loaded text at once. `main` takes the text and returns one number."))
+        tools.push(tool("execute", .Guest, EXECUTE_SCHEMA, "Compile a Blood cell and run it over the loaded text at once. `main` takes the text and returns a number or a part of the text."))
         tools.push(tool("slice", .Guest, SLICE_SCHEMA, "Show up to 4096 bytes of the loaded text."))
         tools.push(tool("ask", .Guest, ASK_SCHEMA, "Ask a fresh model without tools about up to 4096 bytes of the loaded text. Costs one sub-query."))
     }
@@ -89,11 +89,15 @@ priv fn offset_argument(doc: std.json.Doc, name: str) -> str fails { Trouble } {
     "${node.as_u64() ?? fail Trouble { text: "The argument $name must be a byte offset" }}"
 }
 
+/// The work that a cell may do. A thorough pass over 64 MiB takes a fifth of it. An endless cell should use
+/// it up before the time limit of a request ends, which would cost the loaded text.
+priv const CELL_FUEL: u64 = 1_000_000_000
+
 /// The request that the RLM kernel gets for a tool call. A question comes with the request for its slice.
 priv fn rlm_request(name: str, input: str) -> str fails { Trouble } {
     if name == "execute" {
         let code = text_argument(open_arguments(input, ["code"])?, "code", false)?
-        return object([("type", quote("execute")), ("id", quote(name)), ("code", quote(code))])
+        return object([("type", quote("execute")), ("id", quote(name)), ("code", quote(code)), ("fuel", "$CELL_FUEL")])
     }
     let doc = open_arguments(input, if name == "ask" { ["question", "start", "end"] } else { ["start", "end"] })?
     let slice = object([("type", quote("slice")), ("id", quote("slice")), ("start", offset_argument(doc, "start")?), ("end", offset_argument(doc, "end")?)])
@@ -224,7 +228,8 @@ test "a tool call becomes one request of the RLM kernel" {
     let slice = rlm_request("slice", "{\"start\":2,\"end\":9}")?
     assert text_at(request.root(), ["question"]) == "Why?" && text_at(request.root(), ["slice"]) == slice
     assert slice == object([("type", quote("slice")), ("id", quote("slice")), ("start", "2"), ("end", "9")])
-    assert text_at(std.json.Doc.parse(rlm_request("execute", "{\"code\":\"fn main() {}\"}")?)?.root(), ["code"]) == "fn main() {}"
+    let cell = rlm_request("execute", "{\"code\":\"fn main() {}\"}")?
+    assert text_at(std.json.Doc.parse(cell)?.root(), ["code"]) == "fn main() {}" && cell.contains("\"fuel\":$CELL_FUEL")
     for (name, input) in [("slice", "{\"start\":0}"), ("slice", "{\"start\":-1,\"end\":4}"), ("ask", "{\"start\":0,\"end\":4}"), ("execute", "{\"code\":\"\"}"), ("slice", "{\"start\":0,\"end\":4,\"question\":\"x\"}")] {
         assert (try rlm_request(name, input)) is .Err(_)
     }
