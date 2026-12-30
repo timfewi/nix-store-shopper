@@ -10,7 +10,7 @@ a model that skipped the work.
 | Directory | Responsibility |
 | --- | --- |
 | `cli/src/` | Blood entry point, terminal and pipe input, resource estimates, local diagnostics and child process protocol |
-| `bridge/` | Pi session, prompt, turn limits, tool events and per-turn measurements |
+| `bridge/` | Pi session, turn limits, tool events and per-turn measurements. `prompt.mjs` holds the instructions for the model. |
 | `bridge/providers/` | Scripted, local and hosted inference, including process lifetime for llama.cpp |
 | `bridge/tools/` | Selected-file permissions, service evidence, project memory, Rust MCP lock inspection and Fly.io queries |
 | `guest/` | Init, Bash loop, `ask`, Nix cells and Blood cells inside the guest |

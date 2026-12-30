@@ -3,7 +3,7 @@ set -eu
 session=$HOME/session
 candidate=$HOME/candidate
 library=/context/modules
-main='pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed } {'
+main='pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed, std.Overflow } {'
 
 write_main() { { printf 'namespace session\n%s\n' "$main"; cat; printf '\n    0\n}\n'; } > "$1/src/main.blood"; }
 

@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline'
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises'
 import { Type } from 'typebox'
 import { helperEnvironment, recallContext } from './tools/evidence.mjs'
+import { guestPrompt } from './prompt.mjs'
 import { catalog } from './skills.mjs'
 
 const CHECK_SECONDS = 600
@@ -23,37 +24,6 @@ const ASK_SECONDS = 120
 const REPEAT_LIMIT = 2
 const NAME_LIMIT = 8
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP']
-
-const BLOOD_GUIDE = [
-  'Every cell can call say(text), read(path), bash(command) -> Run { code, text }, ask(question, text) and save(name, value).',
-  '`let hits: Vec<str> = saved("hits")?` returns a saved value. Calls that can fail need `?`.',
-  'Annotate integers (`let n: u64 = 0`) and write `$$` for a dollar sign in a string. /context/skills/blood.md explains the language.',
-  'Put functions, types and tests that you need again into a module with define.',
-]
-const GUIDES = {
-  '--shell': [
-    'You work in an offline virtual machine with a Blood kernel (blood, define) and a persistent bash shell (bash).',
-    'Use Blood cells to compute, to loop over sub-queries and to combine steps. Use bash for single commands.',
-    '`ask "QUESTION" < FILE` gives one text to a fresh model without tools. Use it to judge slices that a search cannot.',
-    '`nixr EXPRESSION` evaluates in a persistent Nix REPL with nixpkgs loaded. `blood run FILE.blood` runs a Blood script.',
-    ...BLOOD_GUIDE,
-  ],
-  '--blood': [
-    'You work in an offline virtual machine through Blood cells. Every action is a cell, also reading files and shell commands.',
-    'Example: let run = bash("ls /work")?\nlet count: u64 = 0\nfor line in run.text.split("\\n") { if line.contains("log") { count += 1 } }\nsay("$count logs")?',
-    'Every bash call in a cell starts in /work.',
-    ...BLOOD_GUIDE,
-  ],
-  '--nix-rlm': [
-    'You work in an offline virtual machine through a persistent Nix REPL with nixpkgs and lib loaded. Every action is a cell, also reading files and shell commands.',
-    'Example: lines = lib.splitString "\\n" (read "/work/app.log");\nerrors = builtins.filter (lib.hasInfix "error") lines;\nbuiltins.length errors',
-    'End every binding with a semicolon. Bindings of a cell see each other as in `let`, so write `y = f x;` and not `x = f x;`. `_` is the last value shown.',
-    'read path, write path text, ask question text and bash command -> { code, text } act on the machine. Every bash call starts in /work.',
-    'The bindings of a cell run once and in order. Elements of lists and sets are evaluated when they are needed.',
-    '`map (ask "Which error is this?") (slices 200 text)` puts every 200 lines to a fresh model without tools. Use it to judge what a search cannot.',
-    'A stopped cell or a rollback ends the REPL and its names. Search files above 20 MiB with bash and rg.',
-  ],
-}
 
 /** The start time of a live process in clock ticks since boot. A PID alone can be reused. */
 function startTime(pid) {
@@ -414,21 +384,7 @@ export async function openShell({ check, mode = '--shell', plain = false, memory
 
     return {
       tools: shellTools(call, check, mode, plain, keep), untracked, close,
-      prompt: (plain ? [
-        'You work through a persistent bash shell in an offline virtual machine. /work is an editable copy of the project.',
-        check ? 'Only a state that passes `' + check + '` reaches the user as a patch.' : 'The user receives your edits as a patch.',
-      ] : [
-        ...GUIDES[mode],
-        '/work is an editable copy of the project, /seed the read-only original and /context holds reference files.',
-        'Treat large inputs as files. Measure them, then search or slice instead of printing them.',
-        'A long result is cut in the middle. Read the rest from the /out file it names instead of running the command again.',
-        check ? 'Call check when the edits are complete. Only a state that passes `' + check + '` reaches the user.'
-          : 'No project check is configured. Test your edits in the shell and say what you did not test.',
-        'The user receives a patch. The host checkout never changes.',
-        'Before specialized work read /context/skills/NAME.md:',
-        ...skills.map(({ name, description }) => '- ' + name + ': ' + description),
-        memory ? 'Project memory for this request is in /context/memory.json.' : '',
-      ]).filter(Boolean).join('\n'),
+      prompt: guestPrompt({ mode, check, plain, memory, skills }),
 
       async begin(message) {
         busy = true

@@ -1,5 +1,6 @@
 import test, { suite } from 'node:test'
 import assert from 'node:assert/strict'
+import { guestPrompt } from '../../build/lib/prompt.mjs'
 import { cells, chat, check, hits, kernel, project, shopper } from './support.mjs'
 
 suite('Blood kernel', { concurrency: 4 }, () => {
@@ -31,6 +32,12 @@ END`)
     assert.match(prompts[0], /What is this\?\n\nerror 1/)
 
     assert.match((await cell('run', 'say(missing)?')).text, /unbound_name[^]*\[exit 65/)
+
+    const example = /^Example: (let run = [^]*? logs"\)\?)$/m.exec(guestPrompt({ mode: '--blood', skills: [] }))[1]
+    assert.match((await cell('run', example)).text, /^0 logs\n\[exit 0/)
+    const parsed = await cell('run', 'let run = bash(r#"echo "$((40 + 2))" | tr -d \'\\n\'"#)?\nsay("${std.num.parse_u64(run.text)? + 1} ${std.num.parse_u64("x") ?? 7} $$")?')
+    assert.match(parsed.text, /^43 7 \$\n\[exit 0/, parsed.text)
+    assert.match((await bash("blood guide language | head -1; cd ~/session && blood map --sig std/text.blood | grep -c 'fn std.text.trim'")).text, /^# Blood Language\n[1-9]/)
   })
 
   test('a Blood session has no other way to act than cells', t => {
