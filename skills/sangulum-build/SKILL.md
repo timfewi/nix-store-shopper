@@ -38,7 +38,7 @@ Check the project directory before proposing a new manifest.
   target from one reached through `needs`.
 - `plan` orders actions without running them. Inspect the entry, input set,
   output path and tests. An empty impact result can indicate an undeclared
-  input. Shopper builds the JS bridge and guest separately with Nix.
+  input. Shopper builds the guest separately with Nix.
 
 ## Edit the manifest
 
@@ -85,5 +85,5 @@ target worker {
 
 Read one JSON object from stdout and diagnostics from stderr. Exit 2 means
 usage error, 1 means failure. For Shopper also run `just check` from the
-root to cover the bridge. Check the executable path in `just --show sangulum`
+root to test the built program. Check the executable path in `just --show sangulum`
 before using a wrapper with a separately built checkout.

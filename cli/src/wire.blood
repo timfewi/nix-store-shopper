@@ -2,7 +2,7 @@ namespace nix_store_shopper
 
 priv const FRAME_LIMIT: u64 = 16777216
 
-/// A request from the bridge to the kernel or from the kernel to the guest.
+/// A request from the chat to the kernel or from the kernel to the guest.
 /// `code` is the exit status of an answered sub-query. The guest reads `text` from its
 /// inbox share. A frame to the guest therefore always fits into an empty pipe.
 @derive(std.Json)

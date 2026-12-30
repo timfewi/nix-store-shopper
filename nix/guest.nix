@@ -2,10 +2,11 @@
 let
   inherit (pkgs) lib;
   kernel = pkgs.linuxPackages.kernel;
+  cc = import ./blood-cc.nix { inherit pkgs; };
   tools = pkgs.buildEnv {
     name = "shopper-guest-tools";
     paths = [
-      blood
+      (import ./offline-blood.nix { inherit pkgs blood; })
     ]
     ++ (with pkgs; [
       bashInteractive
@@ -36,7 +37,7 @@ let
       tools
       pkgs.path
       cellCache
-      (lib.getLib pkgs.openssl)
+      cc
     ];
   };
   modules = pkgs.makeModulesClosure {
@@ -59,7 +60,7 @@ let
           pkgs.clang
           pkgs.util-linux
         ];
-        BLOOD_CC = "${pkgs.clang}/bin/clang";
+        BLOOD_CC = "${cc}";
         BLOOD_STD_STORE = "${blood}/libexec/blood/std-store";
         BLOOD_TOOLCHAIN_AUTO = 0;
         SHOPPER_CELL_CACHE = "";
@@ -100,7 +101,7 @@ let
       flake-registry =
     '';
     "/etc/environment" = ''
-      BLOOD_CC=${pkgs.clang}/bin/clang
+      BLOOD_CC=${cc}
       BLOOD_STD_STORE=${blood}/libexec/blood/std-store
       BLOOD_TOOLCHAIN_AUTO=0
       SHOPPER_CELL_CACHE=${cellCache}

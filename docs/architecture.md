@@ -9,15 +9,25 @@ a model that skipped the work.
 
 | Directory | Responsibility |
 | --- | --- |
-| `cli/src/` | Blood entry point, terminal and pipe input, resource estimates, local diagnostics and child process protocol |
-| `bridge/` | Pi session, turn limits, tool events and per-turn measurements. `prompt.mjs` holds the instructions for the model. |
-| `bridge/providers/` | Scripted, local and hosted inference, including process lifetime for llama.cpp |
-| `bridge/tools/` | Selected-file permissions, service evidence, project memory, Rust MCP lock inspection and Fly.io queries |
+| `cli/src/` | The whole program: chat, providers, tools, screen, host kernel, guest agent and local diagnostics |
+| `cli/openssl/` | C shim between the TLS provider in `cli/src/openssl/` and OpenSSL. Both come from Blood 0.0.26 under its [MIT license](../cli/openssl/LICENSE) and differ only in the namespace. They are copied because Blood compiles the C code of a fetched package only with headers outside of the Nix store. |
 | `guest/` | Init, Bash loop, `ask`, Nix cells and Blood cells inside the guest |
 | `nix/` | Reproducible package, development dependencies, NixOS module, shell guest and disposable NixOS guest |
 | `skills/` | Declarative catalog and per-task guidance. A skill changes the prompt only. |
-| `tests/` | Offline integration checks and the host smoke test. Blood unit tests live beside the functions they cover. |
 | `benchmarks/` | Real-model experiments with independently checked outcomes |
+
+Inside `cli/src/`:
+
+| Files | Responsibility |
+| --- | --- |
+| `main`, `options`, `chat`, `agent` | Commands, options, the services of a chat and the loop of one turn |
+| `dialog`, `messages`, `responses`, `completions` | One conversation and its form in the three APIs |
+| `providers`, `prices`, `transport`, `https`, `openssl/`, `model`, `local` | Who answers, the connection, retries and llama.cpp |
+| `prompts`, `skills`, `tools`, `files`, `evidence` | What the model knows and can do |
+| `screen`, `cells`, `paint`, `meter` | Output for people and scripts, and measurements |
+| `session`, `seed`, `kernel_client`, `cleanup` | The chat's side of a guest session |
+| `kernel`, `ledger`, `wire`, `guest` | The kernel process, its budget and the guest agent |
+| `*_tests` | Tests of whole parts. The tags `program` and `vm` mark those that start the built program and guests. |
 
 The repository root holds the entry points for Nix and Just. The model file is
 runtime data. The package and guest contain no weights, prompts from sessions
@@ -30,9 +40,9 @@ flowchart TD
     Input[Terminal or pipe] --> CLI[Blood CLI]
     CLI -->|Slash command| Probe[Local OS query]
     Probe --> Output[Terminal or stdout]
-    CLI -->|Prompt| Agent[Pi session]
+    CLI -->|Prompt| Agent[Agent loop]
     Agent --> Provider{Selected model}
-    Provider --> Local[Private llama.cpp socket]
+    Provider --> Local[Private llama.cpp server]
     Provider --> Script[Offline fixture]
     Provider --> Remote[Explicit cloud model]
     Local --> Decision{Model response}
@@ -45,12 +55,12 @@ flowchart TD
     Decision -->|Usage| Measures[MEASURE on stderr]
 ```
 
-1. **Start once.** Blood passes only the selected credentials and runtime
-   settings to the bridge. The first request contains a budget snapshot
-   or an empty string in plain mode. The bridge resolves named skills against the bundled catalog.
-   Pi registers tools from the explicit options and selected files. Local mode starts one model process for the chat.
-2. **Route by intent expressed in the command.** A slash command stays in
-   Blood. A normal prompt goes to the explicitly selected provider. No
+1. **Start once.** The chat reads one credential, the one of the selected provider. No
+   helper program receives it. The instructions contain a budget snapshot except
+   in plain mode. Named skills come from the bundled catalog.
+   Tools follow from the explicit options and selected files. Local mode starts one model process for the chat.
+2. **Route by intent expressed in the command.** A slash command stays
+   on the machine. A normal prompt goes to the explicitly selected provider. No
    automatic model switch can move local work to a paid provider.
 3. **Gather evidence.** The model chooses from registered tools. File
    operations recheck the selected path. Local reads return at most 60
@@ -60,11 +70,18 @@ flowchart TD
    model answers or hits its call limit. The limit is four for local chat,
    twelve for other chat providers and 32 with a guest shell. Tool errors are counted separately.
    A completed response can still be incorrect.
-5. **Present and measure.** Each JSON line from the bridge has `ok`, `text`
-   and `more`. Local text and tool names arrive incrementally. A final frame
-   ends the response. A failed turn exits nonzero. Treat partial output
-   as provisional. Blood closes stdin on exit so the bridge can stop the
-   model and remove the private socket.
+5. **Present and measure.** On a terminal the answer and each tool call
+   appear as they arrive. In a pipe the answer follows as a whole, except from a
+   local model. A failed turn ends a piped chat with a nonzero status. Treat partial output
+   as provisional. On exit the chat stops the local model and the kernel and
+   removes their private directories.
+
+A conversation is a list of finished JSON fragments in the form of the
+provider's API. A response goes back unchanged with the next request,
+including signed or encrypted reasoning, and nothing before it is ever
+rewritten. That keeps the prompt cache of the provider valid. A request
+is repeated up to three times after an overload or a lost connection, but
+never once the user has seen text of the answer.
 
 File checks assume a trusted, stable checkout. Local inference by itself
 provides no filesystem isolation. No model-operated shell or deployment
@@ -81,8 +98,8 @@ published experiments.
 
 ```mermaid
 flowchart LR
-    Model[Model] <--> Bridge[Pi bridge]
-    Bridge <-->|JSON lines| Kernel[Blood kernel on the host]
+    Model[Model] <--> Chat[Agent loop]
+    Chat <-->|JSON lines| Kernel[Blood kernel on the host]
     Kernel <-->|virtio serial| Agent[Blood agent in the guest]
     Agent <--> Bash[Persistent Bash]
     Bash -->|ask| Agent
@@ -99,10 +116,10 @@ A cell is the body of a `main` function in a Blood package that lives as long
 as the guest. Blood compiles it, so state between cells is explicit. Functions
 and types live in modules, values in typed JSON files. A new module is tested
 in a copy of the package and replaces the old one only after all tests passed.
-The bridge copies accepted modules to `/context/modules`. A new guest tests
+The chat copies accepted modules to `/context/modules`. A new guest tests
 them again before its first cell and loads all or none. The model controls
 its shell and could fake a result. A module is therefore offered to the user
-only after the tests passed in a fresh guest. If they fail there, the bridge
+only after the tests passed in a fresh guest. If they fail there, the chat
 puts the previous version back. The program never writes to the library.
 
 `--blood` removes the `bash` tool, so every action is a cell. `--nix-rlm`
@@ -138,8 +155,9 @@ limited to 16 MiB. The live shell reports its own completion. A command can
 fake that report, which has the same effect as starting a background job. It
 changes neither budgets nor the accepted snapshot. Patches are written to
 the state directory and never applied by the program. The kernel removes the
-session directory when the chat ends or the bridge dies. Only when both are
-killed at once does the directory stay behind, readable by its owner alone.
+session directory when the chat ends or is killed. What stays behind when both
+are killed at once is readable by its owner alone and goes with the next chat.
+On Linux the same holds for a local model whose chat was killed.
 
 Two assumptions remain. The checkout is trusted and stable while the seed is
 copied, as for the other file tools. The guest agent follows the protocol. A
@@ -182,9 +200,9 @@ with up to four steps and four sub-queries against every event and counts the
 enabled transitions. This is a bounded exhaustive check with a short case
 argument. It is not a machine-checked proof. The I/O code, Git, QEMU and the
 quality of the check command are outside the model. Each command has an
-absolute deadline. Only a budgeted `ask` extends it. The bridge limits that wait
-to 120 seconds. The kernel trusts the bridge as its parent process and stops
-when the bridge closes the channel.
+absolute deadline. Only a budgeted `ask` extends it. The chat limits that wait
+to 120 seconds. The kernel trusts the chat as its parent process and stops
+when the chat closes the channel.
 
 ## How to measure speed
 

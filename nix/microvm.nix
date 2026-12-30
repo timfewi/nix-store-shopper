@@ -17,7 +17,7 @@ let
     rev = "1e69be93f90631933f1b6cb823bc985c152d2575";
     narHash = "sha256-HMxPvn+E8xe2pPmMSAfY5wTMsLiTMo8adcwFCTZ0T9A=";
   };
-  shopper = import ./package.nix { withPi = true; };
+  shopper = import ./package.nix { };
   guest = import "${nixpkgs}/nixos" {
     configuration = { pkgs, lib, ... }: {
       imports = [ "${source}/nixos-modules/microvm" ];

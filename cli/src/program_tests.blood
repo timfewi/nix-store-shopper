@@ -1,0 +1,250 @@
+/// The built program without a guest: options, skills, the local model and the interrupt.
+namespace nix_store_shopper
+
+@tag("program") @timeout(ms: 60000)
+test "an offline chat reads the selected file and counts its turns" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let run = run_chat(bench, bench.program, ["offline", "--skill", "linux-engineer", "--skill", "nix-native", "--nix", "value"], "Read the file\nRepeat\n/quit\n", [])?
+        assert run.code == 0 && run.out.contains("linux-engineer, nix-native") && run.out.contains("[read] Offline turn 2")
+        assert count_of(run.err, "MEASURE ") == 2 && count_of(run.err, "\"modelCompleted\":true") == 2 && count_of(run.err, "\"toolFailures\":0") == 2
+        assert count_of(run.err, "\"tools\":[\"host/read\"]") == 2 && count_of(run.err, "\"estimatedUSD\":null") == 2
+        let wrong = run_chat(bench, bench.program, ["offline", "--host"], "", [])?
+        assert wrong.code == 1 && wrong.err.contains("with a guest mode")
+        let unknown = run_chat(bench, bench.program, ["offline", "--skill", "../outside"], "", [])?
+        assert unknown.code == 1 && unknown.err.contains("Unknown or missing skill")
+        let trials: Vec<(Vec<str>, str)> = [(["chat"], "chat MODEL"), (["panes"], "require a terminal"), (["panes", "remote"], "Usage"), (["panes", "offline", "--edit"], "Usage")]
+        for (args, reason) in trials {
+            let cmd = std.sys.command(bench.program)
+            cmd.args = args.clone()
+            cmd.env = .Some(bench_environment(bench.root, []))
+            cmd.stdout = .Null
+            cmd.stderr = .File { path: "${bench.root}/reason" }
+            assert std.sys.Process.run_status(cmd)?.status == .Code(2) && std.sys.Fs.read_text("${bench.root}/reason")?.contains(reason)
+        }
+        for unit in ["", "value"] {
+            let cmd = std.sys.command(bench.program)
+            cmd.args = ["ask", unit.clone(), "offline"]
+            cmd.env = .Some(bench_environment(bench.root, []))
+            cmd.stderr = .Null
+            assert std.sys.Process.run_status(cmd)?.status == .Code(1)
+        }
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "the installed catalog lists every enabled skill" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let cmd = std.sys.command(bench.program)
+        cmd.args = ["skills"]
+        let listed: Vec<str> = []
+        for line in std.sys.Process.run(cmd)?.stdout.trim().split("\n") { listed.push(line.split(" ")[0].clone()) }
+        let catalog = std.json.decode<Catalog>(std.sys.Fs.read_text("${std.path.parent(bench.program) ?? "/"}/lib/skills/catalog.json")?)?
+        assert !listed.is_empty() && listed == catalog.enabled
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "the local model gets a key, uses tools and is bounded" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let listener = model_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let program = stub_installation(bench, std.sys.Net.local_port(listener)?)?
+        let state = "${bench.root}/state/nix-store-shopper"
+        let extra: Vec<str> = ["SHOPPER_MODEL=${bench.project}/value", "ANTHROPIC_API_KEY=hidden"]
+        let args: Vec<str> = ["local", "--plain", "--skill", "blood", "value"]
+        let refused = planned_chat(bench, program, args, "read\n/quit\n", extra, listener, .Read, "")?
+        assert refused.code == 1 && refused.err.contains("status 401") && std.sys.Fs.list(state)?.is_empty()
+
+        let environment = "${bench.root}/installed/environment"
+        let given = std.sys.Fs.read_text(environment)?
+        let options = std.sys.Fs.read_text("${bench.root}/installed/arguments")?
+        assert !given.contains("ANTHROPIC") && word_after(given, "LLAMA_API_KEY=").len() == 32 && !options.contains(word_after(given, "LLAMA_API_KEY="))
+        assert options.contains("--host 127.0.0.1 ") && options.contains("--offline") && options.contains("--no-agent")
+
+        let answered = planned_chat(bench, program, args, "read\n/quit\n", extra, listener, .Read, environment)?
+        assert answered.code == 0 && answered.out.ends_with("[read] socket verified\n") && measured(answered.err).contains("\"modelCalls\":2")
+        let looped = planned_chat(bench, program, args, "read\n/quit\n", extra, listener, .Loop, environment)?
+        assert looped.code == 1 && measured(looped.err).contains("\"modelCalls\":4") && looped.err.contains("model call limit")
+        assert names_in(state).is_empty()
+
+        let shown = planned_chat(bench, "${bench.root}/installed/piped", args, "", extra, listener, .Read, "")?
+        assert shown.code == 1 && shown.out.contains("status 401") && names_in(state).is_empty()
+    }
+}
+
+/// A chat whose local model runs. Returns the process of the model.
+priv fn local_server(bench: Bench) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let state = "${bench.root}/state/nix-store-shopper"
+    for _ in 0..1000 {
+        for name in names_in(state).split(" ") {
+            let facts = std.sys.Fs.read_text("$state/$name/$SERVER_FILE") ?? ""
+            if !facts.is_empty() { return std.num.parse_u64(facts.split(" ")[0]) ?? 0 }
+        }
+        pause(10)
+    }
+    fail Trouble { text: "the local model did not start" }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "the local model of a killed chat is stopped by the next one" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let listener = model_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let program = stub_installation(bench, std.sys.Net.local_port(listener)?)?
+        let extra: Vec<str> = ["SHOPPER_MODEL=${bench.project}/value"]
+        for (next, code) in [("value", 0u64), ("missing", 1)] {
+            let chat = start_chat(bench, program, ["local", "--plain"], extra)?
+            defer stop_chat(move chat)
+            let server = local_server(bench)?
+            std.sys.Process.kill(chat.child.pid().to_u64(), 9)?
+            assert chat.child.wait_within(10 * SECOND)?.is_some() && alive(server)
+            assert run_chat(bench, program, ["local", "--plain"], "/quit\n", ["SHOPPER_MODEL=${bench.project}/$next"])?.code == code
+            assert all_ended([server], 5) && names_in("${bench.root}/state/nix-store-shopper").is_empty()
+        }
+
+        for delay in [0i64, 2, 5, 20] {
+            let early = start_chat(bench, program, ["local", "--plain"], extra)?
+            defer stop_chat(move early)
+            let deadline = std.sys.Clock.now() + 10 * SECOND
+            while names_in("${bench.root}/state/nix-store-shopper").is_empty() && std.sys.Clock.now() < deadline { pause(1) }
+            pause(delay)
+            std.sys.Process.kill(early.child.pid().to_u64(), 9)?
+            assert early.child.wait_within(10 * SECOND)?.is_some()
+            assert run_chat(bench, program, ["local", "--plain"], "/quit\n", extra)?.code == 0
+            assert all_ended(working_in(bench.project), 5) && names_in("${bench.root}/state/nix-store-shopper").is_empty()
+        }
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "a guest that cannot start is explained and its kernel ends although nobody reads the reason" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let program = stub_installation(bench, 1)?
+        std.sys.Fs.remove("${bench.root}/installed/lib/guest") ?? ()
+        let shown = run_chat(bench, program, ["offline", "--shell"], "true\n", [])?
+        assert shown.code == 1 && shown.err.contains("Error: The guest is not installed.")
+        let cmd = std.sys.command("bash")
+        cmd.args = ["-c", "mkfifo ../full && exec 9<>../full; dd if=/dev/zero of=../full oflag=nonblock bs=4096 2>/dev/null; exec \"$$0\" chat offline --shell 2>&9", program]
+        cmd.env = .Some(bench_environment(bench.root, []))
+        std.sys.in_dir(mut cmd, bench.project)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        defer std.sys.IoChild.abort(move child)
+        let state = "${bench.root}/state/nix-store-shopper"
+        for _ in 0..1000 { if names_in(state).is_empty() { pause(10) } }
+        pause(1000)
+        assert names_in(state) == "library" && running_program(child.pid().to_u64()) == child.pid().to_u64() && child.try_wait()?.is_none()
+        std.sys.Process.kill(child.pid().to_u64(), 9)?
+        assert all_ended(working_in(bench.project), 5)
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "an interrupt stops the local model although nobody reads the answer" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let listener = model_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = stub_installation(bench, std.sys.Net.local_port(listener)?)?
+        for way in ["merged", "piped"] {
+            let chat = start_chat(bench, "${bench.root}/installed/$way", ["local", "--plain", "--skill", "blood"], ["SHOPPER_MODEL=${bench.project}/value"])?
+            defer stop_chat(move chat)
+            chat.child.write_all(std.bytes.of_str("flood\n"))?
+            let peer = std.sys.Net.accept(listener)?
+            let sent = try answer_one(peer, .Flood, word_after(std.sys.Fs.read_text("${bench.root}/installed/environment") ?? "", "LLAMA_API_KEY="))
+            std.sys.Net.close_quiet(move peer)
+            let server = local_server(bench)?
+            let leader = running_program(chat.child.pid().to_u64())
+            pause(500)
+            assert sent is .Ok(_) && leader > 0 && alive(server) && alive(leader)
+            std.sys.Process.kill(leader, 15)?
+            assert all_ended([leader, server], REPORT_SECONDS + 4)
+            assert names_in("${bench.root}/state/nix-store-shopper").is_empty()
+            if way == "piped" { continue }
+            assert chat.child.wait_within(5 * SECOND)? == .Some(.Code(130))
+            while chat.child.read_stdout_some(mut chat.out)? > 0 {}
+            assert !(chat.out.to_str() ?? "").contains("MEASURE")
+        }
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "an interrupt while the project is copied leaves no private files" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        for i in 0..60 {
+            std.sys.Fs.make_dir_all("${bench.project}/part$i")?
+            for k in 0..50 { let _ = std.sys.Fs.copy_file("${bench.project}/value", "${bench.project}/part$i/file$k")? }
+        }
+        run_git(bench.project, ["add", "--all"])?
+        let state = "${bench.root}/state/nix-store-shopper"
+        for _ in 0..5 {
+            let chat = start_chat(bench, bench.program, ["offline", "--shell"], [])?
+            defer stop_chat(move chat)
+            let deadline = std.sys.Clock.now() + 10 * SECOND
+            while !names_in(state).contains("session-") {
+                if chat.child.wait_within(1_000_000)?.is_none() && std.sys.Clock.now() < deadline { continue }
+                let _ = chat.child.read_stderr_some(mut chat.err) ?? 0
+                fail Trouble { text: "no session appeared: ${chat.err.to_str() ?? ""}" }
+            }
+            pause(5)
+            std.sys.Process.kill(chat.child.pid().to_u64(), 2)?
+            assert chat.child.wait_within(10 * SECOND)?.is_some() && !names_in(state).contains("session-")
+        }
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "a broken list of providers is reported and not ignored" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        std.sys.Fs.make_dir_all("${bench.root}/.config/nix-store-shopper/providers.json")?
+        let run = run_chat(bench, bench.program, ["claude-haiku-5-5"], "", ["ANTHROPIC_API_KEY=unused"])?
+        assert run.code == 1 && run.err.contains("providers.json could not be read")
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "a missing or invalid local model ends the chat and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let extra: Vec<str> = ["SHOPPER_MODEL=${bench.root}/test.gguf"]
+        let absent = run_chat(bench, bench.program, ["local", "--plain"], "/quit\n", extra)?
+        assert absent.code == 1 && absent.err.contains("Local model missing")
+        std.sys.write_text("${bench.root}/test.gguf", "invalid")?
+        let invalid = run_chat(bench, bench.program, ["local", "--plain"], "/quit\n", extra)?
+        assert invalid.code == 1 && invalid.err.contains("llama-server failed") && std.sys.Fs.list("${bench.root}/state/nix-store-shopper")?.is_empty()
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "the pinned helpers answer and report the locked revision" {
+    provide { std.sys.Host } {
+        let program = test_program()?
+        let lib = "${std.path.parent(program) ?? "/"}/lib"
+        let lock = std.json.Doc.parse(std.sys.Fs.read_text("../flake.lock")?)?
+        let revision = text_at(lock.root(), ["nodes", "nixpkgs", "locked", "rev"])
+        assert revision.len() == 40 && locked_inputs("$lib/mcp-nixos", "..")?.contains(revision)
+        if std.sys.Fs.exists("$lib/ichnora")? {
+            let cmd = std.sys.command("$lib/ichnora")
+            cmd.args = ["version"]
+            assert std.sys.Process.run(cmd)?.stdout.trim().ends_with(" ichnora/2")
+        }
+        let cmd = std.sys.command(program)
+        cmd.args = ["system"]
+        assert !std.sys.Process.run(cmd)?.stdout.trim().is_empty()
+    }
+}

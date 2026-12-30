@@ -8,10 +8,10 @@ import? 'local.just'
 default:
     @just --list --unsorted --list-heading $'Nix Store Shopper\n'
 
-[doc('Build the CLI and assemble the bridge.')]
+[doc('Build the CLI and link its helper programs.')]
 [group('Development')]
 [working-directory('cli')]
-build: bridge
+build: helpers
     blood --frozen build -o ../build/nix-store-shopper
 
 [arg("args", help="Arguments passed to the CLI.")]
@@ -24,7 +24,7 @@ start *args: build
 [doc('Build and test the CLI with Sangulum Build.')]
 [group('Development')]
 [script('bash', '-euo', 'pipefail')]
-sangulum checkout: bridge
+sangulum checkout: helpers
     engine=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths "$1#engine")
     export SANGULUM_ENGINE=$engine/bin/sangulum
     export SANGULUM_BUILD_HOME=${SANGULUM_BUILD_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/sangulum-build}
@@ -60,18 +60,15 @@ lint: lint-cli
 
 [doc('Lint the sources, check the CLI and run unit tests.')]
 [group('Testing')]
-check: build lint check-cli
-    node --test tests/*.test.mjs
+check: build lint check-cli (test-tagged "program")
 
-[doc('Run host integration tests.')]
+[doc('Test the built program without a guest.')]
 [group('Testing')]
-host-test: build
-    @node tests/host.mjs
+program-test: build (test-tagged "program")
 
-[doc('Test the shell kernel in KVM guests.')]
+[doc('Test the guest modes in KVM guests.')]
 [group('Testing')]
-shell-test: guest
-    @for suite in tests/guest/*.test.mjs; do systemd-run --user --scope --quiet -p RuntimeMaxSec=600s -p TimeoutStopSec=3s -- node --test "$suite"; done
+shell-test: guest (test-tagged "vm")
 
 [doc('Check two offline sessions in a disposable VM.')]
 [group('Testing')]
@@ -81,13 +78,18 @@ vm-test:
 [doc('Measure three local sessions and verify the answers.')]
 [group('Benchmarks')]
 bench-local: build
-    @node benchmarks/local.mjs
+    @bash benchmarks/local.sh
 
 [private]
 [working-directory('cli')]
 check-cli:
     blood --frozen check
-    blood --frozen test
+    blood --frozen test --skip-tag program,vm
+
+[private]
+[working-directory('cli')]
+test-tagged tag:
+    SHOPPER_TEST_PROGRAM="$(realpath ../build/nix-store-shopper)" BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=8 timeout --kill-after=5 600 blood --frozen test --tag "$1"
 
 [private]
 [working-directory('cli')]
@@ -95,18 +97,12 @@ lint-cli:
     blood --frozen lint
 
 [private]
-bridge:
-    mkdir -p build/lib/providers build/lib/tools
+helpers:
+    mkdir -p build/lib
     ln -sfn nix-store-shopper build/shopper
     ln -sfn "$(command -v tmux)" build/lib/tmux
-    cp bridge/*.mjs build/lib/
-    cp bridge/providers/*.mjs build/lib/providers/
-    cp bridge/tools/*.mjs build/lib/tools/
     ln -sfn ../../skills build/lib/skills
     ln -sfn "$SHOPPER_MCP_NIXOS" build/lib/mcp-nixos
     if [[ -n "$SHOPPER_ICHNORA" ]]; then ln -sfn "$SHOPPER_ICHNORA" build/lib/ichnora; fi
     ln -sfn "$SHOPPER_LLAMA_SERVER" build/lib/llama-server
-    ln -sfn "$SHOPPER_PI_MODULES" build/lib/node_modules
-    ln -sfn "$(dirname "$SHOPPER_PI_MODULES")" build/lib/pi
-    ln -sfn "$(command -v node)" build/lib/node
     ln -sfn "$SHOPPER_FLYCTL" build/lib/flyctl

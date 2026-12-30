@@ -8,12 +8,11 @@ and `git diff` before editing and preserve work that is not yours.
 
 | Path                 | Owns                                                                     |
 | -------------------- | ------------------------------------------------------------------------ |
-| `cli/src/`           | The Blood program: command line, host kernel, ledger, guest agent        |
-| `bridge/`            | Node side: model turns, prompt, providers, tools and the exported patch  |
+| `cli/src/`           | The program: chat, providers, tools, screen, host kernel and guest agent |
+| `cli/openssl/`       | C shim of the vendored TLS provider in `cli/src/openssl/`                |
 | `guest/`             | What runs inside the virtual machine: boot, shell, Blood and Nix cells   |
 | `nix/`, `flake.nix`  | Packages, development shell, guest image and NixOS module                |
 | `skills/`            | Guidance for the model, listed in `catalog.json`                         |
-| `tests/`             | Offline tests, `tests/guest/` with KVM and `tests/host.mjs` for the host |
 
 The repository holds the product only. Keep comparisons, benchmark runs, devenv,
 SecretSpec and other personal setup local, for example in `.git/info/exclude` or
@@ -37,17 +36,17 @@ the optional `local.just`.
 Work in `nix develop` on Linux. Use the Blood version in `cli/package.blood` and look
 up the language with `blood guide`.
 
-| Command           | Covers                                                    | Needs |
-| ----------------- | --------------------------------------------------------- | ----- |
-| `just lint`       | deadnix, statix, ShellCheck and Blood lint                |       |
-| `just check`      | Lint, Blood check and tests, Node tests                   |       |
-| `nix flake check` | The packaged program with the scripted provider           |       |
-| `just host-test`  | Host probes, skills and the MCP server                    | Linux |
-| `just shell-test` | Guest shell, sessions, Blood and Nix cells                | KVM   |
-| `just vm-test`    | The NixOS module in a disposable virtual machine          | KVM   |
+| Command             | Covers                                           | Needs |
+| ------------------- | ------------------------------------------------ | ----- |
+| `just lint`         | deadnix, statix, ShellCheck and Blood lint       |       |
+| `just check`        | Lint, Blood check, unit tests and program tests  | Linux |
+| `nix flake check`   | The packaged program with the scripted provider  |       |
+| `just program-test` | The built program without a guest                | Linux |
+| `just shell-test`   | Guest shell, sessions, Blood and Nix cells       | KVM   |
+| `just vm-test`      | The NixOS module in a disposable virtual machine | KVM   |
 
 The tests with KVM need x86-64 Linux and a systemd user session.
 
 Run `just check` for every change and the guest tests after changes to `guest/`,
-`bridge/shell.mjs`, `cli/src/kernel.blood` or `nix/guest.nix`. Add a regression test for
+`cli/src/session.blood`, `cli/src/kernel.blood` or `nix/guest.nix`. Add a regression test for
 every fixed bug, update the README when a command changes and say which checks ran.

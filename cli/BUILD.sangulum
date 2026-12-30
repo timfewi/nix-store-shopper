@@ -1,5 +1,12 @@
 // The whole program for Sangulum Build. Nix adds the helper programs and the virtual machine,
 // see nix/package.nix and nix/guest.nix.
+// These tests start the built program or guests. `just check` and `just shell-test` run them.
+excluded [
+    "src/program_tests.blood",
+    "src/vm_cells_tests.blood",
+    "src/vm_session_tests.blood",
+    "src/vm_shell_tests.blood",
+]
 
 target nix-store-shopper {
     rule "blood-program"
@@ -9,11 +16,12 @@ target nix-store-shopper {
         "package.blood",
         "package.lock",
         "src/agent.blood",
-        "src/bridge.blood",
         "src/budget.blood",
         "src/cells.blood",
+        "src/chat.blood",
         "src/cleanup.blood",
         "src/completions.blood",
+        "src/diagnose.blood",
         "src/dialog.blood",
         "src/evidence.blood",
         "src/files.blood",
@@ -44,6 +52,7 @@ target nix-store-shopper {
         "src/session.blood",
         "src/session_tests.blood",
         "src/skills.blood",
+        "src/stub_tests.blood",
         "src/tools.blood",
         "src/transport.blood",
         "src/transport_tests.blood",
@@ -52,7 +61,9 @@ target nix-store-shopper {
     tests [
         "src/budget.blood",
         "src/cells.blood",
+        "src/chat.blood",
         "src/completions.blood",
+        "src/diagnose.blood",
         "src/dialog.blood",
         "src/evidence.blood",
         "src/files.blood",
@@ -76,6 +87,7 @@ target nix-store-shopper {
         "src/session.blood",
         "src/session_tests.blood",
         "src/skills.blood",
+        "src/stub_tests.blood",
         "src/tools.blood",
         "src/transport_tests.blood",
     ]

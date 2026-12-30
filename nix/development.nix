@@ -6,15 +6,8 @@ let
   outputOf = package: "${builtins.unsafeDiscardOutputDependency package.drvPath}^out";
   agent = withGuest: outputOf (import ./package.nix { inherit pkgs runtime withGuest; });
   inherit (pkgs.stdenv.hostPlatform) isx86_64;
-  packages = import ./blood-packages.nix { inherit pkgs blood; };
-  # Sangulum Build gives every action an empty package cache, and Blood refuses one of another user.
-  isolatedBlood = pkgs.writeShellScriptBin "blood" ''
-    if [ -n "$BLOOD_PKG_CACHE" ] && [ -z "$(ls -A "$BLOOD_PKG_CACHE" 2>/dev/null)" ]; then
-      mkdir -p "$BLOOD_PKG_CACHE"
-      cp -r --no-preserve=mode ${packages}/. "$BLOOD_PKG_CACHE"
-    fi
-    exec ${blood}/bin/blood "$@"
-  '';
+  # Sangulum Build gives every action an empty package cache.
+  isolatedBlood = import ./offline-blood.nix { inherit pkgs blood; };
   # Keep the derivation available even when the CLI does not compile yet.
   launcher = pkgs.writeShellScriptBin "shopper" ''
     set -e
@@ -38,7 +31,6 @@ in
   ++ (with pkgs; [
     clang
     just
-    nodejs
     jq
     nixfmt
     deadnix
@@ -46,7 +38,10 @@ in
     shellcheck
     coreutils
   ])
-  ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.iproute2;
+  ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+    pkgs.iproute2
+    pkgs.util-linux
+  ];
   env = {
     BLOOD_CC = "${import ./blood-cc.nix { inherit pkgs; }}";
     BLOOD_STD_STORE = "${blood}/libexec/blood/std-store";
@@ -65,7 +60,6 @@ in
         gnutar
       ])
     );
-    SHOPPER_PI_MODULES = "${runtime.pi-coding-agent}/lib/node_modules/pi-monorepo/node_modules";
     SHOPPER_LLAMA_SERVER = "${runtime.llama-cpp}/bin/llama-server";
     SHOPPER_MCP_NIXOS = "${host.mcp-nixos}/bin/mcp-nixos";
     SHOPPER_ICHNORA = if host ? ichnora then "${host.ichnora}/bin/ichnora" else "";

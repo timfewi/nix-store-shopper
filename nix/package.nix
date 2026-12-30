@@ -1,9 +1,7 @@
 {
   pkgs ? import ./pkgs.nix,
-  withPi ? true,
   withGuest ? false,
   runtime ? import ./runtime.nix,
-  pi ? runtime.pi-coding-agent,
 }:
 let
   blood = pkgs.callPackage ./blood.nix { };
@@ -16,10 +14,6 @@ let
   };
   guest = import ./guest.nix { inherit pkgs blood; };
   packages = import ./blood-packages.nix { inherit pkgs blood; };
-  bridge = pkgs.lib.fileset.toSource {
-    root = ../bridge;
-    fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "mjs") ../bridge;
-  };
 in
 pkgs.stdenvNoCC.mkDerivation {
   pname = "nix-store-shopper";
@@ -46,20 +40,13 @@ pkgs.stdenvNoCC.mkDerivation {
     ln -s nix-store-shopper "$out/bin/shopper"
     install -Dm644 ${../LICENSE} "$out/share/licenses/nix-store-shopper/LICENSE"
     install -Dm644 ${../cli/openssl/LICENSE} "$out/share/licenses/nix-store-shopper/LICENSE.blood"
-  ''
-  + pkgs.lib.optionalString withPi ''
     mkdir "$out/lib"
     ln -s ${pkgs.tmux}/bin/tmux "$out/lib/tmux"
-    cp -r ${bridge}/* "$out/lib/"
     ln -s ${skills} "$out/lib/skills"
     ln -s ${host.mcp-nixos}/bin/mcp-nixos "$out/lib/mcp-nixos"
     ${pkgs.lib.optionalString (host ? ichnora) ''ln -s ${host.ichnora}/bin/ichnora "$out/lib/ichnora"''}
     ${pkgs.lib.optionalString withGuest ''ln -s ${guest} "$out/lib/guest"''}
-    ln -s ${pi}/lib/node_modules/pi-monorepo "$out/lib/pi"
     ln -s ${runtime.llama-cpp}/bin/llama-server "$out/lib/llama-server"
-    ln -s ${pi}/lib/node_modules/pi-monorepo/node_modules "$out/lib/node_modules"
-    ln -s ${pkgs.nodejs}/bin/node "$out/lib/node"
     ln -s ${runtime.flyctl}/bin/flyctl "$out/lib/flyctl"
-    test -f "$out/lib/node_modules/@earendil-works/pi-agent-core/dist/index.js"
   '';
 }

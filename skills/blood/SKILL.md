@@ -41,9 +41,10 @@ For tasks and cancellation use `blood guide concurrency`.
    Check the match count. Run `blood --frozen test -k 'reject patterns'`
    without `--list` to execute. Scope by file with
    `blood --frozen test src/main.blood` or run `blood --frozen test`.
+   In this repository add `--skip-tag program,vm`. Those tests need the built program or KVM.
 4. Verify native compilation with `blood --frozen build -o ../build/nix-store-shopper`
    when the build directory exists. A test can leave main uncompiled.
-   From the Shopper root run `just check` for native and Node coverage.
+   From the Shopper root run `just check` for lints, unit tests and program tests.
    Update `cli/BUILD.sangulum` when adding a source or test file.
 
 | Symptom | Focused follow-up |

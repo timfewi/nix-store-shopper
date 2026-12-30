@@ -1,0 +1,186 @@
+/// Whole chats with a guest: exported patches, interrupts and what is left behind.
+namespace nix_store_shopper
+
+priv fn offline_shell(bench: Bench, check: str) -> Chat needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let args: Vec<str> = ["offline", "--shell"]
+    if !check.is_empty() { args = ["offline", "--shell", "--check", check.clone()] }
+    start_chat(bench, bench.program, args, [])?
+}
+
+priv fn signal_group(leader: u64, name: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "kill -$name -- -$leader"]
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// Wait for the first line of a running command.
+priv fn type_command(mut chat: Chat, command: str) -> bool fails { std.sys.IoError } {
+    let ready = next_output(mut chat) ?? ""
+    chat.child.write_all(std.bytes.of_str("$command\n"))?
+    ready.starts_with("Ready") && (next_output(mut chat) ?? "").contains(command)
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "a chat exports checked patches only and leaves the checkout alone" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        std.sys.write_text("${bench.project}/untracked", "private\n")?
+        let nested = Bench { program: bench.program.clone(), root: bench.root.clone(), project: "${bench.project}/nested part" }
+        std.sys.Fs.make_dir_all(nested.project)?
+        let run = run_chat(nested, bench.program, ["offline", "--shell", "--check", VALUE_CHECK], "ls\necho worse > value\necho good > value\n/quit\n", [])?
+        assert run.code == 0
+        let turns = run.out.split("\n$$ ")
+        assert turns.len() == 4 && turns[0].contains("1 untracked files omitted") && !turns[1].contains("untracked")
+        assert turns[2].contains(LEFT_OUT) && !turns[2].contains(" apply ") && turns[3].contains("check passed · value · git -C ")
+        assert std.sys.Fs.read_text("${bench.project}/value")? == "bad\n"
+        let command = turns[3][turns[3].find("git -C ")?..turns[3].len()].clone().split("\n")[0].clone()
+        assert command.starts_with("git -C '${bench.project}' apply ")
+        run_shell("/", command)?
+        assert std.sys.Fs.read_text("${bench.project}/value")? == "good\n"
+        assert names_in("${bench.root}/state/nix-store-shopper") == "library patches" && names_in("${bench.root}/state/nix-store-shopper/patches").split(" ").len() == 1
+        let patches = "${bench.root}/state/nix-store-shopper/patches"
+        discard(patches)
+        std.sys.write_text(patches, "in the way")?
+        let blocked = run_chat(bench, bench.program, ["offline", "--shell"], "echo other > value\n/quit\n", [])?
+        assert blocked.code == 1 && blocked.err.contains("Error: The patch could not be saved.") && std.sys.Fs.read_text(patches)? == "in the way"
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "a Blood session and a Nix session act through cells" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let blood = run_chat(bench, bench.program, ["offline", "--blood", "--check", VALUE_CHECK], "say(bash(\"cat value\")?.text)?\nstd.sys.write_text(\"value\", \"good\\n\")?\n/quit\n", [])?
+        assert blood.code == 0 && blood.out.contains("Blood kernel") && blood.out.contains("[blood]") && !blood.out.contains("\n$$ ")
+        assert blood.out.contains("\nbad\n") && blood.out.contains("Patch · check passed · value · git -C ")
+        let run = run_chat(bench, bench.program, ["offline", "--nix-rlm", "--check", VALUE_CHECK], "write \"/work/value\" (builtins.replaceStrings [ \"bad\" ] [ \"good\" ] (read \"/work/value\"))\n/quit\n", [])?
+        assert run.code == 0 && run.out.contains("Nix REPL") && run.out.contains("[nix]") && run.out.contains("\nwrote /work/value\n") && run.out.contains("Patch · check passed · value · git -C ")
+        let report = measured(run.err)
+        for part in ["\"mode\":\"nix-rlm\"", "\"verificationPassed\":true", "\"patchExported\":true"] { assert report.contains(part) }
+        assert number_in(report, "verificationMs") > 500 && number_in(report, "totalMs") > number_in(report, "verificationMs")
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "a model drives the shell and answers its sub-queries" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let listener = model_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let program = stub_installation(bench, std.sys.Net.local_port(listener)?)?
+        let extra: Vec<str> = ["SHOPPER_MODEL=${bench.project}/value"]
+        let run = planned_chat(bench, program, ["local", "--shell"], "solve\n/quit\n", extra, listener, .Solve, "${bench.root}/installed/environment")?
+        assert run.code == 0 && run.out.contains("$$ ask \"Which word?\" < value > value.new")
+        assert run.out.contains("\nsolved\n\nPatch · unchecked · value · git -C ")
+        run_git(bench.project, ["apply", word_after(run.out, " apply ")])?
+        assert std.sys.Fs.read_text("${bench.project}/value")? == "good\n"
+        let report = measured(run.err)
+        assert report.contains("\"subQueries\":1") && report.contains("\"tools\":[\"guest/bash\",\"guest/bash\"]")
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "a kernel lost between two turns still leaves a report of the second turn" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let chat = start_chat(bench, bench.program, ["offline", "--shell"], ["ANTHROPIC_API_KEY=hidden"])?
+        defer stop_chat(move chat)
+        chat.child.write_all(std.bytes.of_str("true\n"))?
+        assert (next_measure(mut chat) ?? "").contains("\"modelCompleted\":true")
+        let kernel = children_of(chat.child.pid().to_u64())[0]
+        assert std.sys.Fs.read_text("/proc/$kernel/cmdline")?.contains("\0kernel\0")
+        let given = std.sys.Fs.read_text("/proc/$kernel/environ")?
+        assert given.contains("PATH=") && !given.contains("hidden")
+        std.sys.Process.kill(kernel, 9)?
+        assert all_ended([kernel], 10)
+        chat.child.write_all(std.bytes.of_str("true\n"))?
+        let second = next_measure(mut chat) ?? ""
+        for part in ["\"modelCompleted\":false", "\"modelCalls\":0", "\"interrupted\":false", "\"verificationInterrupted\":true"] { assert second.contains(part) }
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "an interrupt during a command counts the unfinished call" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let chat = offline_shell(bench, "")?
+        defer stop_chat(move chat)
+        assert type_command(mut chat, "sleep 40")?
+        signal_group(chat.child.pid().to_u64(), "INT")?
+        let report = next_measure(mut chat) ?? ""
+        for part in ["\"interrupted\":true", "\"toolCalls\":1", "\"toolFailures\":1", "\"tools\":[\"guest/bash\"]"] { assert report.contains(part) }
+        assert chat.child.wait_within(10 * SECOND)? == .Some(.Code(130))
+        assert names_in("${bench.root}/state/nix-store-shopper") == "library"
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "an interrupt during the final check reports an unfinished verification" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let chat = offline_shell(bench, "sleep 40")?
+        defer stop_chat(move chat)
+        assert type_command(mut chat, "echo edit > value")?
+        let guests: u64 = 0
+        while guests < 2 {
+            pause(100)
+            guests = 0
+            for pid in children_of(chat.child.pid().to_u64()) { if (std.sys.Fs.read_text("/proc/$pid/comm") ?? "").contains("qemu") { guests += 1 } }
+        }
+        pause(1500)
+        signal_group(chat.child.pid().to_u64(), "INT")?
+        let report = next_measure(mut chat) ?? ""
+        for part in ["\"interrupted\":true", "\"modelCompleted\":true", "\"verificationInterrupted\":true", "\"verificationPassed\":null"] { assert report.contains(part) }
+        assert number_in(report, "verificationMs") > 1000 && number_in(report, "totalMs") >= number_in(report, "verificationMs")
+    }
+}
+
+/// Stop a running chat in one way and expect that no process and no session is left.
+priv fn leaves_nothing(name: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Trouble, std.sys.IoError, std.sys.Nonzero, std.os.Errno } {
+    let bench = open_bench()?
+    defer discard(bench.root)
+    let chat = offline_shell(bench, "")?
+    defer stop_chat(move chat)
+    if !type_command(mut chat, "sleep 40")? { return false }
+    let leader = chat.child.pid().to_u64()
+    let family = children_of(leader)
+    if family.len() < 4 { return false }
+    match name {
+        "KILL" => std.sys.Process.kill(leader, 9)?
+        "TERM" => std.sys.Process.kill(leader, 15)?
+        _ => signal_group(leader, name)?
+    }
+    all_ended([leader], REPORT_SECONDS + 4) && all_ended(family, 5) && names_in("${bench.root}/state/nix-store-shopper") == "library"
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "a killed program and a closed terminal stop the guest and remove the session" {
+    provide { std.sys.Host } {
+        assert leaves_nothing("KILL")?
+        assert leaves_nothing("TERM")?
+        assert leaves_nothing("HUP")?
+    }
+}
+
+@tag("vm") @timeout(ms: 60000)
+test "the kernel removes no directory that its parent did not prepare" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        for (name, owner) in [("session-foreign", ""), ("session-other", "1"), ("notes", "${std.sys.Process.pid()}")] {
+            let unrelated = "${bench.root}/$name"
+            std.sys.Fs.make_dir_all(unrelated)?
+            std.sys.write_text("$unrelated/notes", "kept")?
+            if !owner.is_empty() { std.sys.write_text("$unrelated/owner", owner)? }
+            let cmd = std.sys.command(bench.program)
+            cmd.args = ["kernel", unrelated.clone(), ""]
+            assert std.sys.Process.run_status(cmd)?.status == .Code(1) && std.sys.Fs.read_text("$unrelated/notes")? == "kept"
+        }
+    }
+}

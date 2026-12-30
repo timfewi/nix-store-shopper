@@ -103,10 +103,16 @@ case ${1-} in
         exit 66
       fi
     done
+    write_main "$candidate" < /dev/null
+    tested=
+    for name in "${@:2}"; do
+      if [[ -n $(cd "$candidate" && blood --frozen map --kind test --names "src/$name.blood") ]]; then tested+="tested $name"$'\n'; fi
+    done
     if ! test_candidate; then
       cat "$build/log"
       exit 65
     fi
+    printf '%s' "$tested"
     ;;
   *)
     echo 'usage: cell run | cell define NAME, with Blood code on standard input'

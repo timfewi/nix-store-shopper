@@ -24,7 +24,7 @@ nix run . -- chat offline cli/src/budget.blood
 ```
 
 Type a message and press Enter. The offline provider reads the first line
-of the first selected file and echoes the prompt. It exercises the real Pi
+of the first selected file and echoes the prompt. It exercises the real
 tool loop without sending data to a model. Use `/quit` to exit.
 
 ## Terminal workspace
@@ -41,6 +41,12 @@ diagnosis. Press Ctrl-g then d to exit the workspace. The bundled tmux runs a se
 server without loading your tmux configuration. Disconnecting ends the
 workspace. Both chats run as your user in the same directory.
 
+On a terminal, each tool call is a cell with its command, its status and a
+short excerpt of the result. Patches appear as a diff. `/show` prints the full
+result of the last call. The line above the input shows the model, the size
+of the context and the estimated cost. Ctrl-C stops the chat, its guest and its
+local model. Set `NO_COLOR=1` for output without colors.
+
 Redirect chat stderr to collect full JSON measurement lines. On a
 terminal, each turn shows compact timing, call and token counts.
 
@@ -55,7 +61,7 @@ Try it without a model. The offline provider runs each message as a command.
 nix run .#with-guest -- chat offline --shell
 nix run .#with-guest -- chat local --nix-rlm
 nix run .#with-guest -- chat local --blood
-nix run .#with-guest -- chat local --shell --check 'cd cli && blood --frozen test'
+nix run .#with-guest -- chat local --shell --check 'cd cli && blood --frozen test --skip-tag program,vm'
 ```
 
 | Mode        | The model acts through       | State between steps                  |
@@ -69,7 +75,7 @@ default package omits it. In a checkout run `just guest` once and then
 `build/shopper chat local --shell`.
 
 `--effort low|medium|high|xhigh|max` sets the thinking effort of a chat with
-or without a guest. Without it Pi's default for the model applies.
+or without a guest. Without it the provider's default for the model applies.
 
 | In the guest            | Purpose                                                                                                |
 | ----------------------- | ------------------------------------------------------------------------------------------------------ |
@@ -170,7 +176,8 @@ Try asking “Use the read tool on cli/package.blood. What value is set
 for toolchain?” A successful read displays `[read]`. The answer streams as
 it is generated. Keep the chat open to reuse the model and prompt cache.
 
-The pinned llama.cpp runs once per session on a private Unix socket.
+The pinned llama.cpp runs once per session on a free port of `127.0.0.1` and
+answers only to a random key that the chat creates for it.
 The local provider uses no cloud model key and has no automatic fallback.
 Optional tools such as `--fly` can still contact external services. Local
 chat runs on the current system and has the same file permissions as
@@ -193,14 +200,14 @@ account is required.
 
 ```sh
 nix develop
-just host-test
+just program-test
 build/shopper skills
 just local --skill blood cli/package.blood
 just local --plain --skill nixos-mcp-rust --nix
 ```
 
-The host test runs the native probes, an offline tool call, skill selection,
-a real Rust MCP lockfile query and a Linux Ichnora client check. To exercise
+The program test runs the built program with an offline tool call, skill selection,
+a planned local model and the pinned helper programs. To exercise
 inference with the local GGUF, run `just bench-local`. Pipe one prompt per
 line to `build/shopper chat local` for headless use.
 
@@ -229,8 +236,7 @@ fixed local operation. It passes no model-selected paths or commands.
 
 The Linux package pins the [Ichnora 0.33.0 CLI](https://github.com/timfewi/ichnora/releases/tag/v0.33.0).
 An existing memory service and a matching project scope are required for
-retrieval. The host test reports their availability and never enrolls a
-checkout. It leaves the host daemon and database untouched. On macOS,
+retrieval. The program never enrolls a checkout. On macOS,
 memory requires an independently installed compatible client.
 
 ## Platforms
@@ -256,18 +262,17 @@ just check
 build/shopper
 ```
 
-`nix develop` provides all project tools, including Blood, Clang, Node, llama.cpp,
-mcp-nixos and Fly.io's `flyctl`. No npm install is required. The Pi SDK uses the layout of the
-pinned nixpkgs package.
+`nix develop` provides all project tools, including Blood, Clang, llama.cpp,
+mcp-nixos and Fly.io's `flyctl`.
 
 | Command                                        | Result                                                                                            |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `nix build`                                    | Packaged CLI with the Pi bridge                                                                   |
+| `nix build`                                    | Packaged CLI                                                                                      |
 | `just local cli/package.blood`                 | Interactive local model session                                                                   |
 | `just bench-local`                             | Three local sessions with checked answers and tool calls                                          |
 | `nix flake check`                              | Build and smoke-test the local target                                                             |
-| `nix-build nix/package.nix --arg withPi false` | Native probes without the JavaScript bridge                                                       |
-| `just shell-test`                              | Check the guest shell with real virtual machines                                                  |
+| `just program-test`                            | Run the built program without a guest                                                             |
+| `just shell-test`                              | Check the guest modes with real virtual machines                                                  |
 | `just sangulum CHECKOUT`                       | Build and test the Blood program with [Sangulum Build](https://github.com/timfewi/sangulum.build) |
 | `just vm-test`                                 | Boot the isolated guest and check two offline sessions                                            |
 | `just vm`                                      | Open the guest on the terminal                                                                    |
@@ -277,11 +282,10 @@ It compiles in separate workspaces that contain only the files declared in
 [BUILD.sangulum](cli/BUILD.sangulum), so add new source files to that list. It takes
 about five seconds each time. `just build` is faster because it reuses results.
 
-Keep `build/lib` beside the development binary. Each chat starts one Node
-process for [Pi](https://github.com/earendil-works/pi), model calls and
-coding tools. Blood sends JSON strings and receives one JSON object per
-line with success, text and a continuation flag. Failed turns exit with a nonzero status.
-For unattended runs set a deadline in the calling process.
+Keep `build/lib` beside the development binary. The program itself runs the
+model turns and tools. With a guest mode it starts a second copy of itself as
+the kernel of the guest. When input is not a terminal, a failed turn ends the chat with a
+nonzero status. For unattended runs set a deadline in the calling process.
 
 ## NixOS module
 
@@ -306,8 +310,43 @@ guest shell on x86-64. The optional CLI setting also puts
 
 ## Use a cloud model
 
+Name a model as `PROVIDER/MODEL`. `shopper providers` lists the providers and
+whether their key is set. Models that start with `claude-` belong to Anthropic
+and other names without a provider to OpenAI.
+
+| Provider      | Access                              | Example                                     |
+| ------------- | ----------------------------------- | ------------------------------------------- |
+| `anthropic`   | `ANTHROPIC_API_KEY`                 | `anthropic/claude-haiku-5-5`                |
+| `openai`      | `OPENAI_API_KEY`                    | `openai/MODEL`                              |
+| `chatgpt`     | ChatGPT plan after `codex login`    | `chatgpt/MODEL`                             |
+| `openrouter`  | `OPENROUTER_API_KEY`                | `openrouter/MAKER/MODEL`                    |
+| `opencode`    | `OPENCODE_API_KEY`                  | `opencode/MODEL`                            |
+| `opencode-go` | `OPENCODE_API_KEY`                  | `opencode-go/MODEL`                         |
+
+Only Anthropic was tested with real requests. The other providers are tested
+against recorded forms of their APIs.
+
+The ChatGPT login belongs to the Codex CLI. The chat reads it from
+`~/.codex/auth.json` and never renews it, so start `codex` once when it has expired.
+Only the address of ChatGPT gets this login.
+
+Add a server or change the address of a known one in
+`~/.config/nix-store-shopper/providers.json`. `wire` is `completions`,
+`responses` or `messages`. `key` names the environment variable with the key
+and is left out for a server without one. A `http` address is accepted
+only here.
+
+```json
+{
+  "lab": { "url": "http://127.0.0.1:8080/v1", "wire": "completions" },
+  "proxy": { "url": "https://models.example.com/v1", "key": "PROXY_API_KEY", "wire": "messages" }
+}
+```
+
+Encrypted connections use TLS 1.3 and the certificates of the system. Set
+`SSL_CERT_FILE` to use others.
+
 Put the key into the environment of the chat, for example from a secret manager.
-Models of Anthropic read `ANTHROPIC_API_KEY`, models of OpenAI `OPENAI_API_KEY`.
 Keep keys out of the repository. In a trusted checkout this asks for the key
 without showing it.
 

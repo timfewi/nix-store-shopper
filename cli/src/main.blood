@@ -1,6 +1,17 @@
 namespace nix_store_shopper
 
-priv const HELP: str = "shopper  |  Linux coding lab\n  /system    /cluster    /network    /inference    /budget\n  /inspect UNIT.service    /help    /quit\nCLI: panes [offline|local]\n     skills | inspect UNIT.service | budget | system | cluster | inference | network\n     chat MODEL [--plain] [--edit] [--memory] [--fly] [--nix] [--skill NAME] [FILE ...]\n     chat MODEL --shell | --blood | --nix-rlm [--check COMMAND] [--host] [--plain]\n     chat MODEL ... [--effort low|medium|high|xhigh|max]\n     MODEL: local | offline | provider model ID\n     demo UNIT.service [--memory] | ask UNIT.service MODEL [--memory]"
+priv const HELP: str = """
+shopper  |  Linux coding lab
+  /system    /cluster    /network    /inference    /budget
+  /inspect UNIT.service    /show    /help    /quit
+CLI: panes [offline|local]
+     providers | skills | inspect UNIT.service | budget | system | cluster | inference | network
+     chat MODEL [--plain] [--edit] [--memory] [--fly] [--nix] [--skill NAME] [FILE ...]
+     chat MODEL --shell | --blood | --nix-rlm [--check COMMAND] [--host] [--plain]
+     chat MODEL ... [--effort low|medium|high|xhigh|max]
+     MODEL: local | offline | PROVIDER/MODEL, for example anthropic/claude-haiku-5-5
+     demo UNIT.service [--memory] | ask UNIT.service MODEL [--memory]
+"""
 
 priv fn local_action(input: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     if input.starts_with("/inspect ") { return inspect((std.text.strip_prefix(input, "/inspect ") ?? "").trim()) }
@@ -48,7 +59,38 @@ priv fn prompt(label: str) -> Option<str> needs { std.sys.Stdio, std.sys.Process
     }
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+/// Commands that need a model or the installed files. A mistake of the user is explained in one line.
+priv fn agent(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError } {
+    let memory = args.len() > 2 && args[args.len() - 1] == "--memory"
+    let rest = args.slice(1, if memory && args[0] != "chat" { args.len() - 1 } else { args.len() })
+    try {
+        match args[0] {
+            "chat" => return chat(rest, "")?
+            "skills" => put("${list_skills()?}\n")
+            "providers" => put("${safe_output(list_providers()?)}\n")
+            "demo" => {
+                if rest.len() != 1 { fail Trouble { text: "Usage: shopper demo UNIT.service [--memory]" } }
+                demonstrate(rest[0], memory)?
+            }
+            _ => {
+                if rest.len() != 2 { fail Trouble { text: "Usage: shopper ask UNIT.service MODEL [--memory]" } }
+                if !service_name(rest[0]) { fail Trouble { text: "Expected a simple system service name ending in .service" } }
+                let options: Vec<str> = [rest[1].clone()]
+                if memory { options.push("--memory") }
+                return chat(options, rest[0])?
+            }
+        }
+        0
+    } catch {
+        Trouble { text } => {
+            std.sys.Stdio.eprintln(safe_output(text))
+            1
+        }
+        _ => ?
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError } {
     if args.is_empty() {
         std.sys.Stdio.write_out("$HELP\nLocal mode  ·  no model  ·  type /help for commands\n${budget()}\n")?
         loop {
@@ -62,16 +104,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.S
     }
     if args[0] == "panes" { return panes(args)? }
     if args.len() == 1 && args[0] == "guest" { return guest()? }
-    if args.len() == 3 && args[0] == "kernel" { return kernel(args[1], args[2])? }
-    if args[0] == "chat" && args.len() >= 2 { return chat(args)? }
-    if args[0] == "demo" || args[0] == "ask" || args[0] == "skills" {
-        let cmd = bridge(args)?
-        cmd.stdout = .Inherit
-        cmd.stderr = .Inherit
-        let result = std.sys.Process.run_status(cmd)?
-        if result.status is .Code { code } { return code }
-        return 1
-    }
+    if args.len() == 3 && args[0] == "kernel" { return kernel(args[1], args[2]) }
+    let agentic: Vec<str> = ["chat", "ask", "demo", "skills", "providers"]
+    if agentic.contains(args[0]) && !(args[0] == "chat" && args.len() == 1) { return agent(args)? }
     if args.len() == 2 && args[0] == "inspect" && service_name(args[1]) {
         std.sys.Stdio.write_out("${safe_output(inspect(args[1]))}\n")?
         return 0
@@ -85,9 +120,11 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.S
     2
 }
 
-pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals } {
     std.sys.Process.ignore_sigpipe()
-    run(std.os.args()) catch {
+    try {
+        provide { std.tasks.PoolTasks, Posix, nix_store_shopper.openssl.Sys } { run(std.os.args())? }
+    } catch {
         std.sys.IoError { kind, path } => {
             std.sys.Stdio.eprintln("I/O failure: $path (${kind.message()})")
             1
