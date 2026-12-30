@@ -22,10 +22,8 @@ priv struct Outcome {
     text: str = ""
     passed: Option<bool> = .None
     interrupted: bool = false
-    modules: Option<bool> = .None
     exported: bool = false
     export_failed: bool = false
-    modules_failed: bool = false
 }
 
 priv struct Turn {
@@ -157,7 +155,6 @@ priv fn metrics(turn: Turn, label: Label, now: u64) -> str {
         ("stopReason", if turn.stop.is_empty() { "null" } else { quote(turn.stop) }),
         ("verificationPassed", flag(turn.outcome.passed)),
         ("verificationInterrupted", truth(turn.outcome.interrupted || (turn.halted && turn.finishing.is_some() && turn.verified.is_none()))),
-        ("modulesAccepted", flag(turn.outcome.modules)),
         ("patchExported", truth(turn.outcome.exported)), ("exportFailed", truth(turn.outcome.export_failed)),
         ("modelCalls", "${turn.requests.len()}"), ("subQueries", "${turn.asked.len()}"), ("subQueryFailures", "$lost"),
         ("toolCalls", "${turn.actions.len()}"), ("toolFailures", "$failures"), ("commandFailures", "$commands"),

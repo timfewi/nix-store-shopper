@@ -58,28 +58,8 @@ For tasks and cancellation use `blood guide concurrency`.
 Keep dependency changes separate. `blood pkg add`, `remove`, `update` and
 `lock` affect project state. `blood pkg fetch` may require network access.
 
-## Shopper cells
+## Programs in the shopper guest
 
-Use the `blood` tool for statements. For example:
-
-```blood
-let result = bash("wc -l /work/README.md")?
-say(result.text)?
-save("summary", result.text)?
-```
-
-Read later with `let summary: str = saved("summary")?`. Check `result.code`
-before treating output as a successful answer. Use `read("/work/README.md")?`
-for text and `ask(question, text)?` only for a judgment. A cell starts in
-a function body. Put reusable definitions into the `define` tool with
-`name` set to `counts` and `source` containing:
-
-```blood
-pub fn twice(n: u64) -> u64 { n * 2 }
-test "doubles a count" { assert twice(3) == 6 }
-```
-
-A rejected module leaves the previous version active. Use lowercase module
-names starting with a letter. Avoid reserved names `main` and `rlm`.
-After acceptance try `say("${twice(3)}")?` in a cell. For an independent
-trusted script use `blood run FILE.blood`.
+For a trusted script use `blood run FILE.blood`. Keep functions that you need
+again in a small package with tests and run `blood test`. The cells of the
+`execute` tool are a subset of Blood without lists, structs and effects.

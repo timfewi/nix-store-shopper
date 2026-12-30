@@ -165,7 +165,7 @@ priv fn session_with(mut vm: std.sys.IoChild, place: Place, mut ledger: Ledger, 
             "turn" => .Turn
             "check" => .Check { closing: false }
             "verify" => .Check { closing: true }
-            "snapshot" | "vet" => .Run { closing: true }
+            "snapshot" => .Run { closing: true }
             _ => .Run { closing: false }
         }
         if !advance(mut ledger, event) {
@@ -178,14 +178,11 @@ priv fn session_with(mut vm: std.sys.IoChild, place: Place, mut ledger: Ledger, 
         }
         if order.op == "restore" {
             if !advance(mut ledger, .Done) { fail std.sys.io(.Invalid, "ledger") }
-            let text = "A fresh guest runs at the last accepted snapshot. Files outside /work, saved values and background jobs are gone."
+            let text = "A fresh guest runs at the last accepted snapshot. Files outside /work, background jobs and a loaded text are gone."
             return .Some(Report { kind: "done", text, tree: ledger.accepted.clone(), patch: patch.clone() })
         }
         let result: Option<Report> = if checking {
             judge(mut vm, place, mut ledger, Order { op: "check", text: check.clone(), ..order.clone() })?
-        } else if order.op == "vet" {
-            let state = Report { kind: "done", tree: ledger.accepted.clone(), patch: patch.clone() }
-            .Some(attempt(place, mut ledger, state, Order { op: "check", text: "cell vet ${order.text}", ..order.clone() }))
         } else {
             drive(mut vm, place, mut ledger, order)?
         }

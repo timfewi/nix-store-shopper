@@ -379,10 +379,9 @@ priv fn close_text(mut c: Canvas) -> str {
 
 priv fn draw_start(mut c: Canvas, tool: str, input: str) -> str {
     c.activity = match tool {
-        "bash" | "blood" | "nix" | "execute" => "Running ${one_line(guest_source(tool, input))}"
+        "bash" | "nix" | "execute" => "Running ${one_line(guest_source(tool, input))}"
         "check" => "Checking the project in a fresh guest"
         "ask" => "Asking ${one_line(argument(input, "question"))}"
-        "define" => "Compiling ${one_line(argument(input, "name"))}"
         "rollback" => "Starting a fresh guest"
         _ => "Using ${one_line(tool)}"
     }
@@ -412,9 +411,8 @@ priv fn draw_result(mut c: Canvas, tool: str, input: str, result: ToolResult) ->
     let tone = if good { GREEN } else { RED }
     out.push(match tool {
         "bash" => heading(c, tone, "Ran", guest_source(tool, input), true)
-        "blood" | "nix" | "execute" => heading(c, tone, if tool == "nix" { "Evaluated" } else { "Ran" }, guest_source(tool, input), false)
+        "nix" | "execute" => heading(c, tone, if tool == "nix" { "Evaluated" } else { "Ran" }, guest_source(tool, input), false)
         "ask" => heading(c, tone, "Asked about ${span_of(input)}", argument(input, "question"), false)
-        "define" => heading(c, tone, if good { "Defined" } else { "Rejected" }, argument(input, "name"), false)
         "check" => heading(c, tone, if good { "Check passed" } else { "Check failed" }, "", false)
         "rollback" => heading(c, tone, if good { "Rolled back to the last accepted state" } else { "Rollback failed" }, "", false)
         _ => heading(c, tone, "Used ${one_line(tool)}", if input == "{}" { "" } else { input }, false)

@@ -37,7 +37,6 @@ let
     rootPaths = [
       tools
       pkgs.path
-      cellCache
       cc
     ];
   };
@@ -52,34 +51,6 @@ let
       "overlay"
     ];
   };
-  # The compiled library functions, so the first cell of a fresh guest starts quickly.
-  cellCache =
-    pkgs.runCommand "shopper-cell-cache"
-      {
-        nativeBuildInputs = [
-          blood
-          pkgs.clang
-          pkgs.util-linux
-        ];
-        BLOOD_CC = "${cc}";
-        BLOOD_STD_STORE = "${blood}/libexec/blood/std-store";
-        BLOOD_TOOLCHAIN_AUTO = 0;
-        SHOPPER_CELL_CACHE = "";
-      }
-      ''
-        export HOME=$PWD
-        bash ${../guest}/cell run <<'END'
-        let lines: Vec<str> = "a b".split(" ")
-        if lines.is_empty() {
-            save("lines", lines)?
-            let kept: Vec<str> = saved("lines")?
-            let run = bash(read("x")?)?
-            say(ask("''${run.code} ''${kept.len()}", run.text)?)?
-        }
-        END
-        bash ${../guest}/cell vet
-        cp -r .cache/blood $out
-      '';
   etc = {
     "/etc/passwd" = ''
       root:x:0:0::/root:/bin/sh
@@ -105,7 +76,6 @@ let
       BLOOD_CC=${cc}
       BLOOD_STD_STORE=${blood}/libexec/blood/std-store
       BLOOD_TOOLCHAIN_AUTO=0
-      SHOPPER_CELL_CACHE=${cellCache}
     '';
     "/guest.conf" = "${tools} ${closure}/registration ${pkgs.path}\n";
   };
@@ -148,7 +118,7 @@ pkgs.writeShellScriptBin "run-guest" ''
   binds=()
   while read -r path; do binds+=(--ro-bind "$path" "$path"); done < ${host}/store-paths
   scripts=()
-  for script in start.sh repl ask enter nixr nix-call rlm.nix cell rlm.blood; do scripts+=(--ro-bind "${../guest}/$script" "/boot/$script"); done
+  for script in start.sh repl ask enter nixr nix-call rlm.nix; do scripts+=(--ro-bind "${../guest}/$script" "/boot/$script"); done
   shares=()
   for name in store seed context inbox boot; do
     source=/$name

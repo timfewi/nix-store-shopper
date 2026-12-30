@@ -11,7 +11,7 @@ a model that skipped the work.
 | --- | --- |
 | `cli/src/` | The whole program: chat, providers, tools, screen, host kernel, guest agent and local diagnostics |
 | `cli/openssl/` | C shim between the TLS provider in `cli/src/openssl/` and OpenSSL. Both come from Blood 0.0.26 under its [MIT license](../cli/openssl/LICENSE) and differ only in the namespace. They are copied because Blood compiles the C code of a fetched package only with headers outside of the Nix store. |
-| `guest/` | Init, Bash loop, `ask`, Nix cells and Blood cells inside the guest |
+| `guest/` | Init, Bash loop, `ask` and Nix cells inside the guest |
 | `nix/` | Reproducible package, development dependencies, NixOS module, shell guest and disposable NixOS guest |
 | `skills/` | Declarative catalog and per-task guidance. A skill changes the prompt only. |
 | `benchmarks/` | Real-model experiments with independently checked outcomes |
@@ -108,21 +108,10 @@ flowchart LR
     Fresh -->|Verdict and tree| Kernel
 ```
 
-The hybrid keeps each part small. The model computes in Blood cells and
-uses Bash for single commands. The Blood kernel on the host owns everything
-the model must not decide, namely budgets, deadlines and the accepted snapshot.
+The Blood kernel on the host owns everything the model must not decide,
+namely budgets, deadlines and the accepted snapshot.
 
-A cell is the body of a `main` function in a Blood package that lives as long
-as the guest. Blood compiles it, so state between cells is explicit. Functions
-and types live in modules, values in typed JSON files. A new module is tested
-in a copy of the package and replaces the old one only after all tests passed.
-The chat copies accepted modules to `/context/modules`. A new guest tests
-them again before its first cell and loads all or none. The model controls
-its shell and could fake a result. A module is therefore offered to the user
-only after the tests passed in a fresh guest. If they fail there, the chat
-puts the previous version back. The program never writes to the library.
-
-`--blood` replaces these cells with [rlm.blood](https://github.com/timfewi/rlm.blood).
+`--blood` adds the kernel of [rlm.blood](https://github.com/timfewi/rlm.blood).
 The guest agent starts its kernel `rlm-blood` with the first request, as the
 unprivileged user of the shell, and speaks its JSON lines. The kernel holds one
 text and compiles each cell with a JIT, so a cell takes milliseconds but returns
@@ -201,12 +190,15 @@ the open work `w` (0 when Idle, 2 when Asking, otherwise 1), let
 | Property | Argument |
 | --- | --- |
 | Every event except a new user turn lowers μ | Starting costs 3 and opens 1. `ask` costs 2 and opens 1. Every other event closes work. |
-| A turn has at most 3·35 + 2·16 = 137 kernel events | μ is a natural number and strictly decreases. The longest sequence has 102. |
-| The host can always close a turn | Three of the 35 steps are reserved for the final snapshot, its check and the check of new modules. |
+| A turn has at most 3·34 + 2·16 = 134 kernel events | μ is a natural number and strictly decreases. The longest sequence has 100. |
+| The host can always close a turn | Two of the 34 steps are reserved for the final snapshot and its check. |
 | The accepted snapshot changes only through a passed check | It is the only transition that assigns it. |
 
-`successor` is the only transition function. Its `ensures` clause checks
-these properties on every call at runtime. A unit test enumerates all states
+`successor` is the only transition function. Its `ensures` clause checks on every
+call at runtime that μ falls and that only a passed check changes the accepted
+snapshot. The bound on events follows from the first of these. The two closing
+steps are kept by a guard in `successor`, which a unit test covers. Another one
+enumerates all states
 with up to four steps and four sub-queries against every event and counts the
 enabled transitions. This is a bounded exhaustive check with a short case
 argument. It is not a machine-checked proof. The I/O code, Git, QEMU and the
@@ -228,7 +220,7 @@ pages across trials.
 | `readyMs` | Spawn to the ready line, including server startup |
 | `firstTextMs` | Prompt submission to the first model text delta, excluding tool markers |
 | `inferenceMs` | Sum of all model requests including sub-queries |
-| `verificationMs` | Final snapshot, check and module tests after the model finished |
+| `verificationMs` | Final snapshot and check after the model finished |
 | `totalMs` | Prompt submission through the result that the user sees |
 | `wallMs` | Whole session including startup and shutdown |
 | `msPerSuccess` | Total wall time of all trials divided by verified successes, or null if none passed |
@@ -239,8 +231,7 @@ used up its model calls and `stopReason` names why the last response ended.
 `verificationPassed` says whether
 the final workspace passed the project check. It is null without a check, without
 edits and when the check could not finish. `verificationInterrupted` marks that last
-case, for example a lost check guest or an expired limit. `modulesAccepted` is the
-verdict on new Blood modules in a fresh guest. `patchExported` says whether the
+case, for example a lost check guest or an expired limit. `patchExported` says whether the
 user received a patch and `exportFailed` that an accepted one could not be
 saved. An interrupted turn reports what it cost so far, without
 the request that was still running.

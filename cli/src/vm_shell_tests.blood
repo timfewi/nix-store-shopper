@@ -208,7 +208,7 @@ test "steps are finite and the guest has no network, host environment or write a
         let steps = probe.steps
         while steps > 0 { steps = shell(mut m, "true")?.steps }
         for op in ["bash", "check", "restore"] { assert send(mut m, op, "true", 60)?.kind == "refused" }
-        for op in ["snapshot", "verify", "vet"] { assert send(mut m, op, "", 60)?.kind == "done" }
+        for op in ["snapshot", "verify"] { assert send(mut m, op, "", 60)?.kind == "done" }
         assert send(mut m, "snapshot", "", 60)?.kind == "refused"
         assert send(mut m, "turn", "", 60)?.steps == 32
     }

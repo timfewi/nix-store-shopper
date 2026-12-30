@@ -7,7 +7,6 @@ priv struct Double {
     tree: str = "seed"
     accepted: str = "seed"
     checks: u64 = 0
-    unlucky: bool = true
     stopped: bool = false
 }
 
@@ -15,36 +14,6 @@ priv fn double_patch(tree: str) -> str {
     if tree == "seed" { return "" }
     if tree == "garbled" { return "%%%" }
     std.enc.base64_str(std.bytes.of_str("diff --git a/value b/value\n$tree\n"), .Standard)
-}
-
-priv fn double_module_sources(session: str) -> Vec<str> needs { std.sys.Fs } {
-    let sources: Vec<str> = []
-    for entry in std.sys.Fs.list("$session/context/modules") ?? [] { sources.push(std.sys.Fs.read_text("$session/context/modules/${entry.name}") ?? "") }
-    sources
-}
-
-priv fn some_source(sources: Vec<str>, word: str) -> bool {
-    for source in sources { if source.contains(word) { return true } }
-    false
-}
-
-/// A module called `blocked` turns the second one into a directory, so its old version cannot come back.
-priv fn double_vet(mut d: Double) -> Report needs { std.sys.Fs } {
-    let sources = double_module_sources(d.session)
-    if some_source(sources, "blocked") {
-        std.sys.Fs.remove("${d.session}/context/modules/second.blood") ?? ()
-        std.sys.Fs.make_dir_all("${d.session}/context/modules/second.blood/kept") ?? ()
-    }
-    let lost = d.unlucky && some_source(sources, "unlucky")
-    if lost { d.unlucky = false }
-    let code: u64 = if lost { 125 } else if some_source(sources, "faked") { 1 } else { 0 }
-    let text = "vetted ${sources.len()}"
-    if code == 0 {
-        for entry in std.sys.Fs.list("${d.session}/context/modules") ?? [] {
-            if (std.sys.Fs.read_text("${d.session}/context/modules/${entry.name}") ?? "").contains("{ hits() }") { text.push("\ntested ${entry.name.replace(".blood", "")}") }
-        }
-    }
-    Report { kind: "done", code, interrupted: lost, text }
 }
 
 /// `refused` gets no check, `unlucky` loses every other one, `moving X` changes the tree to X while the check starts and `flaky` fails every second time.
@@ -67,13 +36,12 @@ priv fn double_reply(mut d: Double, order: Order) -> Report needs { std.sys.Fs }
     let base = match order.op {
         "turn" => Report { kind: "done" }
         "answer" => Report { kind: "done", text: "answered ${order.text}" }
-        "vet" => double_vet(mut d)
         "check" | "verify" => double_check(mut d)
         "bash" => match order.text {
             "ask" => Report { kind: "ask", text: "question" }
             "refuse" => Report { kind: "refused", text: "No shell steps left" }
             "context" => Report { kind: "done", text: std.sys.Fs.read_text("${d.session}/context/memory.json") ?? "none" }
-            _ => if order.text.starts_with("cell ") || order.text.starts_with("nixr ") {
+            _ => if order.text.starts_with("nixr ") {
                 Report { kind: "done", code: if order.text.contains("broken") { 65 } else { 0 }, text: order.text.clone() }
             } else {
                 d.tree = order.text.clone()
@@ -115,7 +83,7 @@ priv layer Echo(stop: Stop): Model {
 priv fn double_guest(place: str, check: str) -> Guest needs { std.sys.Fs } fails { std.sys.IoError } {
     let state = "$place/state"
     let session = "$state/session-1-1-abcdef"
-    for directory in ["$session/context/modules", "$state/library", "$place/project"] { std.sys.Fs.make_dir_all(directory)? }
+    for directory in ["$session/context", "$place/project"] { std.sys.Fs.make_dir_all(directory)? }
     Guest { state, session, check: check.clone(), root: "$place/project", seed: "seed", exported: "seed", accepted: Accepted { tree: "seed" } }
 }
 
@@ -126,13 +94,9 @@ priv fn run_shell(directory: str, script: str) needs { std.sys.Process } fails {
     let _ = std.sys.Process.run(cmd)?
 }
 
-priv fn call_tool(mut guest: Guest, name: str, input: str) -> str needs { Model, Kernel, std.sys.Fs } fails { Trouble } { use_guest(mut guest, name, input)?.text }
+priv fn call_tool(mut guest: Guest, name: str, input: str) -> str needs { Model, Kernel } fails { Trouble } { use_guest(mut guest, name, input)?.text }
 
-priv fn bash(mut guest: Guest, command: str) -> str needs { Model, Kernel, std.sys.Fs } fails { Trouble } { call_tool(mut guest, "bash", object([("command", quote(command))]))? }
-
-priv fn define_module(mut guest: Guest, name: str, source: str) needs { Model, Kernel, std.sys.Fs } fails { Trouble } {
-    let _ = call_tool(mut guest, "define", object([("name", quote(name)), ("source", quote(source))]))?
-}
+priv fn bash(mut guest: Guest, command: str) -> str needs { Model, Kernel } fails { Trouble } { call_tool(mut guest, "bash", object([("command", quote(command))]))? }
 
 priv fn finish(mut guest: Guest) -> Outcome needs { Model, Kernel, Meter, std.sys.Fs } { finish_turn(mut guest).0 }
 
@@ -383,95 +347,6 @@ test "sub-queries, refusals and repeated commands reach the model as results" {
     }
 }
 
-priv fn module_files(guest: Guest) -> str needs { std.sys.Fs } {
-    let names: Vec<str> = []
-    for entry in std.sys.Fs.list("${guest.session}/context/modules") ?? [] { names.push(entry.name.clone()) }
-    names.sort()
-    std.text.join(names, " ")
-}
-
-test "only modules that pass in a fresh guest are offered" {
-    provide { std.sys.Host } {
-        let place = std.test.TempDir.new()?
-        defer std.test.TempDir.close_quiet(move place)
-        let guest = double_guest(place.path(), "")?
-        std.sys.write_text("${guest.session}/context/modules/shared.blood", "fn shared() {}")?
-        provide { DoubleKernel(guest.session, guest.check), Echo(.Done), LiveMeter } {
-            define_module(mut guest, "rejected", "broken")?
-            assert (try define_module(mut guest, "main", "fn main() {}")) is .Err(_)
-            assert module_files(guest) == "shared.blood" && finish(mut guest).text.is_empty()
-
-            define_module(mut guest, "logs", "fn hits() {}\ntest \"hits\" { hits() }")?
-            define_module(mut guest, "plain", "fn plain() -> str { \"\"\"\ntest \"sample\" { }\n\"\"\" }")?
-            assert module_files(guest) == "logs.blood plain.blood shared.blood"
-            let offer = finish(mut guest).text
-            assert offer.starts_with("Module · tests passed · logs · cp ") && offer.contains("\nModule · compiles, no tests · plain · cp ")
-            assert std.sys.Fs.read_text(word_after(offer, " cp "))? == "fn hits() {}\ntest \"hits\" { hits() }\n"
-            assert finish(mut guest).text.is_empty()
-
-            define_module(mut guest, "later", "unlucky")?
-            let pending = finish(mut guest)
-            assert pending.text == "vetted 4\nThe new modules could not be tested in a fresh guest and are not offered. This session uses them until the next rollback."
-            assert pending.modules.is_none() && pending.interrupted && module_files(guest) == "logs.blood plain.blood shared.blood"
-            define_module(mut guest, "later", "unlucky")?
-            assert finish(mut guest).text == "Module · compiles, no tests · later · cp ${guest.state}/modules/abcdef-2/later.blood ${guest.state}/library/"
-            define_module(mut guest, "plain", "fn newer() {}")?
-            assert std.sys.Fs.read_text(word_after(finish(mut guest).text, " cp "))? == "fn newer() {}\n"
-            assert std.sys.Fs.read_text(word_after(offer, "plain · cp "))?.starts_with("fn plain() -> str")
-
-            define_module(mut guest, "spoofed", "good")?
-            define_module(mut guest, "spoofed", "faked")?
-            define_module(mut guest, "logs", "faked")?
-            let refused = finish(mut guest)
-            assert refused.text.starts_with("vetted 5\n") && refused.text.ends_with("not offered. This session uses them until the next rollback.")
-            assert refused.modules == .Some(false) && !refused.interrupted
-            assert module_files(guest) == "later.blood logs.blood plain.blood shared.blood"
-            assert std.sys.Fs.read_text("${guest.session}/context/modules/logs.blood")?.contains("hits")
-        }
-    }
-}
-
-test "a failed restoration affects one module and never offers a rejected one" {
-    provide { std.sys.Host } {
-        let place = std.test.TempDir.new()?
-        defer std.test.TempDir.close_quiet(move place)
-        let guest = double_guest(place.path(), "")?
-        provide { DoubleKernel(guest.session, guest.check), Echo(.Done), LiveMeter } {
-            for name in ["first", "second", "third"] { define_module(mut guest, name, "fn old() {}")? }
-            assert finish(mut guest).text.split("\n").len() == 3
-            for (name, source) in [("first", "faked"), ("second", "blocked"), ("third", "faked")] { define_module(mut guest, name, source)? }
-            let refused = finish(mut guest)
-            assert refused.text.contains("not offered.") && refused.modules == .Some(false)
-            assert refused.text.split("\n").len() == 3 && refused.text.contains("\nThe previous version of second could not be restored. Define it again.")
-            for name in ["first", "third"] { assert std.sys.Fs.read_text("${guest.session}/context/modules/$name.blood")? == "fn old() {}\n" }
-            discard("${guest.session}/context/modules/second.blood")
-            define_module(mut guest, "second", "fn new() {}")?
-            let text = finish(mut guest).text
-            assert text.starts_with("Module · compiles, no tests · second · ") && !text.contains("\n")
-        }
-    }
-}
-
-test "modules that cannot be saved do not hold back the patch" {
-    provide { std.sys.Host } {
-        let place = std.test.TempDir.new()?
-        defer std.test.TempDir.close_quiet(move place)
-        let guest = double_guest(place.path(), "good")?
-        std.sys.write_text("${guest.state}/modules", "in the way")?
-        provide { DoubleKernel(guest.session, guest.check), Echo(.Done), LiveMeter } {
-            define_module(mut guest, "logs", "fn logs() {}")?
-            let _ = bash(mut guest, "good")?
-            let blocked = finish(mut guest)
-            assert blocked.text.starts_with("Patch · check passed") && blocked.text.contains("\nThe new modules could not be saved. The next turn offers them again.")
-            assert blocked.modules.is_none() && blocked.exported
-            std.sys.Fs.remove("${guest.state}/modules")?
-            define_module(mut guest, "dependent", "fn dependent() { logs() }")?
-            let text = finish(mut guest).text
-            assert text.starts_with("Module · compiles, no tests · logs · cp ") && text.contains("\nModule · compiles, no tests · dependent · cp ")
-        }
-    }
-}
-
 test "the seed holds current tracked files and never untracked or ignored ones" {
     provide { std.sys.Host, std.sys.FsSys, Posix, LiveCleanup } {
         let place = std.test.TempDir.new()?
@@ -539,24 +414,6 @@ test "a file name that is not UTF-8 cannot select a different file" {
             _ => ?
         }
         assert refused.contains("only UTF-8 file names") && names_in("$base/copy/seed").is_empty()
-    }
-}
-
-test "a session starts with the accepted modules of the user" {
-    provide { std.sys.Host } {
-        let place = std.test.TempDir.new()?
-        defer std.test.TempDir.close_quiet(move place)
-        let guest = double_guest(place.path(), "")?
-        for name in ["shared", "Not a module"] { std.sys.write_text("${guest.state}/library/$name.blood", "fn shared() {}")? }
-        run_shell("${guest.state}/library", "chmod 400 shared.blood")?
-        provide { LiveCleanup } { prepare_directories(guest.session, "${guest.state}/library")? }
-        assert module_files(guest) == "shared.blood"
-        provide { DoubleKernel(guest.session, guest.check), Echo(.Done), LiveMeter } {
-            define_module(mut guest, "shared", "faked")?
-            let refused = finish(mut guest).text
-            assert refused.starts_with("vetted 1\n") && refused.contains("not offered")
-        }
-        assert names_in("${guest.state}/library") == "Not a module.blood shared.blood"
     }
 }
 

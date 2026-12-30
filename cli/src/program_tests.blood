@@ -140,9 +140,9 @@ test "a guest that cannot start is explained and its kernel ends although nobody
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
         defer std.sys.IoChild.abort(move child)
         let state = "${bench.root}/state/nix-store-shopper"
-        for _ in 0..1000 { if names_in(state).is_empty() { pause(10) } }
+        for _ in 0..1000 { if !std.sys.Fs.exists(state)? { pause(10) } }
         pause(1000)
-        assert names_in(state) == "library" && running_program(child.pid().to_u64()) == child.pid().to_u64() && child.try_wait()?.is_none()
+        assert names_in(state).is_empty() && running_program(child.pid().to_u64()) == child.pid().to_u64() && child.try_wait()?.is_none()
         std.sys.Process.kill(child.pid().to_u64(), 9)?
         assert all_ended(working_in(bench.project), 5)
     }

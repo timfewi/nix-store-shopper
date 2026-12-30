@@ -10,16 +10,13 @@ Keep data in files and only conclusions in the conversation. Work in this order.
 2. **Slice.** Split at natural boundaries. Keep each slice below the context limit.
 3. **Judge.** Use one sub-query per selected chunk. Check its exit status
    before using the answer. Report which slices you did not inspect.
-4. **Compute.** Count, sort and join in a Blood cell. Models miscount long
-   lists. Keep results with `save("name", value)?` and read them later with
-   `let hits: Vec<str> = saved("name")?`. Put a function that you need twice into
-   a module with `define` and give it a test.
+4. **Compute.** Count, sort and join with a program. Models miscount long
+   lists. Keep results in files outside `/work`.
 5. **Change.** Edit in `/work` and compare with `diff -qr /seed /work`. Test the narrowest
    target first, then call `check` if it is available.
 6. **Recover.** After two failed attempts, preserve needed work before using `rollback` to
    try a different approach. A rollback starts a fresh guest, so repeat the findings
-   you still need in your answer first. Files outside `/work` and saved values
-   are lost. Accepted modules stay.
+   you still need in your answer first. Files outside `/work` are lost.
 
 ## Choose an interface
 
@@ -95,23 +92,7 @@ pub fn main(ctx: [u8]) -> u64 { ctx.count_byte('\n') }
 
 After `fuel_exhausted` cover a part such as `ctx[0..1000000]` and add up.
 
-## Equivalent cells
-
-In Blood collect deterministic results before calling the model:
-
-```blood
-let run = bash("rg -n 'timeout' /work/app.log")?
-if run.code == 0 {
-    save("matches", run.text)?
-    say("Saved matching lines")?
-} else {
-    say("Search exit code: ${run.code}")?
-}
-```
-
-After success use `let matches: str = saved("matches")?`. Use `define`
-for reusable functions and tests. A rejected definition leaves the
-previous accepted module in place.
+## Nix cells
 
 In Nix use bindings followed by an expression. Inspect size before asking:
 
@@ -135,7 +116,7 @@ and `rg` for inputs too large to read in a cell.
 
 Run the focused test from /work. A check starts a fresh guest and
 reconstructs the candidate from the seed and patch. Avoid relying on
-temporary files, environment variables, saved values or running services.
+temporary files, environment variables or running services.
 A successful check accepts the snapshot. If later changes fail, report
 which edits were left out. An unchecked export still needs verification.
 Review the final patch, including test changes, before applying it.

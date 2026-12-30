@@ -38,7 +38,7 @@ test "a chat exports checked patches only and leaves the checkout alone" {
         assert command.starts_with("git -C '${bench.project}' apply ")
         run_shell("/", command)?
         assert std.sys.Fs.read_text("${bench.project}/value")? == "good\n"
-        assert names_in("${bench.root}/state/nix-store-shopper") == "library patches" && names_in("${bench.root}/state/nix-store-shopper/patches").split(" ").len() == 1
+        assert names_in("${bench.root}/state/nix-store-shopper") == "patches" && names_in("${bench.root}/state/nix-store-shopper/patches").split(" ").len() == 1
         let patches = "${bench.root}/state/nix-store-shopper/patches"
         discard(patches)
         std.sys.write_text(patches, "in the way")?
@@ -114,7 +114,7 @@ test "an interrupt during a command counts the unfinished call" {
         let report = next_measure(mut chat) ?? ""
         for part in ["\"interrupted\":true", "\"toolCalls\":1", "\"toolFailures\":1", "\"tools\":[\"guest/bash\"]"] { assert report.contains(part) }
         assert chat.child.wait_within(10 * SECOND)? == .Some(.Code(130))
-        assert names_in("${bench.root}/state/nix-store-shopper") == "library"
+        assert names_in("${bench.root}/state/nix-store-shopper").is_empty()
     }
 }
 
@@ -155,7 +155,7 @@ priv fn leaves_nothing(name: str) -> bool needs { std.sys.Process, std.sys.Fs, s
         "TERM" => std.sys.Process.kill(leader, 15)?
         _ => signal_group(leader, name)?
     }
-    all_ended([leader], REPORT_SECONDS + 4) && all_ended(family, 5) && names_in("${bench.root}/state/nix-store-shopper") == "library"
+    all_ended([leader], REPORT_SECONDS + 4) && all_ended(family, 5) && names_in("${bench.root}/state/nix-store-shopper").is_empty()
 }
 
 @tag("vm") @timeout(ms: 240000)

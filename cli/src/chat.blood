@@ -326,7 +326,7 @@ priv fn converse(mut talk: Talk, mut hands: Hands, skills: Vec<Skill>) -> () nee
         if options.mode != Mode.Host {
             let (outcome, patch) = finish_turn(mut hands.guest)
             ending.note = outcome.text.clone()
-            unsaved = if outcome.export_failed || outcome.modules_failed { outcome.text } else { "" }
+            unsaved = if outcome.export_failed { outcome.text } else { "" }
             ending.patch = patch
         }
         Meter.note(.Verified)

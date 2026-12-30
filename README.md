@@ -52,9 +52,8 @@ terminal, each turn shows compact timing, call and token counts.
 
 ## Guest shell
 
-On x86-64 Linux with KVM, `--shell` gives the model a Blood kernel and a
-persistent Bash session in an offline virtual machine. The host checkout
-never changes.
+On x86-64 Linux with KVM, `--shell` gives the model a persistent Bash
+session in an offline virtual machine. The host checkout never changes.
 Try it without a model. The offline provider runs each message as a command.
 
 ```sh
@@ -66,7 +65,7 @@ nix run .#with-guest -- chat local --shell --check 'cd cli && blood --frozen tes
 
 | Mode        | The model acts through            | State between steps                  |
 | ----------- | --------------------------------- | ------------------------------------ |
-| `--shell`   | Bash, Blood cells and `nixr`      | Shell variables, files, saved values |
+| `--shell`   | Bash with `nixr`                  | Shell variables, files               |
 | `--nix-rlm` | A persistent Nix REPL             | Every name                           |
 | `--blood`   | Bash and the RLM kernel           | Shell variables, files, one text     |
 
@@ -80,7 +79,7 @@ or without a guest. Without it the provider's default for the model applies.
 | In the guest            | Purpose                                                                                                |
 | ----------------------- | ------------------------------------------------------------------------------------------------------ |
 | `/work`, `/seed`        | Editable copy of the project and the read-only original                                                |
-| `/context`              | Startup budget, the skills enabled in the catalog, accepted modules and project memory with `--memory` |
+| `/context`              | Startup budget, the skills enabled in the catalog and project memory with `--memory`                   |
 | `/out/N`                | Output of the last 32 commands, up to 8 MiB each                                                       |
 | `ask "QUESTION" < FILE` | One question about one text to a fresh model context without tools                                     |
 | `nixr CELL`             | Persistent Nix REPL with the pinned nixpkgs loaded                                                     |
@@ -133,34 +132,13 @@ pub fn main(ctx: [u8]) -> u64 { ctx.count_byte('\n') }
 [jit-blood](https://github.com/timfewi/jit-blood) compiles a cell within
 milliseconds. It knows numbers and byte slices and neither lists, files nor
 output, so commands and edits go through Bash. Positions are byte offsets in the
-file, also when it is no UTF-8. `load` then shows `?` for every byte outside ASCII.
-The kernel limits the work of a
-cell. One that reads each byte once covers about 10 MB, a more thorough one 1 or
-2 MB. A new shell keeps the text and a
-rollback discards it. The revision of the kernel is pinned in `flake.lock`. Use
+file, also when it is no UTF-8. `load` then shows `?` for every byte outside
+ASCII. The kernel limits the work of a cell. One that reads each byte once covers
+about 10 MB, a more thorough one 1 or 2 MB. A new shell keeps the text and a
+rollback discards it.
+
+The revision of the kernel is pinned in `flake.lock`. Use
 `nix flake update rlm-blood` to move to its latest version.
-
-### Blood cells
-
-In `--shell` the `blood` tool runs statements as one cell and `define` keeps a module of
-functions, types and tests for later cells.
-
-```blood
-let out = bash("cat /work/app.log")?
-let found = hits(out.text, "error")
-save("found", found)?
-say(ask("What is the common cause?", found[0].text)?)?
-```
-
-`say`, `read`, `bash`, `ask`, `save` and `saved` are part of every cell. A saved
-value keeps its type. A module is accepted only if the whole session compiles
-and all tests pass. Otherwise the previous version stays. A new cell takes
-about 0.7 seconds, the first one in a new guest about four.
-
-At the end of a turn new modules are tested again in a fresh guest. Those
-that pass are listed with a `cp` command that adds them to your library in
-`~/.local/state/nix-store-shopper/library`. Every later session loads the
-library. Read a module before you add it. Nothing is added automatically.
 
 ### Checks and patches
 

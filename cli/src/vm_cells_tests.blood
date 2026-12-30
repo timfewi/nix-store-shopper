@@ -1,11 +1,5 @@
-/// Blood modules, Blood cells and Nix cells in real guests.
+/// Blood programs and Nix cells in real guests.
 namespace nix_store_shopper
-
-priv const HITS: str = "@derive(std.Json)\npub struct Hit { line: u64, text: str }\npub fn hits(text: str, needle: str) -> Vec<Hit> {\n    let found: Vec<Hit> = []\n    let number: u64 = 0\n    for line in text.split(\"\\n\") {\n        number += 1\n        if line.contains(needle) { found.push(Hit { line: number, text: line.clone() }) }\n    }\n    found\n}\ntest \"hits count lines\" { assert hits(\"a\\nerror b\", \"error\")[0].line == 2 }"
-priv const PROBE: str = "say(\"$${hits(\"error\", \"error\").len()}\")?"
-
-/// A module whose test overwrites the module.
-priv fn rewriting() -> str { "$HITS\ntest \"rewrites itself\" { provide { std.sys.Host } { std.sys.write_text(\"src/logs.blood\", \"broken\") ?? () } }" }
 
 @tag("vm") @timeout(ms: 240000)
 test "Nix and Blood work offline in the shell" {
@@ -18,62 +12,6 @@ test "Nix and Blood work offline in the shell" {
         let program = "pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {\n    let total: u64 = 0\n    for n in 1..=100 { total += n }\n    std.sys.Stdio.write_out(\"$$total\\n\")?\n    0\n}"
         let _ = shell(mut m, "cat > /tmp/sum.blood <<'END'\n$program\nEND")?
         assert shell(mut m, "blood run /tmp/sum.blood")?.text.starts_with("5050\n[exit 0")
-    }
-}
-
-@tag("vm") @timeout(ms: 240000)
-test "Blood cells share typed values, modules and sub-queries" {
-    provide { std.sys.Host, std.sys.FsSys, Posix } {
-        let m = start_machine(VALUE_CHECK)?
-        defer stop_machine(move m)
-        assert blood_cell(mut m, "define logs", HITS)?.code == 0
-        let _ = blood_cell(mut m, "run", "let out = bash(\"printf 'ok\\nerror 1\\n'; exit 3\")?\nsave(\"hits\", hits(out.text, \"error\"))?\nsay(\"status $${out.code}\")?")?
-        let later = blood_cell(mut m, "run", "let kept: Vec<Hit> = saved(\"hits\")?\nsay(ask(\"What is this?\", kept[0].text)?)?\nsay(\"line $${kept[0].line}\")?")?
-        assert later.text.starts_with("answer 1\nline 2\n[exit 0") && m.prompts[0].contains("What is this?\n\nerror 1")
-        let unknown = blood_cell(mut m, "run", "say(missing)?")?
-        assert unknown.code == 65 && unknown.text.contains("unbound_name")
-
-        let parsed = blood_cell(mut m, "run", "let run = bash(r#\"echo \"$$((40 + 2))\" | tr -d '\\n'\"#)?\nsay(\"$${std.num.parse_u64(run.text)? + 1} $${std.num.parse_u64(\"x\") ?? 7} $$$$\")?")?
-        assert parsed.text.starts_with("43 7 $$\n[exit 0")
-        let docs = shell(mut m, "blood guide language | head -1; cd ~/session && blood map --sig std/text.blood | grep -c 'fn std.text.trim'")?.text
-        assert docs.starts_with("# Blood Language\n") && !docs.starts_with("# Blood Language\n0")
-    }
-}
-
-@tag("vm") @timeout(ms: 240000)
-test "a module is replaced and loaded only after its tests passed" {
-    provide { std.sys.Host, std.sys.FsSys, Posix } {
-        let m = start_machine(VALUE_CHECK)?
-        defer stop_machine(move m)
-        assert blood_cell(mut m, "define logs", HITS)?.code == 0
-        let refused = blood_cell(mut m, "define logs", "pub fn hits(text: str, needle: str) -> u64 { 1 }\ntest \"wrong\" { assert hits(\"\", \"\") == 2 }")?
-        assert refused.code == 65 && refused.text.contains("1 != 2") && refused.text.contains("not accepted")
-        assert send(mut m, "bash", "cell define logs <<'END'\ntest \"endless\" { while true { } }\nEND", 4)?.code == 124
-        assert blood_cell(mut m, "run", PROBE)?.text.starts_with("1\n")
-        assert blood_cell(mut m, "define logs", rewriting())?.code == 0
-        assert blood_cell(mut m, "run", PROBE)?.text.starts_with("1\n")
-    }
-}
-
-@tag("vm") @timeout(ms: 240000)
-test "a fresh guest loads the modules of the context and tests them again" {
-    provide { std.sys.Host, std.sys.FsSys, Posix } {
-        let m = start_machine(VALUE_CHECK)?
-        defer stop_machine(move m)
-        let modules = "${m.session}/context/modules"
-        std.sys.write_text("$modules/logs.blood", rewriting())?
-        let _ = send(mut m, "restore", "", 60)?
-        assert blood_cell(mut m, "run", PROBE)?.text.starts_with("1\n[exit 0")
-        std.sys.write_text("$modules/plain.blood", "pub fn plain() -> str {\n    \"\"\"\ntest \"sample\" { }\n\"\"\"\n}")?
-        let vetted = send(mut m, "vet", "logs plain", 60)?
-        assert vetted.code == 0 && vetted.text.split("\n").contains("tested logs") && !vetted.text.contains("tested plain")
-        std.sys.Fs.remove("$modules/plain.blood")?
-        assert send(mut m, "vet", "logs absent", 60)?.text.contains("absent could not be loaded")
-        std.sys.write_text("$modules/logs.blood", "test \"fails\" { assert false }")?
-        assert send(mut m, "vet", "logs", 60)?.code == 65
-        std.sys.Fs.remove("$modules/logs.blood")?
-        std.sys.write_text("$modules/main.blood", "test \"fails\" { assert false }")?
-        assert send(mut m, "vet", "main", 60)?.code == 64
     }
 }
 

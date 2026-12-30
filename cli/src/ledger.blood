@@ -1,7 +1,7 @@
 namespace nix_store_shopper
 
-/// The final snapshot, its check and the check of new modules.
-priv const CLOSING_STEPS: u64 = 3
+/// The final snapshot and its check.
+priv const CLOSING_STEPS: u64 = 2
 priv const TURN_STEPS: u64 = 32 + CLOSING_STEPS
 priv const TURN_ASKS: u64 = 16
 
@@ -99,7 +99,7 @@ test "every transition in the bounded state space is lawful and only the listed 
             }
         }
     }
-    let idle: u64 = 75 + 2 * (60 + 15)
+    let idle: u64 = 75 + 2 * (60 + 30)
     let running: u64 = 60 + 75 + 75
     let asking: u64 = 75 + 75
     let checking: u64 = 4 * 75 + 75
