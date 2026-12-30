@@ -1,0 +1,163 @@
+/// Explicit access to project files on the host. Isolation belongs to the guest.
+namespace nix_store_shopper
+
+priv const PAGE_LINES: u64 = 2000
+priv const PAGE_BYTES: u64 = 51200
+priv const SMALL_LINES: u64 = 60
+priv const SMALL_BYTES: u64 = 4096
+priv const FILE_LIMIT: u64 = 16777216
+
+/// The path of a regular project file. Hidden paths and links are refused because they can lead elsewhere.
+priv fn allowed_file(root: str, name: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let refusal = "Expected a regular project file without hidden paths or symlinks"
+    let path = std.path.normalize(if name.starts_with("/") { name.clone() } else { "$root/$name" })
+    for part in name.split("/") { if part.starts_with(".") && part != "." { fail Trouble { text: refusal } } }
+    if !path.starts_with("$root/") || (std.sys.Fs.resolve(path) ?? "") != path { fail Trouble { text: refusal } }
+    let stat = std.sys.Fs.lstat(path) ?? fail Trouble { text: refusal }
+    if stat.kind != std.sys.FileKind.File { fail Trouble { text: refusal } }
+    path
+}
+
+priv fn project_file(name: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { Trouble } {
+    allowed_file(std.sys.cwd() ?? fail Trouble { text: "The project directory is not available" }, name)?
+}
+
+priv fn session_file(files: Vec<str>, name: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { Trouble } {
+    for file in files { if std.path.normalize(file) == std.path.normalize(name) { return project_file(file)? } }
+    fail Trouble { text: "File outside this session" }
+}
+
+/// One page of a file. `small` keeps it short enough for the context of a local model.
+priv fn page_of(content: str, offset: u64, limit: u64, small: bool) -> str fails { Trouble } {
+    let lines = content.split("\n")
+    if offset > lines.len() { fail Trouble { text: "Offset $offset is beyond the end of the file (${lines.len()} lines)" } }
+    let bytes = if small { SMALL_BYTES } else { PAGE_BYTES }
+    let page = ""
+    let count: u64 = 0
+    let at = offset - 1
+    while at < lines.len() && count < limit {
+        let start = if count == 0 { 0 } else { page.len() + 1 }
+        if start + lines[at].len() > bytes { break }
+        if count > 0 { page.push("\n") }
+        page.push(lines[at])
+        count += 1
+        at += 1
+    }
+    if at == lines.len() { return page }
+    if count == 0 {
+        let line = lines[at].clone()
+        let head = line[0..line.floor_char_boundary(std.num.min(bytes, line.len()))]
+        return if at + 1 == lines.len() { "$head\n[long line truncated, no more lines]" } else { "$head\n[long line truncated, next offset ${at + 2}]" }
+    }
+    if small { return "$page\n[next offset ${at + 1}]" }
+    "$page\n\n[Lines $offset to $at of ${lines.len()}. Use offset=${at + 1} to continue.]"
+}
+
+priv fn read_file(path: str, offset: u64, limit: u64, small: bool) -> str needs { std.sys.Fs } fails { Trouble } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, FILE_LIMIT) ?? fail Trouble { text: "The file cannot be read or is larger than 16 MiB" }
+    let content = std.text.from_utf8(bytes.into_vec()) ?? fail Trouble { text: "The file is not UTF-8 text" }
+    page_of(content, offset, limit, small)?
+}
+
+/// A change of one place in a file.
+priv struct Edit { old: str, new: str }
+
+/// Replace text that occurs exactly once. Returns the new content and the change as a diff for the screen.
+priv fn replace_once(content: str, edit: Edit, path: str) -> (str, str) fails { Trouble } {
+    let Edit { old, new } = edit.clone()
+    if old == new { fail Trouble { text: "The new text equals the old text" } }
+    let at = content.find(old) ?? fail Trouble { text: "The old text was not found in $path. It must match exactly, including spaces" }
+    if (content.find_from(old, at + 1) ?? content.len()) != content.len() { fail Trouble { text: "The old text occurs more than once in $path. Add more context" } }
+    let result = "${content[0..at]}$new${content[at + old.len()..content.len()]}"
+    let start: u64 = std.text.count(content[0..at], "\n") + 1
+    let begin = if start == 1 { 0 } else { std.text.rfind(content[0..at], "\n") ?? 0 }
+    let from = if start == 1 { 0 } else { begin + 1 }
+    let before = whole_lines(content, from, at + old.len())
+    let after = whole_lines(result, from, at + new.len())
+    let diff = "diff --git a/$path b/$path\n@@ -$start,${before.len()} +$start,${after.len()} @@\n"
+    for line in before { diff.push("-$line\n") }
+    for line in after { diff.push("+$line\n") }
+    (result, diff)
+}
+
+priv fn whole_lines(content: str, from: u64, to: u64) -> Vec<str> {
+    let end = content.find_from("\n", to) ?? content.len()
+    let part = content[from..end].clone()
+    part.split("\n")
+}
+
+priv fn edit_file(path: str, name: str, edit: Edit) -> str needs { std.sys.Fs } fails { Trouble } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, FILE_LIMIT) ?? fail Trouble { text: "The file cannot be read or is larger than 16 MiB" }
+    let content = std.text.from_utf8(bytes.into_vec()) ?? fail Trouble { text: "The file is not UTF-8 text" }
+    let (result, diff) = replace_once(content, edit, name)?
+    replace_content(path, content, result)?
+    diff
+}
+
+/// The user can save the same file while the new text is prepared. Their version stays.
+priv fn replace_content(path: str, before: str, after: str) needs { std.sys.Fs } fails { Trouble } {
+    let now = std.sys.Fs.read_regular_bounded_nofollow(path, FILE_LIMIT) ?? fail Trouble { text: "The file could not be written" }
+    if (std.text.from_utf8(now.into_vec()) ?? "") != before { fail Trouble { text: "The file has changed in the meantime. Read it again" } }
+    std.sys.write_text(path, after) ?? fail Trouble { text: "The file could not be written" }
+}
+
+test "an edit keeps what the user saved in the meantime" {
+    provide { std.sys.Host } {
+        let place = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move place)
+        let path = "${place.path()}/a"
+        std.sys.write_text(path, "saved by the user")?
+        assert (try replace_content(path, "old", "new")) is .Err(_)
+        assert std.sys.Fs.read_text(path)? == "saved by the user"
+        replace_content(path, "saved by the user", "new")?
+        assert std.sys.Fs.read_text(path)? == "new"
+    }
+}
+
+test "a page ends at a line and names the next one" {
+    let lines: Vec<str> = []
+    for i in 1..101 { lines.push("$i ${"x".repeat(60)}") }
+    let content = std.text.join(lines, "\n")
+    let first = page_of(content, 1, SMALL_LINES, true)?
+    assert first == "${std.text.join(lines.slice(0, 60), "\n")}\n[next offset 61]"
+    assert page_of(content, 61, SMALL_LINES, true)? == std.text.join(lines.slice(60, 100), "\n")
+    assert page_of(content, 99, 1, false)?.ends_with("[Lines 99 to 99 of 100. Use offset=100 to continue.]")
+    assert (try page_of("a", 2, 1, false)) is .Err(_)
+}
+
+test "long files and long lines stay within the limit" {
+    let page = page_of("a\nb\n${"ä".repeat(4096)}\nc", 1, SMALL_LINES, true)?
+    assert page == "a\nb\n[next offset 3]"
+    let line = page_of("a\nb\n${"ä".repeat(4096)}\nc", 3, SMALL_LINES, true)?
+    assert line.ends_with("[long line truncated, next offset 4]") && line.len() < SMALL_BYTES + 60
+    let full = "x".repeat(SMALL_BYTES)
+    assert page_of(full, 1, SMALL_LINES, true)? == full
+    assert page_of("$full\nb", 1, SMALL_LINES, true)? == "$full\n[next offset 2]"
+    assert page_of("a\n${full[2..full.len()]}", 1, SMALL_LINES, true)?.len() == SMALL_BYTES
+    assert page_of("a\n${full[1..full.len()]}", 1, SMALL_LINES, true)? == "a\n[next offset 2]"
+    assert page_of("${full}x", 1, SMALL_LINES, true)? == "$full\n[long line truncated, no more lines]"
+}
+
+test "only selected project files without links and hidden paths are open" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let place = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move place)
+        let base = std.sys.Fs.resolve(place.path())?
+        std.sys.Fs.make_dir_all("$base/root/.hidden")?
+        for name in ["outside", "root/plain", "root/.hidden/file"] { std.sys.write_text("$base/$name", "x")? }
+        std.sys.Fs.symlink("plain", "$base/root/link")?
+        for name in ["plain", "./plain"] { assert allowed_file("$base/root", name)? == "$base/root/plain" }
+        for (selected, asked) in [("./missing", "missing"), ("missing", "./missing")] { assert (try session_file([selected.clone()], asked)) != .Err(Trouble { text: "File outside this session" }) }
+        for name in ["link", ".hidden/file", "../outside", "$base/outside", "missing", ".", ""] { assert (try allowed_file("$base/root", name)) is .Err(_) }
+        assert (try session_file(["plain"], "other")) == .Err(Trouble { text: "File outside this session" })
+    }
+}
+
+test "an edit needs one exact match and reports whole lines" {
+    let (result, diff) = replace_once("a\nlet x = 1\nb\n", Edit { old: "x = 1", new: "x = 2\nlet y = 3" }, "f")?
+    assert result == "a\nlet x = 2\nlet y = 3\nb\n"
+    assert diff == "diff --git a/f b/f\n@@ -2,1 +2,2 @@\n-let x = 1\n+let x = 2\n+let y = 3\n"
+    let trials: Vec<(str, str)> = [("missing", "x"), ("a", "b"), ("x", "x")]
+    for (old, new) in trials { assert (try replace_once("a x a", Edit { old: old.clone(), new: new.clone() }, "f")) is .Err(_) }
+    assert replace_once("a", Edit { old: "a", new: "" }, "f")?.0.is_empty()
+}

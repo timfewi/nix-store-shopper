@@ -1,0 +1,211 @@
+/// The tools of a session. Every tool names the place where it runs. A guest session gets host tools
+/// only on request: files that the user listed, --nix, --memory and --host.
+namespace nix_store_shopper
+
+priv const UNIT_SCHEMA: str = r#"{"type":"object","properties":{"unit":{"type":"string","description":"For example nix-daemon.service"}},"required":["unit"],"additionalProperties":false}"#
+priv const EMPTY_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+priv const READ_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1,"description":"First line, 1 by default"},"limit":{"type":"integer","minimum":1,"description":"Number of lines"}},"required":["path"],"additionalProperties":false}"#
+priv const SMALL_READ_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}"#
+priv const EDIT_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string","description":"Text that occurs exactly once, including its spaces"},"new":{"type":"string","description":"Text that replaces it"}},"required":["path","old","new"],"additionalProperties":false}"#
+priv const FLY_SCHEMA: str = r#"{"type":"object","properties":{"topic":{"type":"string","enum":["overview","apps","machine","volumes","sprites","sprites create","sprites checkpoint","sprites fork","sprites exec","sprites services","sprites list","project-sprites"]}},"required":["topic"],"additionalProperties":false}"#
+priv const BASH_SCHEMA: str = r#"{"type":"object","properties":{"command":{"type":"string","minLength":1},"seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Time limit, 60 by default"}},"required":["command"],"additionalProperties":false}"#
+priv const NIX_SCHEMA: str = r#"{"type":"object","properties":{"code":{"type":"string","minLength":1,"description":"For example: lines = lib.splitString \"\\n\" (read \"/work/app.log\");\nbuiltins.length lines"},"seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Time limit, 60 by default"}},"required":["code"],"additionalProperties":false}"#
+priv const BLOOD_SCHEMA: str = r#"{"type":"object","properties":{"code":{"type":"string","minLength":1,"description":"Statements, for example: let out = bash(\"ls\")?\\nsay(out.text)?"},"seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Time limit, 60 by default"}},"required":["code"],"additionalProperties":false}"#
+priv const DEFINE_SCHEMA: str = r#"{"type":"object","properties":{"name":{"type":"string","pattern":"^[a-z][a-z0-9_]*$"},"source":{"type":"string","minLength":1}},"required":["name","source"],"additionalProperties":false}"#
+
+priv fn tool(name: str, place: Origin, schema: str, about: str) -> Tool { Tool { name: name.clone(), about: about.clone(), schema: schema.clone(), place } }
+
+priv fn guest_tools(options: Options) -> Vec<Tool> {
+    let bash = tool("bash", .Guest, BASH_SCHEMA, "Run a command in the persistent guest shell. Directory, variables and background jobs persist.")
+    if options.mode == Mode.Host { return [] }
+    if options.plain { return [bash] }
+    let tools: Vec<Tool> = []
+    if options.mode == Mode.Shell { tools.push(bash) }
+    if options.mode == Mode.Nix {
+        tools.push(tool("nix", .Guest, NIX_SCHEMA, "Evaluate one cell in the persistent Nix REPL. A cell holds bindings, then an optional expression whose value is shown. Names stay available."))
+    } else {
+        tools.push(tool("blood", .Guest, BLOOD_SCHEMA, "Run Blood statements as one cell. Values kept with save and accepted modules are available in later cells."))
+        tools.push(tool("define", .Guest, DEFINE_SCHEMA, "Add or replace a module of Blood functions, types and tests for later cells. It is accepted only if it compiles and all tests pass. Test names must differ from function names."))
+    }
+    tools.push(tool("rollback", .Guest, EMPTY_SCHEMA, "Discard edits and start a fresh guest at the last accepted snapshot."))
+    if !options.check.is_empty() {
+        tools.push(tool("check", .Guest, EMPTY_SCHEMA, "Run the project check on a copy of /work in a fresh guest. A pass accepts the current state."))
+    }
+    tools
+}
+
+priv fn session_tools(options: Options) -> Vec<Tool> {
+    let tools: Vec<Tool> = []
+    if options.nix { tools.push(tool("nix_inputs", .Host, EMPTY_SCHEMA, "Read locked flake inputs for this checkout using the Rust NixOS MCP server.")) }
+    if options.fly { tools.push(tool("fly_read", .Cloud, FLY_SCHEMA, "Read flyctl help for a topic, or list project Sprite names in the configured organization.")) }
+    if !options.files.is_empty() {
+        tools.push(if options.model == "local" {
+            tool("read", .Host, SMALL_READ_SCHEMA, "Read up to 60 lines of a selected file. Offset starts at line 1.")
+        } else { tool("read", .Host, READ_SCHEMA, "Read a selected text file. At most 2000 lines or 50 KB come at once. Continue with offset.") })
+        if options.edit { tools.push(tool("edit", .Host, EDIT_SCHEMA, "Replace text in a selected file. The old text must occur exactly once.")) }
+    }
+    let inspects = !options.plain && std.os.linux() && (options.mode == Mode.Host || options.host)
+    if inspects { tools.push(tool("service_snapshot", .Host, UNIT_SCHEMA, "Inspect a systemd unit and Nix store references on the host")) }
+    if options.memory { tools.push(tool("project_memory", .Memory, UNIT_SCHEMA, "Recall Ichnora service history")) }
+    for item in guest_tools(options) { tools.push(item.clone()) }
+    tools
+}
+
+/// The arguments of a call. Unknown names are refused, because a misspelled option would be ignored silently.
+priv fn open_arguments(input: str, names: Vec<str>) -> std.json.Doc fails { Trouble } {
+    let doc = std.json.Doc.new()
+    std.json.Doc.parse_into(mut doc, if input.trim().is_empty() { "{}" } else { input }) ?? fail Trouble { text: "The arguments are not valid JSON" }
+    if !doc.root().is_object() { fail Trouble { text: "The arguments must be a JSON object" } }
+    let known: u64 = 0
+    for name in names { if doc.root().get(name).is_some() { known += 1 } }
+    if doc.root().len() != known {
+        fail Trouble { text: if names.is_empty() { "This tool takes no arguments" } else { "Use only the arguments ${std.text.join(names, ", ")}" } }
+    }
+    doc
+}
+
+priv fn text_argument(doc: std.json.Doc, name: str, empty: bool) -> str fails { Trouble } {
+    let node = doc.root().get(name) ?? fail Trouble { text: "The argument $name is missing" }
+    let text = node.as_str() ?? fail Trouble { text: "The argument $name must be a string" }
+    if text.is_empty() && !empty { fail Trouble { text: "The argument $name must not be empty" } }
+    text
+}
+
+priv fn number_argument(doc: std.json.Doc, name: str, usual: u64, most: u64) -> u64 fails { Trouble } {
+    let node = doc.root().get(name) ?? return usual
+    if node.is_null() { return usual }
+    let value = node.as_u64() ?? 0
+    if value == 0 || value > most { fail Trouble { text: "The argument $name must be a whole number from 1 to $most" } }
+    value
+}
+
+/// Everything that a tool call can touch besides its arguments. `unit` ties the evidence to one service.
+priv struct Hands {
+    options: Options
+    tools: Vec<Tool>
+    unit: str = ""
+    guest: Guest = Guest { state: "", session: "" }
+}
+
+priv fn use_guest(mut guest: Guest, name: str, input: str) -> ToolResult needs { Model, Kernel, std.sys.Fs } fails { Trouble } {
+    if name == "bash" {
+        let doc = open_arguments(input, ["command", "seconds"])?
+        let seconds = number_argument(doc, "seconds", COMMAND_SECONDS, 600)?
+        return guest_call(mut guest, Order { op: "bash", text: text_argument(doc, "command", false)?, seconds })?
+    }
+    if name == "nix" || name == "blood" {
+        let doc = open_arguments(input, ["code", "seconds"])?
+        let seconds = number_argument(doc, "seconds", COMMAND_SECONDS, 600)?
+        let code = text_argument(doc, "code", false)?
+        return guest_call(mut guest, Order { op: "bash", text: cell(if name == "nix" { "nixr" } else { "cell run" }, code), seconds })?
+    }
+    if name == "define" {
+        let doc = open_arguments(input, ["name", "source"])?
+        let module = text_argument(doc, "name", false)?
+        let source = text_argument(doc, "source", false)?
+        if !module_name(module) { fail Trouble { text: "A module name has lower-case letters, digits and _, starts with a letter and is neither main nor rlm" } }
+        let result = guest_call(mut guest, Order { op: "bash", text: cell("cell define $module", source), seconds: DEFINE_SECONDS })?
+        if result.code == 0 && !result.failed { keep_module(mut guest, module, source) ?? fail Trouble { text: "The module could not be kept on the host" } }
+        return result
+    }
+    let _ = open_arguments(input, [])?
+    if name == "rollback" { return guest_call(mut guest, Order { op: "restore", seconds: 60 })? }
+    guest_call(mut guest, Order { op: "check", seconds: CHECK_SECONDS })?
+}
+
+/// The service that a call is about. With a bound service the model has nothing to choose.
+priv fn asked_unit(bound: str, input: str) -> str fails { Trouble } {
+    if bound.is_empty() { return text_argument(open_arguments(input, ["unit"])?, "unit", false)? }
+    let _ = open_arguments(input, [])?
+    bound.clone()
+}
+
+priv fn use_host(options: Options, bound: str, name: str, input: str) -> ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    if name == "read" {
+        let small = options.model == "local"
+        let doc = open_arguments(input, ["path", "offset", "limit"])?
+        let limit = number_argument(doc, "limit", if small { SMALL_LINES } else { PAGE_LINES }, 1_000_000)?
+        let path = session_file(options.files, text_argument(doc, "path", false)?)?
+        let text = read_file(path, number_argument(doc, "offset", 1, 1_000_000_000)?, std.num.min(limit, if small { SMALL_LINES } else { PAGE_LINES }), small)?
+        return ToolResult { id: "", text }
+    }
+    if name == "edit" {
+        let doc = open_arguments(input, ["path", "old", "new"])?
+        let file = text_argument(doc, "path", false)?
+        let path = session_file(options.files, file)?
+        let change = edit_file(path, file, Edit { old: text_argument(doc, "old", false)?, new: text_argument(doc, "new", true)? })?
+        return ToolResult { id: "", text: "Edited $file.", change }
+    }
+    let text = match name {
+        "service_snapshot" => service_snapshot(asked_unit(bound, input)?)?
+        "project_memory" => {
+            let unit = asked_unit(bound, input)?
+            if !service_name(unit) { fail Trouble { text: "Expected a simple system service name ending in .service" } }
+            recall("NixOS service $unit")?
+        }
+        "fly_read" => fly_read(text_argument(open_arguments(input, ["topic"])?, "topic", false)?)?
+        _ => {
+            let _ = open_arguments(input, [])?
+            locked_inputs(installed("mcp-nixos")?, ".")?
+        }
+    }
+    ToolResult { id: "", text }
+}
+
+priv fn dispatch(mut hands: Hands, call: Call) -> ToolResult needs { Model, Kernel, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    for item in hands.tools {
+        if item.name != call.name { continue }
+        if item.place != Origin.Guest { return use_host(hands.options, hands.unit, call.name, call.input)? }
+        return use_guest(mut hands.guest, call.name, call.input)?
+    }
+    fail Trouble { text: "Tool ${call.name} not found" }
+}
+
+/// A failed call becomes a result, so the model can react to it.
+priv fn perform(mut hands: Hands, call: Call) -> ToolResult needs { Model, Kernel, Meter, Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } {
+    Meter.note(.Action { name: call.name.clone() })
+    Screen.start(call.name, call.input)
+    let result = dispatch(mut hands, call) catch { Trouble { text } => ToolResult { id: "", text, failed: true } }
+    Meter.note(.Result { failed: result.failed, code: result.code })
+    Screen.result(call.name, call.input, result)
+    ToolResult { id: call.id.clone(), ..result }
+}
+
+test "every schema is valid JSON and a session has only the tools that it asked for" {
+    let options = Options { model: "m", mode: .Shell, check: "make", nix: true, fly: true, memory: true, edit: true, host: true, files: ["a"] }
+    let names: Vec<str> = []
+    for item in session_tools(options) {
+        assert std.json.Doc.parse(item.schema)?.root().is_object()
+        names.push(item.name.clone())
+    }
+    for name in ["nix_inputs", "fly_read", "read", "edit", "project_memory", "bash", "blood", "define", "rollback", "check"] { assert names.contains(name) }
+    assert std.json.Doc.parse(NIX_SCHEMA)?.root().is_object()
+    let plain = session_tools(Options { model: "m", mode: .Shell, plain: true })
+    assert plain.len() == 1 && plain[0].name == "bash"
+}
+
+test "a guest mode offers only its own languages and host tools only on request" {
+    let offered: fn(Options) -> str = { options =>
+        let names: Vec<str> = []
+        for item in session_tools(options) { names.push(item.name.clone()) }
+        std.text.join(names, " ")
+    }
+    assert offered(Options { model: "m", mode: .Shell, check: "make" }) == "bash blood define rollback check"
+    assert offered(Options { model: "m", mode: .Blood, check: "make" }) == "blood define rollback check"
+    assert offered(Options { model: "m", mode: .Nix, check: "make" }) == "nix rollback check"
+    let snapshot = if std.os.linux() { " service_snapshot" } else { "" }
+    assert offered(Options { model: "m", mode: .Nix, host: true, files: ["a"] }) == "read$snapshot nix rollback"
+    assert offered(Options { model: "m", files: ["a"] }) == "read$snapshot"
+    let guided = Options { model: "m", plain: true, skills: ["nixos-mcp-rust", "ichnora-memory"] }
+    assert offered(guided).is_empty() && offered(Options { nix: true, ..guided }) == "nix_inputs"
+}
+
+test "arguments are checked before a tool runs" {
+    assert text_argument(open_arguments("{\"command\":\"ls\"}", ["command", "seconds"])?, "command", false)? == "ls"
+    assert number_argument(open_arguments("{}", [])?, "seconds", 60, 600)? == 60
+    for input in ["[]", "{", "{\"comand\":\"ls\"}"] { assert (try open_arguments(input, ["command"])) is .Err(_) }
+    let odd = open_arguments("{\"a\":1,\"b\":\"\",\"c\":601,\"d\":1.5}", ["a", "b", "c", "d"])?
+    assert (try text_argument(odd, "a", false)) is .Err(_) && (try text_argument(odd, "b", false)) is .Err(_)
+    assert (try number_argument(odd, "c", 60, 600)) is .Err(_) && (try number_argument(odd, "d", 60, 600)) is .Err(_)
+    assert text_argument(odd, "b", true)?.is_empty()
+}

@@ -1,0 +1,214 @@
+/// The copy of the project that a guest works on, and the directory that holds it on the host.
+namespace nix_store_shopper
+
+priv shareable extern service Posix {
+    fn umask(mask: u32) -> u32 = "umask"
+    fn symlink(target: std.ffi.CStr, link: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlink"
+}
+
+/// The state of a process and its start time in clock ticks since boot. None when the text is no stat file.
+priv fn process_facts(stat: str) -> Option<(str, str)> {
+    let end = std.text.rfind(stat, ")") ?? return .None
+    let fields = stat[std.num.min(end + 2, stat.len())..stat.len()].clone().split(" ")
+    if fields.len() < 20 { .None } else { .Some((fields[0].clone(), fields[19].clone())) }
+}
+
+priv fn ended(state: str) -> bool { state == "Z" || state == "X" }
+
+/// The start time of a process, also when it ended and nobody has asked for its result yet.
+priv fn born(pid: str) -> str needs { std.sys.Fs } {
+    if process_facts(std.sys.Fs.read_text("/proc/$pid/stat") ?? "") is .Some((_, start)) { start } else { "" }
+}
+
+/// The start time of a live process. A PID alone can be reused.
+priv fn start_time(pid: str) -> str needs { std.sys.Fs } {
+    let .Some((state, start)) = process_facts(std.sys.Fs.read_text("/proc/$pid/stat") ?? "") else { return "" }
+    if ended(state) { "" } else { start }
+}
+
+/// Whether the owner of a session is gone. What cannot be read proves nothing, so the session stays.
+priv fn abandoned(processes: str, pid: str, start: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("$processes/$pid/stat") catch {
+        std.sys.IoError { kind, .. } => return kind == std.sys.IoKind.NotFound
+        std.Malformed { .. } => return false
+    }
+    let .Some((state, since)) = process_facts(stat) else { return false }
+    ended(state) || since != start
+}
+
+/// The process and its start time in the name of a session directory.
+priv fn session_owner(name: str) -> Option<(str, str)> {
+    let parts = name.split("-")
+    if parts.len() != 4 || parts[0] != "session" || parts[3].len() != 6 { return .None }
+    if (std.num.parse_u64(parts[1]) ?? 0) == 0 || (std.num.parse_u64(parts[2]) ?? 0) == 0 { return .None }
+    .Some((parts[1].clone(), parts[2].clone()))
+}
+
+/// Numbers and start times of processes repeat after a restart of the computer.
+priv fn boot_id() -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? "").trim() }
+
+/// The stat line of the local model behind a session and the boot it belongs to, so that it can be stopped after
+/// the chat was killed.
+priv const SERVER_FILE: str = "server"
+
+/// False when the record cannot be read now or the server cannot be stopped.
+priv fn stop_left_server(session: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let facts = std.sys.Fs.read_text("$session/$SERVER_FILE") catch {
+        std.sys.IoError { kind, .. } => return kind == std.sys.IoKind.NotFound
+        std.Malformed { .. } => return true
+    }
+    let .Some((_, start)) = process_facts(facts) else { return true }
+    let boot = boot_id()
+    if boot.is_empty() { return false }
+    if !facts.trim().ends_with(" $boot") { return true }
+    end_process(Owned { pid: std.num.parse_u64(facts.split(" ")[0]) ?? 0, start })
+}
+
+/// Remove what a killed chat left behind. Its session moves away first, so a server that is still starting gives up.
+/// The new name belongs to this process, so a later chat goes on when this one is killed in between or cannot read the record.
+priv fn remove_abandoned(state: str) needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let own = "${std.sys.Process.pid()}"
+    for entry in std.sys.Fs.list(state) ?? [] {
+        let .Some((pid, start)) = session_owner(entry.name) else { continue }
+        if !abandoned("/proc", pid, start) { continue }
+        let taken = "$state/${session_name(own, start_time(own))?}"
+        std.sys.Fs.rename("$state/${entry.name}", taken) ?? continue
+        if stop_left_server(taken) { discard(taken) }
+    }
+}
+
+/// Without the start time nobody could tell later whether the session is still in use.
+priv fn session_name(pid: str, start: str) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    if start.is_empty() && std.os.linux() { fail std.sys.io(.Invalid, "/proc/$pid/stat") }
+    "session-$pid-$start-${random_name()?}"
+}
+
+/// The state directory without what killed chats left behind.
+priv fn clean_state() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
+    let state = state_directory()
+    make_private(state)?
+    remove_abandoned(state)?
+    state
+}
+
+/// A private directory for this run in a state directory that exists.
+priv fn open_session(state: str) -> str needs { Cleanup, std.sys.Process, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let pid = "${std.sys.Process.pid()}"
+    let session = "$state/${session_name(pid, start_time(pid))?}"
+    temporary_directory(session)?
+    session
+}
+
+priv fn random_name() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let name = ""
+    for byte in std.sys.Random.bytes(6) ?? fail std.sys.io(.Invalid, "random numbers") {
+        let at = byte.to_u64() % letters.len()
+        name.push(letters[at..at + 1])
+    }
+    name
+}
+
+priv fn state_directory() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    "${std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"}/nix-store-shopper"
+}
+
+/// Private to the user like everything below the state directory. Another chat can create it at the same time.
+priv fn make_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.create_dir_mode(path, 0o700) catch {
+        error => if (try std.sys.Fs.list(path)) is .Err(_) { fail error }
+    }
+}
+
+/// Run Git and keep its output as bytes, because names in a repository can have any encoding.
+priv fn git_bytes(root: str, args: Vec<str>, scratch: str) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.env = .Some(child_environment([]))
+    std.sys.in_dir(mut cmd, root)
+    cmd.stdout = .File { path: scratch.clone() }
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != std.sys.Exit.Code(0) { fail std.sys.io(.Invalid, "git ${args[0]}") }
+    std.sys.Fs.read(scratch)?
+}
+
+priv fn tracked_files(root: str, scratch: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let text = std.text.from_utf8(git_bytes(root, ["ls-files", "-z", "--cached", "--deduplicate"], scratch)?) ?? fail Trouble { text: "The shell supports only UTF-8 file names" }
+    let names: Vec<str> = []
+    for name in text.split("\0") { if !name.is_empty() { names.push(name.clone()) } }
+    names
+}
+
+/// Their names can have any encoding, because nothing but their number leaves this function.
+priv fn count_untracked(root: str, scratch: str) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let count: u64 = 0
+    for byte in git_bytes(root, ["ls-files", "-z", "--others", "--exclude-standard"], scratch)? { if byte == 0 { count += 1 } }
+    count
+}
+
+/// A link can hold any bytes. It is copied and never followed.
+priv fn copy_link(source: str, copy: str) needs { std.sys.FsSys, Posix } fails { std.os.Errno, std.Malformed } {
+    let target: Vec<u8> = Vec.filled<u8>(4096, 0)
+    let length = std.sys.FsSys.readlink(source, mut target)?.to_u64()
+    if length >= target.len() { fail std.Malformed { at: length } }
+    provide { std.mem.Arena } {
+        let _ = Posix.symlink(std.ffi.CStr.from_bytes(target[0..length])?, std.ffi.CStr.from_str(copy)?)?
+    }
+}
+
+/// Copy one tracked file. A deleted one and one below a link, which belongs to another place, are left out.
+priv fn seed_file(root: str, file: str, copy: str) needs { Cleanup, std.sys.Fs, std.sys.FsSys, Posix } fails { std.sys.IoError, Trouble } {
+    let source = "$root/$file"
+    let stat = std.sys.Fs.lstat(source) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        std.sys.IoError { kind: .NotDir, .. } => return
+        std.sys.IoError { kind, .. } => fail Trouble { text: "The file $file could not be read (${kind.message()})" }
+    }
+    if stat.kind != std.sys.FileKind.File && stat.kind != std.sys.FileKind.Symlink { return }
+    let parent = std.path.parent(source) ?? root
+    if std.sys.Fs.resolve(parent)? != parent { return }
+    Cleanup.enter()?
+    defer Cleanup.leave()
+    std.sys.Fs.make_dir_all(std.path.parent(copy) ?? "/")?
+    if stat.kind == std.sys.FileKind.File {
+        let _ = std.sys.Fs.copy_file(source, copy)?
+    } else {
+        copy_link(source, copy) ?? fail Trouble { text: "The link $file could not be copied" }
+    }
+}
+
+/// Copy the tracked files as they are now, including uncommitted edits. Returns the root and the number of untracked files.
+priv fn seed_project(directory: str, session: str) -> (str, u64) needs { Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, Posix } fails { std.sys.IoError, Trouble } {
+    let scratch = "$session/names"
+    let absent = "The shell needs a Git checkout to select project files"
+    let top = git_bytes(directory, ["rev-parse", "--show-toplevel"], scratch) ?? fail Trouble { text: absent }
+    let name = std.text.from_utf8(top) ?? fail Trouble { text: "The shell supports only UTF-8 file names" }
+    let root = std.sys.Fs.resolve(std.text.strip_suffix(name, "\n") ?? name)?
+    for file in tracked_files(root, scratch)? { seed_file(root, file, "$session/seed/$file")? }
+    let untracked = count_untracked(root, scratch)?
+    std.sys.Fs.remove(scratch)?
+    (root, untracked)
+}
+
+/// A system that has no random numbers to give.
+priv layer NoRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: 5 } }
+}
+
+test "a session whose owner could not be found again does not start" {
+    provide { std.sys.Random.Fixed } {
+        assert session_owner(session_name("12", "345")?) == .Some(("12", "345"))
+        if std.os.linux() { assert (try session_name("12", "")) is .Err(_) }
+    }
+    provide { NoRandom } { assert (try session_name("12", "345")) is .Err(_) }
+}
+
+test "only a complete session name has an owner" {
+    assert session_owner("session-12-345-abc123") == .Some(("12", "345"))
+    for name in ["session-12-345-abc", "session-0-345-abc123", "session-12--abc123", "library", "session-12-345-abc123-x"] {
+        assert session_owner(name).is_none()
+    }
+}

@@ -1,0 +1,85 @@
+/// The options of a chat. Host writes and network tools stay out of guest sessions.
+namespace nix_store_shopper
+
+@derive(Copy, Eq, Show)
+priv enum Mode { Host, Shell, Blood, Nix }
+
+priv fn mode_name(mode: Mode) -> str { match mode { .Host => "host", .Shell => "shell", .Blood => "blood", .Nix => "nix-rlm" } }
+
+@derive(Eq, Show)
+priv struct Options {
+    model: str = ""
+    mode: Mode = Mode.Host
+    check: str = ""
+    effort: str = ""
+    plain: bool = false
+    edit: bool = false
+    memory: bool = false
+    fly: bool = false
+    nix: bool = false
+    host: bool = false
+    skills: Vec<str> = []
+    files: Vec<str> = []
+}
+
+priv fn refuse(text: str) -> str fails { Trouble } { fail Trouble { text: text.clone() } }
+
+priv fn parse_options(args: Vec<str>) -> Options fails { Trouble } {
+    if args.is_empty() { refuse("Name a model. Run shopper providers for the known providers")? }
+    let o = Options { model: args[0].clone() }
+    let modes: u64 = 0
+    let at: u64 = 1
+    while at < args.len() {
+        let arg = args[at].clone()
+        let next = if at + 1 < args.len() { args[at + 1].clone() } else { "" }
+        at += 1
+        match arg {
+            "--shell" => { o.mode = .Shell; modes += 1 }
+            "--blood" => { o.mode = .Blood; modes += 1 }
+            "--nix-rlm" => { o.mode = .Nix; modes += 1 }
+            "--plain" => o.plain = true
+            "--edit" => o.edit = true
+            "--memory" => o.memory = true
+            "--fly" => o.fly = true
+            "--nix" => o.nix = true
+            "--host" => o.host = true
+            "--check" => {
+                if next.is_empty() || next.starts_with("--") { refuse("Use --shell, --blood or --nix-rlm with --check COMMAND")? }
+                o.check = next
+                at += 1
+            }
+            "--effort" => {
+                let efforts: Vec<str> = ["low", "medium", "high", "xhigh", "max"]
+                if !efforts.contains(next) { refuse("Use --effort with low, medium, high, xhigh, max")? }
+                o.effort = next
+                at += 1
+            }
+            "--skill" => {
+                o.skills.push(next)
+                at += 1
+            }
+            _ => {
+                if arg.starts_with("--skill=") {
+                    o.skills.push(std.text.strip_prefix(arg, "--skill=") ?? "")
+                } else if arg.starts_with("--") { refuse("Unknown chat option $arg")? } else { o.files.push(arg) }
+            }
+        }
+    }
+    let guest = o.mode != Mode.Host
+    if modes > 1 { refuse("Choose one of --shell, --blood and --nix-rlm")? }
+    if guest && (o.edit || o.fly) { refuse("Use a guest mode without --edit or --fly")? }
+    if !guest && !o.check.is_empty() { refuse("Use --shell, --blood or --nix-rlm with --check COMMAND")? }
+    if !guest && o.host { refuse("Use --host with a guest mode. Other sessions always run on the host")? }
+    if o.plain && guest && o.mode != Mode.Shell { refuse("Use --plain with --shell")? }
+    o
+}
+
+test "options select one mode and keep host access out of the guest" {
+    let o = parse_options(["claude-haiku-5-5", "--shell", "--check", "just check", "--effort", "low", "--skill", "blood", "--skill=rlm", "--memory", "a.nix"])?
+    assert o == Options { model: "claude-haiku-5-5", mode: .Shell, check: "just check", effort: "low", skills: ["blood", "rlm"], memory: true, files: ["a.nix"] }
+    let refused: Vec<Vec<str>> = [
+        [], ["m", "--shell", "--blood"], ["m", "--shell", "--shell"], ["m", "--shell", "--edit", "a"], ["m", "--shell", "--fly"], ["m", "--blood", "--edit", "a"], ["m", "--blood", "--fly"], ["m", "--nix-rlm", "--edit", "a"], ["m", "--nix-rlm", "--fly"], ["m", "--check", "x"],
+        ["m", "--shell", "--check"], ["m", "--shell", "--check", "--plain"], ["m", "--host"], ["m", "--blood", "--plain"], ["m", "--effort", "huge"], ["m", "--effort"], ["m", "--yolo"],
+    ]
+    for args in refused { assert (try parse_options(args)) is .Err(_) }
+}

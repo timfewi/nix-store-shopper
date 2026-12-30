@@ -1,0 +1,55 @@
+/// The agent loop: ask the model, run its tools, send the results back, until the model is done.
+namespace nix_store_shopper
+
+/// A conversation. The history only grows. It also keeps what a failed turn found, so the user can go on.
+priv struct Talk {
+    outline: Outline
+    calls: u64
+    history: Vec<str> = []
+}
+
+/// The last answer of a turn. `trouble` tells the user why there is none.
+priv struct Closing {
+    answer: str = ""
+    used: Vec<str> = []
+    trouble: str = ""
+}
+
+priv fn stop_name(stop: Stop) -> str {
+    match stop { .Done => "stop", .Calls => "toolUse", .Length => "length", .Error => "error" }
+}
+
+priv fn explain(answer: Answer, local: bool) -> str {
+    if answer.stop == Stop.Length { return if local { "Local response reached the token limit." } else { "The response reached the token limit of the model." } }
+    let text = answer.error.clone()
+    if local && (text.contains("context") || text.contains("exceeds") || text.contains("too long")) {
+        return "Local context exhausted. Start a new session with less input."
+    }
+    "Incomplete model turn. Check the provider and model. ${text[0..text.floor_char_boundary(std.num.min(text.len(), 600))]}"
+}
+
+priv fn run_turn(mut talk: Talk, mut hands: Hands, message: str) -> Closing needs { Model, Kernel, Meter, Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } {
+    let wire = talk.outline.wire
+    let input = Input.Prompt { text: message.clone() }
+    let used: Vec<str> = []
+    for _ in 0..talk.calls {
+        let answer = Model.answer(talk.outline, talk.history, input, true)
+        Meter.note(.Stop { reason: stop_name(answer.stop) })
+        talk.history.push(encode_input(wire, input, false))
+        if answer.stop == Stop.Error || answer.stop == Stop.Length {
+            return Closing { used, trouble: explain(answer, talk.outline.provider == "local") }
+        }
+        if !answer.raw.is_empty() { talk.history.push(answer.raw.clone()) }
+        if answer.calls.is_empty() { return Closing { answer: answer.text.clone(), used } }
+        let results: Vec<ToolResult> = []
+        for call in answer.calls {
+            used.push(call.name.clone())
+            results.push(perform(mut hands, call))
+        }
+        input = .Results { results }
+    }
+    Meter.note(.Limit)
+    Meter.note(.Stop { reason: "error" })
+    talk.history.push(encode_input(wire, input, false))
+    Closing { used, trouble: "Turn reached the model call limit." }
+}

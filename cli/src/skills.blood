@@ -1,0 +1,90 @@
+/// The guides that a session can load. They change what a model knows and never grant a tool.
+namespace nix_store_shopper
+
+@derive(std.Json)
+priv struct Catalog {
+    enabled: Vec<str>
+    aliases: Map<str, str>
+}
+
+@derive(Eq, Show)
+priv struct Skill {
+    name: str
+    about: str
+    body: str
+}
+
+/// A skill starts with a header that holds its name and one line about its use.
+priv fn parse_skill(name: str, text: str) -> Option<Skill> {
+    let start = "---\nname: $name\ndescription: "
+    if !text.starts_with(start) { return .None }
+    let rest = text[start.len()..text.len()].clone()
+    let end = rest.find("\n---\n") ?? return .None
+    let about = rest[0..end].clone()
+    let body = rest[end + 5..rest.len()].trim()
+    if about.is_empty() || about.contains("\n") || body.is_empty() { return .None }
+    .Some(Skill { name: name.clone(), about, body })
+}
+
+priv fn plain_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for c in name.chars() { if !"abcdefghijklmnopqrstuvwxyz0123456789-".contains(std.text.from_scalar(c)) { return false } }
+    true
+}
+
+priv fn read_catalog() -> Catalog needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    let catalog = std.json.decode<Catalog>(std.sys.Fs.read_text("${library()?}/skills/catalog.json") ?? "") ?? fail Trouble { text: "Invalid skill catalog" }
+    for name in catalog.enabled { if !plain_name(name) { fail Trouble { text: "Invalid skill catalog" } } }
+    catalog
+}
+
+priv fn load_skill(name: str) -> Skill needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    let text = std.sys.Fs.read_text("${library()?}/skills/$name/SKILL.md") ?? ""
+    let .Some(skill) = parse_skill(name, text) else { fail Trouble { text: "Invalid skill document for $name" } }
+    skill
+}
+
+priv fn all_skills() -> Vec<Skill> needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    let skills: Vec<Skill> = []
+    for name in read_catalog()?.enabled { skills.push(load_skill(name)?) }
+    skills
+}
+
+priv fn list_skills() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    let lines: Vec<str> = []
+    for skill in all_skills()? { lines.push("${skill.name}  ${skill.about}") }
+    std.text.join(lines, "\n")
+}
+
+/// Every selected skill once, under its own name and in the order of the options.
+priv fn chosen_skills(catalog: Catalog, wanted: Vec<str>) -> Vec<str> fails { Trouble } {
+    let chosen: Vec<str> = []
+    for given in wanted {
+        let name = catalog.aliases.get(given) ?? given.clone()
+        if !catalog.enabled.contains(name) { fail Trouble { text: "Unknown or missing skill. Run shopper skills." } }
+        if !chosen.contains(name) { chosen.push(name) }
+    }
+    chosen
+}
+
+priv fn select_skills(names: Vec<str>) -> Vec<Skill> needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    let skills: Vec<Skill> = []
+    if names.is_empty() { return skills }
+    for name in chosen_skills(read_catalog()?, names)? { skills.push(load_skill(name)?) }
+    skills
+}
+
+test "an alias selects its skill once and unknown names are refused" {
+    let catalog = std.json.decode<Catalog>("{\"enabled\":[\"blood\",\"sangulum-build\"],\"aliases\":{\"sangulum.build\":\"sangulum-build\",\"old\":\"removed\"}}")?
+    let chosen = chosen_skills(catalog, ["sangulum.build", "blood", "sangulum-build"])?
+    assert chosen == ["sangulum-build", "blood"] && chosen_skills(catalog, [])?.is_empty()
+    for bad in ["", "../outside", "unknown", "old"] { assert (try chosen_skills(catalog, [bad.clone()])) is .Err(_) }
+}
+
+test "a skill needs its own name, one line about it and a body" {
+    let good = "---\nname: a\ndescription: About a.\n---\n\n# A\n"
+    assert parse_skill("a", good) == .Some(Skill { name: "a", about: "About a.", body: "# A" })
+    for bad in ["", "# A", "---\nname: b\ndescription: x\n---\nx", "---\nname: a\ndescription: x\nmore\n---\nx", "---\nname: a\ndescription: x\n---\n"] {
+        assert parse_skill("a", bad).is_none()
+    }
+}

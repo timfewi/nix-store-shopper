@@ -1,6 +1,6 @@
 namespace nix_store_shopper
 
-priv fn library() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+priv fn bridge_library() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     let bin = std.path.parent(std.sys.Process.self_path()?) ?? "."
     let lib = if std.sys.Fs.exists("$bin/lib/agent.mjs")? { "$bin/lib" } else { "$bin/../lib" }
     if !std.sys.Fs.exists("$lib/agent.mjs")? { fail std.sys.io(.NotFound, "Pi bridge") }
@@ -8,7 +8,7 @@ priv fn library() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.I
 }
 
 priv fn bridge(args: Vec<str>) -> std.sys.Command needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let lib = library()?
+    let lib = bridge_library()?
     let cmd = std.sys.command("$lib/node")
     let keys: Vec<str> = ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"]
     if args.contains("--memory") { keys.push("ICHNORA_SOCKET") }
