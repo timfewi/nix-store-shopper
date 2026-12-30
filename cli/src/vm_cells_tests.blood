@@ -33,11 +33,6 @@ test "Blood cells share typed values, modules and sub-queries" {
         let unknown = blood_cell(mut m, "run", "say(missing)?")?
         assert unknown.code == 65 && unknown.text.contains("unbound_name")
 
-        let guide = guest_prompt(.Blood, "", false, false, [])
-        let at = guide.find("Example: ")?
-        let rest = guide[at + 9..guide.len()].clone()
-        let example = rest[0..rest.find(" logs\")?")? + 8].clone()
-        assert example.starts_with("let run = ") && blood_cell(mut m, "run", example)?.text.starts_with("0 logs\n[exit 0")
         let parsed = blood_cell(mut m, "run", "let run = bash(r#\"echo \"$$((40 + 2))\" | tr -d '\\n'\"#)?\nsay(\"$${std.num.parse_u64(run.text)? + 1} $${std.num.parse_u64(\"x\") ?? 7} $$$$\")?")?
         assert parsed.text.starts_with("43 7 $$\n[exit 0")
         let docs = shell(mut m, "blood guide language | head -1; cd ~/session && blood map --sig std/text.blood | grep -c 'fn std.text.trim'")?.text

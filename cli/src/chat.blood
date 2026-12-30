@@ -52,7 +52,7 @@ priv fn footer(options: Options, spent: Spent) -> str {
     std.text.join(parts, " · ")
 }
 
-priv fn place_name(mode: Mode) -> str { match mode { .Host => "host", .Shell => "guest shell", .Blood => "Blood kernel", .Nix => "Nix REPL" } }
+priv fn place_name(mode: Mode) -> str { match mode { .Host => "host", .Shell => "guest shell", .Blood => "RLM kernel", .Nix => "Nix REPL" } }
 
 priv fn ready_line(options: Options, hands: Hands, skills: Vec<Skill>) -> str {
     let parts: Vec<str> = ["Ready", options.model.clone()]

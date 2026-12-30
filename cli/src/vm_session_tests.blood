@@ -48,13 +48,12 @@ test "a chat exports checked patches only and leaves the checkout alone" {
 }
 
 @tag("vm") @timeout(ms: 240000)
-test "a Blood session and a Nix session act through cells" {
+test "a session with the RLM kernel and a Nix session change the project" {
     provide { std.sys.Host } {
         let bench = open_bench()?
         defer discard(bench.root)
-        let blood = run_chat(bench, bench.program, ["offline", "--blood", "--check", VALUE_CHECK], "say(bash(\"cat value\")?.text)?\nstd.sys.write_text(\"value\", \"good\\n\")?\n/quit\n", [])?
-        assert blood.code == 0 && blood.out.contains("Blood kernel") && blood.out.contains("[blood]") && !blood.out.contains("\n$$ ")
-        assert blood.out.contains("\nbad\n") && blood.out.contains("Patch · check passed · value · git -C ")
+        let blood = run_chat(bench, bench.program, ["offline", "--blood", "--check", VALUE_CHECK], "cat value\necho good > value\n/quit\n", [])?
+        assert blood.code == 0 && blood.out.contains("RLM kernel") && blood.out.contains("\nbad\n") && blood.out.contains("Patch · check passed · value · git -C ")
         let run = run_chat(bench, bench.program, ["offline", "--nix-rlm", "--check", VALUE_CHECK], "write \"/work/value\" (builtins.replaceStrings [ \"bad\" ] [ \"good\" ] (read \"/work/value\"))\n/quit\n", [])?
         assert run.code == 0 && run.out.contains("Nix REPL") && run.out.contains("[nix]") && run.out.contains("\nwrote /work/value\n") && run.out.contains("Patch · check passed · value · git -C ")
         let report = measured(run.err)

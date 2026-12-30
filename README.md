@@ -64,11 +64,11 @@ nix run .#with-guest -- chat local --blood
 nix run .#with-guest -- chat local --shell --check 'cd cli && blood --frozen test --skip-tag program,vm'
 ```
 
-| Mode        | The model acts through       | State between steps                  |
-| ----------- | ---------------------------- | ------------------------------------ |
-| `--shell`   | Bash, Blood cells and `nixr` | Shell variables, files, saved values |
-| `--nix-rlm` | A persistent Nix REPL        | Every name                           |
-| `--blood`   | Compiled Blood cells         | Saved values and tested modules      |
+| Mode        | The model acts through            | State between steps                  |
+| ----------- | --------------------------------- | ------------------------------------ |
+| `--shell`   | Bash, Blood cells and `nixr`      | Shell variables, files, saved values |
+| `--nix-rlm` | A persistent Nix REPL             | Every name                           |
+| `--blood`   | Bash and the RLM kernel           | Shell variables, files, one text     |
 
 The `with-guest` package adds about 4 GiB for Clang, QEMU and nixpkgs. The
 default package omits it. In a checkout run `just guest` once and then
@@ -114,12 +114,35 @@ The names are lost when a cell exceeds its time limit, after a rollback and at
 the end of the chat. Use `bash "rg ..."` for large files, because Nix splits
 text far more slowly.
 
+### The RLM kernel
+
+`--blood` adds the kernel of [rlm.blood](https://github.com/timfewi/rlm.blood) to
+Bash. It keeps one text of up to 64 MiB outside the conversation.
+
+| Tool      | Purpose                                                                     |
+| --------- | --------------------------------------------------------------------------- |
+| `load`    | Make a file the text of the kernel, for example `/work/app.log` or `/out/3` |
+| `execute` | Compile a cell and run it over the text. The result is one number           |
+| `slice`   | Show up to 4096 bytes                                                       |
+| `ask`     | Put up to 4096 bytes and a question to a fresh model context                |
+
+```blood
+pub fn main(ctx: [u8]) -> u64 { ctx.count_byte('\n') }
+```
+
+[jit-blood](https://github.com/timfewi/jit-blood) compiles a cell within
+milliseconds. It knows numbers and byte slices and neither lists, files nor
+output, so commands and edits go through Bash. Positions are byte offsets in the
+file, also when it is no UTF-8. `load` then shows `?` for every byte outside ASCII.
+The kernel limits the work of a
+cell. One that reads each byte once covers about 10 MB, a more thorough one 1 or
+2 MB. A new shell keeps the text and a
+rollback discards it. The revision of the kernel is pinned in `flake.lock`. Use
+`nix flake update rlm-blood` to move to its latest version.
+
 ### Blood cells
 
-With `--blood`, compiled cells are the only way to act. The model calls
-`bash("COMMAND")?` inside a cell.
-
-The `blood` tool runs statements as one cell and `define` keeps a module of
+In `--shell` the `blood` tool runs statements as one cell and `define` keeps a module of
 functions, types and tests for later cells.
 
 ```blood

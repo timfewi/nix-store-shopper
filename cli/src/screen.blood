@@ -55,7 +55,8 @@ priv fn plain_start(page: Page, tool: str, input: str) -> str {
 priv fn plain_heading(page: Page, tool: str, input: str) -> str {
     match tool {
         "bash" => "$$ ${argument(input, "command")}\n"
-        "blood" | "nix" => "[$tool]\n${argument(input, "code")}\n"
+        "blood" | "nix" | "execute" => "[$tool]\n${argument(input, "code")}\n"
+        "ask" => "[ask]\n${argument(input, "question")}\n"
         "define" => "[define ${argument(input, "name")}]\n"
         _ => if page.live || page.guest { "[$tool] " } else { "" }
     }
@@ -261,6 +262,7 @@ test "the plain form keeps the lines that scripts read" {
     assert plain_start(guest, "bash", "{\"command\":\"ls\"}") == "$$ ls\n"
     assert plain_start(guest, "nix", "{\"code\":\"1 + 1\"}") == "[nix]\n1 + 1\n"
     assert plain_start(guest, "define", "{\"name\":\"m\"}") == "[define m]\n"
+    assert plain_start(guest, "ask", "{\"question\":\"Why?\",\"start\":0,\"end\":9}") == "[ask]\nWhy?\n"
     assert plain_start(guest, "check", "{}") == "[check] " && plain_start(Page {}, "read", "{}").is_empty()
     let ending = Ending { answer: "done", used: ["read"], note: "Patch · x" }
     assert plain_finish(Page {}, ending) == "[read] done\n\nPatch · x\n"

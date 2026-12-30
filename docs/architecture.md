@@ -122,8 +122,19 @@ its shell and could fake a result. A module is therefore offered to the user
 only after the tests passed in a fresh guest. If they fail there, the chat
 puts the previous version back. The program never writes to the library.
 
-`--blood` removes the `bash` tool, so every action is a cell. `--nix-rlm`
-offers a single `nix` tool instead. A Nix cell is evaluated like `let` with its
+`--blood` replaces these cells with [rlm.blood](https://github.com/timfewi/rlm.blood).
+The guest agent starts its kernel `rlm-blood` with the first request, as the
+unprivileged user of the shell, and speaks its JSON lines. The kernel holds one
+text and compiles each cell with a JIT, so a cell takes milliseconds but returns
+a single number and can neither run commands nor edit files. Bash does that. For
+a sub-query the agent takes the slice from the kernel and asks the host itself,
+like an `ask` in the shell and with the same budget. It does not use the
+`host_request` of the kernel, which forwards only 64 questions in its life.
+A cell cannot run forever because the kernel limits its work. If a request still
+exceeds its time limit or the kernel ends, the next request starts a new one
+without a text.
+
+`--nix-rlm` offers a single `nix` tool instead. A Nix cell is evaluated like `let` with its
 bindings and an optional body, and the names are added to the scope of a
 persistent `nix repl`. Nix itself parses each cell, so the shell function
 `nixr` only locates the body. `bash`, `ask`, `read` and `write` use

@@ -11,6 +11,10 @@ priv const FLY_SCHEMA: str = r#"{"type":"object","properties":{"topic":{"type":"
 priv const BASH_SCHEMA: str = r#"{"type":"object","properties":{"command":{"type":"string","minLength":1},"seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Time limit, 60 by default"}},"required":["command"],"additionalProperties":false}"#
 priv const NIX_SCHEMA: str = r#"{"type":"object","properties":{"code":{"type":"string","minLength":1,"description":"For example: lines = lib.splitString \"\\n\" (read \"/work/app.log\");\nbuiltins.length lines"},"seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Time limit, 60 by default"}},"required":["code"],"additionalProperties":false}"#
 priv const BLOOD_SCHEMA: str = r#"{"type":"object","properties":{"code":{"type":"string","minLength":1,"description":"Statements, for example: let out = bash(\"ls\")?\\nsay(out.text)?"},"seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Time limit, 60 by default"}},"required":["code"],"additionalProperties":false}"#
+priv const LOAD_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"For example /work/app.log or /out/3"}},"required":["path"],"additionalProperties":false}"#
+priv const SLICE_SCHEMA: str = r#"{"type":"object","properties":{"start":{"type":"integer","minimum":0,"description":"First byte"},"end":{"type":"integer","minimum":0,"description":"Byte after the last one, at most start + 4096"}},"required":["start","end"],"additionalProperties":false}"#
+priv const EXECUTE_SCHEMA: str = r#"{"type":"object","properties":{"code":{"type":"string","minLength":1,"description":"For example: pub fn main(ctx: [u8]) -> u64 { ctx.count_byte('\n') }"}},"required":["code"],"additionalProperties":false}"#
+priv const ASK_SCHEMA: str = r#"{"type":"object","properties":{"question":{"type":"string","minLength":1},"start":{"type":"integer","minimum":0,"description":"First byte"},"end":{"type":"integer","minimum":0,"description":"Byte after the last one, at most start + 4096"}},"required":["question","start","end"],"additionalProperties":false}"#
 priv const DEFINE_SCHEMA: str = r#"{"type":"object","properties":{"name":{"type":"string","pattern":"^[a-z][a-z0-9_]*$"},"source":{"type":"string","minLength":1}},"required":["name","source"],"additionalProperties":false}"#
 
 priv fn tool(name: str, place: Origin, schema: str, about: str) -> Tool { Tool { name: name.clone(), about: about.clone(), schema: schema.clone(), place } }
@@ -20,9 +24,14 @@ priv fn guest_tools(options: Options) -> Vec<Tool> {
     if options.mode == Mode.Host { return [] }
     if options.plain { return [bash] }
     let tools: Vec<Tool> = []
-    if options.mode == Mode.Shell { tools.push(bash) }
+    if options.mode != Mode.Nix { tools.push(bash) }
     if options.mode == Mode.Nix {
         tools.push(tool("nix", .Guest, NIX_SCHEMA, "Evaluate one cell in the persistent Nix REPL. A cell holds bindings, then an optional expression whose value is shown. Names stay available."))
+    } else if options.mode == Mode.Blood {
+        tools.push(tool("load", .Guest, LOAD_SCHEMA, "Make a file the text of the RLM kernel, up to 64 MiB. It replaces the previous text and does not enter this conversation. Returns its size."))
+        tools.push(tool("execute", .Guest, EXECUTE_SCHEMA, "Compile a Blood cell and run it over the loaded text at once. `main` takes the text and returns one number."))
+        tools.push(tool("slice", .Guest, SLICE_SCHEMA, "Show up to 4096 bytes of the loaded text."))
+        tools.push(tool("ask", .Guest, ASK_SCHEMA, "Ask a fresh model without tools about up to 4096 bytes of the loaded text. Costs one sub-query."))
     } else {
         tools.push(tool("blood", .Guest, BLOOD_SCHEMA, "Run Blood statements as one cell. Values kept with save and accepted modules are available in later cells."))
         tools.push(tool("define", .Guest, DEFINE_SCHEMA, "Add or replace a module of Blood functions, types and tests for later cells. It is accepted only if it compiles and all tests pass. Test names must differ from function names."))
@@ -79,6 +88,23 @@ priv fn number_argument(doc: std.json.Doc, name: str, usual: u64, most: u64) -> 
     value
 }
 
+/// A place in the loaded text. Zero is one.
+priv fn offset_argument(doc: std.json.Doc, name: str) -> str fails { Trouble } {
+    let node = doc.root().get(name) ?? fail Trouble { text: "The argument $name is missing" }
+    "${node.as_u64() ?? fail Trouble { text: "The argument $name must be a byte offset" }}"
+}
+
+/// The request that the RLM kernel gets for a tool call. A question comes with the request for its slice.
+priv fn rlm_request(name: str, input: str) -> str fails { Trouble } {
+    if name == "execute" {
+        let code = text_argument(open_arguments(input, ["code"])?, "code", false)?
+        return object([("type", quote("execute")), ("id", quote(name)), ("code", quote(code))])
+    }
+    let doc = open_arguments(input, if name == "ask" { ["question", "start", "end"] } else { ["start", "end"] })?
+    let slice = object([("type", quote("slice")), ("id", quote("slice")), ("start", offset_argument(doc, "start")?), ("end", offset_argument(doc, "end")?)])
+    if name == "ask" { object([("question", quote(text_argument(doc, "question", false)?)), ("slice", quote(slice))]) } else { slice }
+}
+
 /// Everything that a tool call can touch besides its arguments. `unit` ties the evidence to one service.
 priv struct Hands {
     options: Options
@@ -98,6 +124,13 @@ priv fn use_guest(mut guest: Guest, name: str, input: str) -> ToolResult needs {
         let seconds = number_argument(doc, "seconds", COMMAND_SECONDS, 600)?
         let code = text_argument(doc, "code", false)?
         return guest_call(mut guest, Order { op: "bash", text: cell(if name == "nix" { "nixr" } else { "cell run" }, code), seconds })?
+    }
+    if name == "load" {
+        let path = text_argument(open_arguments(input, ["path"])?, "path", false)?
+        return guest_call(mut guest, Order { op: "load", text: path, seconds: COMMAND_SECONDS })?
+    }
+    if name == "execute" || name == "slice" || name == "ask" {
+        return guest_call(mut guest, Order { op: if name == "ask" { "ask" } else { "rlm" }, text: rlm_request(name, input)?, seconds: COMMAND_SECONDS })?
     }
     if name == "define" {
         let doc = open_arguments(input, ["name", "source"])?
@@ -191,13 +224,24 @@ test "a guest mode offers only its own languages and host tools only on request"
         std.text.join(names, " ")
     }
     assert offered(Options { model: "m", mode: .Shell, check: "make" }) == "bash blood define rollback check"
-    assert offered(Options { model: "m", mode: .Blood, check: "make" }) == "blood define rollback check"
+    assert offered(Options { model: "m", mode: .Blood, check: "make" }) == "bash load execute slice ask rollback check"
     assert offered(Options { model: "m", mode: .Nix, check: "make" }) == "nix rollback check"
     let snapshot = if std.os.linux() { " service_snapshot" } else { "" }
     assert offered(Options { model: "m", mode: .Nix, host: true, files: ["a"] }) == "read$snapshot nix rollback"
     assert offered(Options { model: "m", files: ["a"] }) == "read$snapshot"
     let guided = Options { model: "m", plain: true, skills: ["nixos-mcp-rust", "ichnora-memory"] }
     assert offered(guided).is_empty() && offered(Options { nix: true, ..guided }) == "nix_inputs"
+}
+
+test "a tool call becomes one request of the RLM kernel" {
+    let request = std.json.Doc.parse(rlm_request("ask", "{\"question\":\"Why?\",\"start\":2,\"end\":9}")?)?
+    let slice = rlm_request("slice", "{\"start\":2,\"end\":9}")?
+    assert text_at(request.root(), ["question"]) == "Why?" && text_at(request.root(), ["slice"]) == slice
+    assert slice == object([("type", quote("slice")), ("id", quote("slice")), ("start", "2"), ("end", "9")])
+    assert text_at(std.json.Doc.parse(rlm_request("execute", "{\"code\":\"fn main() {}\"}")?)?.root(), ["code"]) == "fn main() {}"
+    for (name, input) in [("slice", "{\"start\":0}"), ("slice", "{\"start\":-1,\"end\":4}"), ("ask", "{\"start\":0,\"end\":4}"), ("execute", "{\"code\":\"\"}"), ("slice", "{\"start\":0,\"end\":4,\"question\":\"x\"}")] {
+        assert (try rlm_request(name, input)) is .Err(_)
+    }
 }
 
 test "arguments are checked before a tool runs" {

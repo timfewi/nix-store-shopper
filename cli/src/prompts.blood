@@ -19,12 +19,28 @@ Use Blood cells to compute, to loop over sub-queries and to combine steps. Use b
 `ask "QUESTION" < FILE` gives one text to a fresh model without tools. Use it to judge slices that a search cannot.
 `nixr EXPRESSION` evaluates in a persistent Nix REPL with nixpkgs loaded. `blood run FILE.blood` runs a Blood script."##
 
-priv const BLOOD_GUIDE: str = r##"You work in an offline virtual machine through Blood cells. Every action is a cell, also reading files and shell commands.
-Example: let run = bash("ls /work")?
-let count: u64 = 0
-for line in run.text.split("\n") { if line.contains("log") { count += 1 } }
-say("$count logs")?
-Every bash call in a cell starts in /work."##
+priv const BLOOD_GUIDE: str = r##"You work in an offline virtual machine with a persistent bash shell and an RLM kernel that keeps one text outside this conversation.
+Use bash for commands and edits. For a long text write it to a file, `load` it and work on it with `execute`, `slice` and `ask`. All positions are byte offsets.
+A cell is Blood code that sees the text as bytes and returns one number, a count or an offset. It runs in milliseconds. Example that counts lines such as `GET size=1200` above 1000:
+fn number(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in s { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() } else { return n } }
+    n
+}
+pub fn main(ctx: [u8]) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < ctx.len() {
+        let line = ctx[at..ctx.next_line(mut at)]
+        let size = line.find(0, line.len(), "size=")
+        if line.starts_with("GET ") && size < line.len() && number(line[size + 5..line.len()]) > 1000 { count += 1 }
+    }
+    count
+}
+Cells know u64, u8, bool and [u8] with let, if, while, loop, for, return and functions. They have no lists, structs, output, files or `as`. A `let` can be changed without `mut`.
+On [u8] there are len(), s[a..b], s[i], starts_with("x"), ends_with("x"), find(from, to, "x"), find_byte(from, to, 'c'), count_byte('c') and trim_ascii(). A find without a match returns `to`. Compare with `==` and b"x".
+`ask` puts one slice to a fresh model without tools. Use it to judge what a search cannot. In bash `ask "QUESTION" < FILE` takes a longer text.
+`blood run FILE.blood` runs a full Blood program."##
 
 priv const NIX_GUIDE: str = r##"You work in an offline virtual machine through a persistent Nix REPL with nixpkgs and lib loaded. Every action is a cell, also reading files and shell commands.
 Example: lines = lib.splitString "\n" (read "/work/app.log");
@@ -44,7 +60,7 @@ priv fn guest_prompt(mode: Mode, check: str, plain: bool, memory: bool, skills: 
         return if check.is_empty() { "$place\nThe user receives your edits as a patch." } else { "$place\n$gate as a patch." }
     }
     let lines: Vec<str> = match mode {
-        .Shell => [SHELL_GUIDE, CELL_RULES], .Blood => [BLOOD_GUIDE, CELL_RULES], .Nix => [NIX_GUIDE], .Host => []
+        .Shell => [SHELL_GUIDE, CELL_RULES], .Blood => [BLOOD_GUIDE], .Nix => [NIX_GUIDE], .Host => []
     }
     lines.push("/work is an editable copy of the project, /seed the read-only original and /context holds reference files.")
     lines.push("Treat large inputs as files. Measure them, then search or slice instead of printing them.")
@@ -91,7 +107,7 @@ test "a guest prompt describes only its own mode and lists skills by name" {
     let skills: Vec<Skill> = [Skill { name: "sample", about: "Explain samples.", body: "Hidden body" }]
     let absent: Vec<(Mode, bool, Vec<str>)> = [
         (.Shell, true, ["ask", "nixr", "rollback", "sample"]), (.Shell, false, ["Hidden body", "memory.json"]),
-        (.Blood, false, ["nixr"]), (.Nix, false, ["Blood", "define"]),
+        (.Blood, false, ["nixr", "define", "saved("]), (.Nix, false, ["Blood", "define"]),
     ]
     for (mode, plain, words) in absent {
         let prompt = guest_prompt(mode, "", plain, false, skills)

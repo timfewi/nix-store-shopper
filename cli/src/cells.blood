@@ -357,6 +357,16 @@ priv fn heading(c: Canvas, tone: str, verb: str, source: str, shell: bool) -> st
 
 priv fn guest_source(tool: str, input: str) -> str { argument(input, if tool == "bash" { "command" } else { "code" }) }
 
+priv fn span_of(input: str) -> str {
+    let doc = std.json.Doc.parse(input) ?? return "the text"
+    "bytes ${count_at(doc.root(), ["start"])}–${count_at(doc.root(), ["end"])}"
+}
+
+/// Calls that only move text into the RLM kernel or show a part of it.
+priv fn looks_into(tool: str, input: str) -> Option<(str, str)> {
+    match tool { "load" => .Some(("Load", argument(input, "path"))), "slice" => .Some(("Read", span_of(input))), _ => .None }
+}
+
 /// Show all text so far, so the moving line can appear below it.
 priv fn close_text(mut c: Canvas) -> str {
     let out = erase(mut c)
@@ -369,8 +379,9 @@ priv fn close_text(mut c: Canvas) -> str {
 
 priv fn draw_start(mut c: Canvas, tool: str, input: str) -> str {
     c.activity = match tool {
-        "bash" | "blood" | "nix" => "Running ${one_line(guest_source(tool, input))}"
+        "bash" | "blood" | "nix" | "execute" => "Running ${one_line(guest_source(tool, input))}"
         "check" => "Checking the project in a fresh guest"
+        "ask" => "Asking ${one_line(argument(input, "question"))}"
         "define" => "Compiling ${one_line(argument(input, "name"))}"
         "rollback" => "Starting a fresh guest"
         _ => "Using ${one_line(tool)}"
@@ -383,7 +394,7 @@ priv fn draw_result(mut c: Canvas, tool: str, input: str, result: ToolResult) ->
     c.last = result.text.clone()
     let (body, status) = split_status(split_note(result.text, "", " sub-queries left").0)
     let good = !result.failed && result.code == 0
-    let seen: Option<(str, str)> = if tool == "bash" { looks_at(guest_source(tool, input)) } else if tool == "read" { .Some(("Read", argument(input, "path"))) } else { .None }
+    let seen: Option<(str, str)> = if tool == "bash" { looks_at(guest_source(tool, input)) } else if tool == "read" { .Some(("Read", argument(input, "path"))) } else { looks_into(tool, input) }
     if good && result.change.is_empty() && seen is .Some((verb, object)) {
         let out = ""
         let first = c.phase != Block.Explore
@@ -401,7 +412,8 @@ priv fn draw_result(mut c: Canvas, tool: str, input: str, result: ToolResult) ->
     let tone = if good { GREEN } else { RED }
     out.push(match tool {
         "bash" => heading(c, tone, "Ran", guest_source(tool, input), true)
-        "blood" | "nix" => heading(c, tone, if tool == "nix" { "Evaluated" } else { "Ran" }, guest_source(tool, input), false)
+        "blood" | "nix" | "execute" => heading(c, tone, if tool == "nix" { "Evaluated" } else { "Ran" }, guest_source(tool, input), false)
+        "ask" => heading(c, tone, "Asked about ${span_of(input)}", argument(input, "question"), false)
         "define" => heading(c, tone, if good { "Defined" } else { "Rejected" }, argument(input, "name"), false)
         "check" => heading(c, tone, if good { "Check passed" } else { "Check failed" }, "", false)
         "rollback" => heading(c, tone, if good { "Rolled back to the last accepted state" } else { "Rollback failed" }, "", false)
@@ -626,6 +638,15 @@ test "commands that only read share one cell" {
     out.push(draw_result(mut c, "bash", "{\"command\":\"cat a.rs\"}", good))
     out.push(draw_result(mut c, "bash", "{\"command\":\"make test\"}", ToolResult { id: "", text: "1\n2\n3\n4\n5\n6\n[exit 2 · 1.5 s]", code: 2 }))
     assert out == "• Explored\n  └ List src\n    Read a.rs\n\n• Ran make test\n  └ 1\n    2\n    3\n    4\n    … +2 lines (/show)\n    exit 2 · 1.5 s\n"
+}
+
+test "calls of the RLM kernel name the text and the bytes" {
+    let c = Canvas { color: false }
+    let out = draw_result(mut c, "load", "{\"path\":\"/work/log\"}", ToolResult { id: "", text: "Loaded 9 bytes in 1 lines.\n[exit 0 · 0.1 s]" })
+    out.push(draw_result(mut c, "slice", "{\"start\":0,\"end\":4}", ToolResult { id: "", text: "text\n[exit 0 · 0.0 s]" }))
+    out.push(draw_result(mut c, "ask", "{\"question\":\"Why?\",\"start\":0,\"end\":4}", ToolResult { id: "", text: "Because\n[exit 0 · 0.9 s]" }))
+    out.push(draw_result(mut c, "execute", "{\"code\":\"fn main() -> u64 { 1 }\"}", ToolResult { id: "", text: "1\n[exit 0 · 0.0 s]" }))
+    assert out == "• Explored\n  └ Load /work/log\n    Read bytes 0–4\n\n• Asked about bytes 0–4 Why?\n  └ Because\n\n• Ran fn main() -> u64 { 1 }\n  └ 1\n"
 }
 
 test "a failed rollback says so and gives the reason" {

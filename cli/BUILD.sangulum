@@ -4,6 +4,7 @@
 excluded [
     "src/program_tests.blood",
     "src/vm_cells_tests.blood",
+    "src/vm_rlm_tests.blood",
     "src/vm_session_tests.blood",
     "src/vm_shell_tests.blood",
 ]
@@ -47,6 +48,7 @@ target nix-store-shopper {
         "src/prompts.blood",
         "src/providers.blood",
         "src/responses.blood",
+        "src/rlm.blood",
         "src/screen.blood",
         "src/seed.blood",
         "src/session.blood",
@@ -82,6 +84,7 @@ target nix-store-shopper {
         "src/prompts.blood",
         "src/providers.blood",
         "src/responses.blood",
+        "src/rlm.blood",
         "src/screen.blood",
         "src/seed.blood",
         "src/session.blood",

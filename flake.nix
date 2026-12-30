@@ -4,6 +4,11 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/d5cc6833999746cffdfe0598f7bc801a57b887a9";
     runtime.url = "github:NixOS/nixpkgs/c4761e97a7a1219b83355ea42658cecc5f6d9b40";
+    # Read from the lock file by nix/rlm-blood.nix.
+    rlm-blood = {
+      url = "git+https://github.com/timfewi/rlm.blood?shallow=1&submodules=1";
+      flake = false;
+    };
   };
 
   outputs =
@@ -11,6 +16,7 @@
       self,
       nixpkgs,
       runtime,
+      ...
     }:
     let
       systems = [
