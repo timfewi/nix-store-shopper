@@ -14,10 +14,13 @@ target nix-store-shopper {
         "src/completions.blood",
         "src/dialog.blood",
         "src/guest.blood",
+        "src/https.blood",
         "src/kernel.blood",
         "src/ledger.blood",
         "src/main.blood",
         "src/messages.blood",
+        "src/meter.blood",
+        "src/model.blood",
         "src/openssl/live.blood",
         "src/openssl/sys.blood",
         "src/paint.blood",
@@ -28,6 +31,8 @@ target nix-store-shopper {
         "src/providers.blood",
         "src/responses.blood",
         "src/screen.blood",
+        "src/transport.blood",
+        "src/transport_tests.blood",
         "src/wire.blood",
     ]
     tests [
@@ -40,12 +45,14 @@ target nix-store-shopper {
         "src/ledger.blood",
         "src/main.blood",
         "src/messages.blood",
+        "src/meter.blood",
         "src/paint.blood",
         "src/patch.blood",
         "src/prices.blood",
         "src/providers.blood",
         "src/responses.blood",
         "src/screen.blood",
+        "src/transport_tests.blood",
     ]
     outputs ["build/nix-store-shopper"]
     needs []
