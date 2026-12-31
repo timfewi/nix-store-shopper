@@ -19,6 +19,8 @@ priv struct Guest {
     question: Outline = Outline { model: "", system: "", tools: [], effort: "", session: "", limit: 0, provider: "", wire: .Completions }
     root: str = ""
     untracked: u64 = 0
+    /// The files of the project in a few lines for the prompt.
+    map: str = ""
     seed: str = ""
     accepted: Accepted = Accepted { tree: "" }
     exported: str = ""
@@ -40,8 +42,9 @@ priv fn prepare_session(mut guest: Guest, directory: str, budget: str) needs { C
     let session = guest.session.clone()
     prepare_directories(session)?
     let project = seed_project(directory, session)?
-    guest.root = project.0
-    guest.untracked = project.1
+    guest.root = project.root
+    guest.untracked = project.untracked
+    guest.map = project.map
     for skill in all_skills()? { std.sys.write_text("$session/context/skills/${skill.name}.md", "${skill.body}\n")? }
     if !budget.is_empty() { std.sys.write_text("$session/context/host.txt", "$budget\n")? }
 }

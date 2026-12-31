@@ -3,9 +3,14 @@ namespace nix_store_shopper
 priv const SECOND: u64 = 1_000_000_000
 priv const WORK: str = "/state/work"
 priv const ANSWERS: str = "/run/ask"
+priv const PROMPTS: str = "/tmp/.ask."
 priv const CHECK_LOG: str = "/state/check.log"
 priv const CHECK_REST: str = "The guest of the check is gone. Run its command in /work to see everything"
 priv const ASK_LIMIT: u64 = 1048576
+/// All questions of one frame as JSON. The rest of the frame is far smaller than 1 MiB.
+priv const BATCH_LIMIT: u64 = FRAME_LIMIT - 1048576
+priv const GATHER: u64 = 30_000_000
+priv const SPENT: str = "ask: no sub-queries left in this turn"
 priv const PATCH_LIMIT: u64 = 8388608
 priv const OUTPUTS: u64 = 32
 priv const OUTPUT_LIMIT: u64 = 8388608
@@ -99,6 +104,7 @@ priv fn next_order() -> Option<Order> needs { std.sys.Stdio, std.sys.Fs } fails 
 priv fn prepare() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/state")?
     std.sys.Fs.make_dir_all(ANSWERS)?
+    own(ANSWERS)?
     let copy = std.sys.command("/bin/cp")
     copy.args = ["-r", "--no-dereference", "--preserve=mode,links", "/seed", WORK.clone()]
     if std.sys.Process.run_status(copy)?.status != std.sys.Exit.Code(0) {
@@ -147,16 +153,24 @@ priv fn verify_tree(tree: str, order: Order) -> Report needs { std.sys.Process, 
     Report { kind: "done", code, interrupted: result.timed_out, tree: tree.clone(), text: "$output\n[check exit $code · ${since(start)}]" }
 }
 
+/// The first complete line of a buffer without its end.
+priv fn first_line(buffer: std.bytes.Bytes) -> Option<str> {
+    let end = std.bytes.find_byte(buffer, 0, buffer.len(), '\n')
+    if end < buffer.len() { .Some(std.text.from_utf8_lossy(buffer.view_of()[0..end])) } else { .None }
+}
+
+priv fn drop_line(mut buffer: std.bytes.Bytes) {
+    let rest = buffer.view_of()[std.num.min(std.bytes.find_byte(buffer, 0, buffer.len(), '\n') + 1, buffer.len())..buffer.len()].to_vec()
+    buffer.clear()
+    buffer.push_bytes(rest)
+}
+
 priv fn control(mut shell: std.sys.IoChild, mut pending: std.bytes.Bytes, deadline: u64) -> Control needs { std.sys.Clock } fails { std.sys.IoError } {
     loop {
         let now = std.sys.Clock.now()
         if now >= deadline { return .Expired }
-        let end = std.bytes.find_byte(pending, 0, pending.len(), '\n')
-        if end < pending.len() {
-            let text = std.text.from_utf8_lossy(pending.view_of()[0..end])
-            let rest = pending.view_of()[end + 1..pending.len()].to_vec()
-            pending.clear()
-            pending.push_bytes(rest)
+        if first_line(pending) is .Some(text) {
+            drop_line(mut pending)
             return .Line { text }
         }
         let count = shell.read_stdout_within(mut pending, deadline - now) catch {
@@ -175,23 +189,86 @@ priv fn ask_id(text: str) -> bool {
     true
 }
 
-/// Pass one sub-query to the host. After a refusal the guest answers the rest of this order itself.
-priv fn ask_host(prompt: str, mut exhausted: bool) -> Order needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
-    if exhausted { return Order { op: "refuse", text: "ask: no sub-queries left in this turn", code: 1 } }
-    reply(Report { kind: "ask", text: prompt.clone() })?
-    let answer = next_order()? ?? fail std.sys.io(.UnexpectedEof, "host")
-    exhausted = answer.op != "answer"
-    answer
+/// Pass sub-queries to the host, which has them answered at the same time. Those beyond the budget are refused, and
+/// after that the guest refuses the rest of this order itself. `waited` grows by the time that the host waited for the granted ones.
+priv fn ask_host(questions: Vec<str>, mut exhausted: bool, mut waited: u64) -> Vec<Reply> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let replies: Vec<Reply> = []
+    if !exhausted && !questions.is_empty() {
+        reply(Report { kind: "ask", questions: questions.clone() })?
+        let answer = next_order()? ?? fail std.sys.io(.UnexpectedEof, "host")
+        replies = std.json.decode<Vec<Reply>>(answer.text) ?? fail std.sys.io(.Invalid, "answers")
+        waited += answer.waited
+        exhausted = replies.len() < questions.len()
+    }
+    while replies.len() < questions.len() { replies.push(Reply { text: SPENT, code: 1, refused: true }) }
+    replies
 }
 
-/// Serve `ask` in the shell. Returns whether the wait for the answer stops the command clock.
-priv fn relay(id: str, mut exhausted: bool) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
-    let prompt = std.sys.Fs.read_regular_bounded_nofollow("/tmp/ask.$id", ASK_LIMIT) ?? std.bytes.Bytes.new()
-    let answer = if prompt.is_empty() {
-        Order { op: "refuse", text: "ask: expected at most $ASK_LIMIT bytes of input", code: 1 }
-    } else { ask_host(prompt.into_str_lossy(), mut exhausted)? }
-    std.sys.Fs.write_atomic("$ANSWERS/$id", "${answer.code}\n${answer.text}")?
-    answer.op == "answer"
+/// The sub-queries of a control line by the names of their files: `ask KEY 3` stands for KEYx1, KEYx2 and KEYx3.
+priv fn asked_by(line: str) -> Vec<str> {
+    let words = line.split(" ")
+    if words.len() != 3 || words[0] != "ask" || !ask_id(words[1]) { return [] }
+    let count = std.num.parse_u64(words[2]) ?? 0
+    let ids: Vec<str> = []
+    if count <= 99 { for i in 0..count { ids.push("${words[1]}x${i + 1}") } }
+    ids
+}
+
+/// Leave an answer for `ask`, which removes its prompt before its answers when it ends. So one of the two always removes
+/// this file. A link in the place of the prompt or the answer is never followed. A command that damaged the directory waits
+/// until its time is over.
+priv fn deliver(id: str, text: str) needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic("$ANSWERS/$id", text) ?? ()
+    let waiting = match try { std.sys.Fs.lstat("$PROMPTS$id")? } {
+        .Ok(entry) => entry.kind == .File
+        .Err(_) => false
+    }
+    if !waiting { std.sys.Fs.remove("$ANSWERS/$id") ?? () }
+}
+
+/// The sub-queries of the first control line and of others that arrive at about the same time.
+priv fn gather(mut shell: std.sys.IoChild, mut pending: std.bytes.Bytes, first: Vec<str>) -> Vec<str> needs { std.sys.Clock } {
+    let ids = first.clone()
+    let end = std.sys.Clock.now() + GATHER
+    loop {
+        if first_line(pending) is .Some(line) {
+            let more = asked_by(line)
+            if more.is_empty() { return ids }
+            for id in more { ids.push(id.clone()) }
+            drop_line(mut pending)
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now >= end || (shell.read_stdout_within(mut pending, end - now) ?? 0) == 0 { return ids }
+    }
+}
+
+/// Serve `ask` in the shell. Returns how long the host took for granted questions, which does not count as time of the command.
+/// Questions that do not fit into one frame go one frame after the other.
+priv fn relay(ids: Vec<str>, mut exhausted: bool) -> u64 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let waited: u64 = 0
+    let at: u64 = 0
+    while at < ids.len() {
+        let batch: Vec<str> = []
+        let questions: Vec<str> = []
+        let size: u64 = 0
+        while at < ids.len() {
+            let prompt = std.sys.Fs.read_regular_bounded_nofollow("$PROMPTS${ids[at]}", ASK_LIMIT) ?? std.bytes.Bytes.new()
+            let question = prompt.to_str() ?? ""
+            size += quote(question).len() + 1
+            if size > BATCH_LIMIT && !batch.is_empty() { break }
+            if question.is_empty() {
+                deliver(ids[at], "1\nask: expected UTF-8 text of at most $ASK_LIMIT bytes for one question. Use ask -n PARTS")
+            } else {
+                batch.push(ids[at].clone())
+                questions.push(question)
+            }
+            at += 1
+        }
+        let replies = ask_host(questions, mut exhausted, mut waited)?
+        for i in 0..batch.len() { deliver(batch[i], "${replies[i].code}\n${replies[i].text}") }
+    }
+    waited
 }
 
 /// Run one command in the live shell. Returns false when that shell is gone.
@@ -212,12 +289,12 @@ priv fn execute(mut shell: std.sys.IoChild, mut pending: std.bytes.Bytes, number
     loop {
         let (code, interrupted, note): (u64, bool, str) = match control(mut shell, mut pending, deadline)? {
             .Line { text } => {
-                let words = text.split(" ")
-                if words.len() == 2 && words[0] == "ask" && ask_id(words[1]) {
-                    let paused = std.sys.Clock.now()
-                    if relay(words[1], mut exhausted)? { deadline += std.sys.Clock.now() - paused }
+                let asked = asked_by(text)
+                if !asked.is_empty() {
+                    deadline += relay(gather(mut shell, mut pending, asked), mut exhausted)?
                     continue
                 }
+                let words = text.split(" ")
                 if words.len() != 3 || words[1] != path { continue }
                 let status = std.num.parse_u64(words[2]) ?? 255
                 if words[0] == "done" { (status, false, "") } else { (status, false, " · shell exited, variables and background jobs were reset") }
@@ -285,4 +362,14 @@ test "excerpts keep whole lines from both ends and name the full output" {
 test "answer names cannot leave their directory" {
     assert ask_id("Ab3xZ9")
     for bad in ["", "../x", "a/b", "a.b", "a b"] { assert !ask_id(bad) }
+    assert asked_by("ask Ab3 1") == ["Ab3x1"] && asked_by("ask Ab3 3") == ["Ab3x1", "Ab3x2", "Ab3x3"] && asked_by("ask Ab3 99").len() == 99
+    for bad in ["ask ../x 1", "ask Ab3", "ask Ab3 0", "ask Ab3 100", "ask Ab3 x", "done /out/1 0"] { assert asked_by(bad).is_empty() }
+}
+
+test "a control line leaves its buffer only when it is complete" {
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_str("ask one\nask t")
+    assert first_line(buffer) == .Some("ask one")
+    drop_line(mut buffer)
+    assert first_line(buffer).is_none() && buffer.to_str()? == "ask t"
 }

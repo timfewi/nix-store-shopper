@@ -46,7 +46,7 @@ write an offset that you need again into the next one.
 
 ## Write a cell
 
-A cell has a `main` that returns `u64` or `[u8]`. It takes the text, or nothing when
+A cell has a `main` that returns `u64`, `[u8]` or `str`. It takes the text, or nothing when
 it needs none. This one counts the lines that start with `ERR ` and have at least
 eight bytes without the spaces at their ends:
 
@@ -73,9 +73,9 @@ pub fn main(ctx: [u8]) -> u64 {
   `(c - '0').to_u64()`.
 - Arithmetic traps on overflow and an index outside the text traps too.
 - A `[u8]` result is a part of the text, an answer of `ask` or a literal and must be
-  whole UTF-8 characters. A cell cannot build a new text. More than 64 KiB is an
-  error, and the middle of a result above 8000 bytes is left out. Return offsets if
-  a line can be that long.
+  whole UTF-8 characters. For a text of its own a cell returns a `str`. More than
+  64 KiB is an error, and the middle of a result above 8000 bytes is left out.
+  Return offsets if a line can be that long.
 
 ## Handle what is missing
 
@@ -136,6 +136,32 @@ pub fn main(ctx: [u8]) -> u64 {
 - All lists of a cell share 64 MiB. `main` cannot return one, so return what you
   computed from it.
 
+## Write a text
+
+One cell can bring back everything you need, so you do not run one per value. This
+one lists the lines with an error and their numbers. For the text
+`✓\nERR disk\nok\n` the result is `line 2: ERR disk`:
+
+```blood
+pub fn main(ctx: [u8]) -> str {
+    let report = ""
+    let number: u64 = 0
+    let at: u64 = 0
+    while at < ctx.len() {
+        let line = ctx[at..ctx.next_line(mut at)].trim_ascii()
+        number += 1
+        if line.starts_with("ERR ") { report.push("line $number: ${line.to_str() ?? "?"}\n") }
+    }
+    if report.is_empty() { "no errors" } else { report }
+}
+```
+
+- `"$name"` and `"${n + 1}"` insert a `str`, a number or a `bool`. `to_str()` turns a part
+  of the text into a `str` and gives nothing when it is not UTF-8.
+- A list becomes a table with
+  `for hour in 0..24 { table.push("$hour ${errors[hour]}\n") }`.
+- All texts that a cell writes share 64 MiB.
+
 ## Let a model judge many places
 
 In a cell `ask(question, text)` puts a part of the text to a fresh model and returns
@@ -157,22 +183,23 @@ pub fn main(ctx: [u8]) -> [u8] {
   A cell without a sub-query left ends with `HostError`, and its earlier answers
   are lost. Neither `??` nor `catch` works on `ask`.
 - `try_ask(question, text)` fails instead when it gets no answer, and the cell goes on.
-  This one counts how many errors a model judged and how many of them it finds
-  serious. A result of 16003 means 3 of 16:
+  This one tells how many errors a model judged and where it finds one serious, for
+  example `judged 16, serious at 4 90 512`:
 
 ```blood
-pub fn main(ctx: [u8]) -> u64 {
+pub fn main(ctx: [u8]) -> str {
+    let places = ""
     let judged: u64 = 0
-    let serious: u64 = 0
     let at: u64 = 0
     while at < ctx.len() {
+        let start = at
         let line = ctx[at..ctx.next_line(mut at)]
         if !line.starts_with("ERR ") { continue }
         let answer: [u8] = try_ask(b"Can this lose data? Answer yes or no in lower case.", line) ?? break
         judged += 1
-        if answer.starts_with("yes") { serious += 1 }
+        if answer.starts_with("yes") { places.push(" $start") }
     }
-    judged * 1000 + serious
+    "judged $judged, serious at$places"
 }
 ```
 
@@ -181,6 +208,7 @@ pub fn main(ctx: [u8]) -> u64 {
   your answer what no model has judged.
 - A question holds up to 2 KiB and its text up to 64 KiB, so a cell can also ask
   about a longer part than the tool.
+- A question can hold values of the cell, for example `ask("Is line $number severe?", line)`.
 - Ask for one word and compare its start. A model can add a full stop or more.
 
 ## Recover

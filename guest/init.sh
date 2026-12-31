@@ -7,7 +7,7 @@ mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 for module in virtio_pci virtio_console 9pnet_virtio 9p overlay; do /sbin/modprobe "$module"; done
 
-read -r tools registration nixpkgs < /guest.conf
+read -r tools database nixpkgs < /guest.conf
 share() {
   mkdir -p "$2"
   mount -t 9p -o "trans=virtio,version=9p2000.L,ro,cache=${3:-loose},msize=512000,nosuid,nodev" "$1" "$2"
@@ -30,6 +30,9 @@ ln -s "$tools/bin" bin
 ln -s "$tools/bin/env" usr/bin/env
 cp /etc/passwd /etc/group /etc/environment /etc/hosts etc/
 cp /etc/nix.conf etc/nix/
+mkdir -p nix/var/nix/db
+cat "nix/store/${database##*/}/db.sqlite" > nix/var/nix/db/db.sqlite
+cat "nix/store/${database##*/}/schema" > nix/var/nix/db/schema
 mkdir -p home/shell
 chown shell:shell home/shell
 for name in dev proc sys; do mount --move "/$name" "$name"; done
@@ -40,4 +43,4 @@ mount -t devpts devpts dev/pts
 mount -t tmpfs -o mode=1777 shm dev/shm
 hostname shopper
 export NIX_PATH="nixpkgs=$nixpkgs"
-exec switch_root /root /bin/sh /boot/start.sh "$registration"
+exec switch_root /root /bin/sh /boot/start.sh

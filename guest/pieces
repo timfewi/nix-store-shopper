@@ -1,0 +1,195 @@
+#!/bin/bash
+# Usage: pieces COUNT DIRECTORY LIMIT FILE... Cut the files together into COUNT pieces named 1, 2 and so on, or into as many
+# as there are lines with text. Every piece has text and ends at the end of a line. Empty lines, also with blanks, stay with
+# the text before them, at the start of a file with the text that follows in it. The largest piece gets at most an eighth more text
+# than in the best cut that fits, and within that a cut goes to an empty line or between two files. A piece is refused when
+# it would get more than LIMIT bytes with its headers, where the first header counts as much as the longest one.
+# DIRECTORY/labels says in one line per piece where it comes from, with names as the shell quotes them.
+set -eu
+count=$1 directory=$2 limit=$3
+shift 3
+for file in "$@"; do
+  if [[ ! -f $file || ! -r $file ]]; then
+    echo "ask: $file is no file that can be read" >&2
+    exit 1
+  fi
+  if [[ $file == "$directory/text" ]]; then echo; else printf '%q \n' "$file"; fi
+  # gawk and stat take some names for something else than a file.
+  case $file in
+    /dev/* | /inet*) printf '/.%s\0' "$file" >&3 ;;
+    /*) printf '%s\0' "$file" >&3 ;;
+    -* | *=*) printf './%s\0' "$file" >&3 ;;
+    *) printf '%s\0' "$file" >&3 ;;
+  esac
+done > "$directory/names" 3> "$directory/files"
+mapfile -d '' -t paths < "$directory/files"
+bytes=0
+while read -r size kind; do
+  # These files report a whole page for a few bytes.
+  if [[ $kind != sysfs && $kind != configfs ]]; then bytes=$((bytes + size)); fi
+done < <(paste -d ' ' <(stat -Lc %s "${paths[@]}") <(stat -fc %T "${paths[@]}"))
+if ((bytes > count * limit)); then
+  echo "ask: a part would get more than $limit bytes, so nothing was asked. Use more PARTS or a shorter text." >&2
+  exit 1
+fi
+LC_ALL=C exec gawk -v count="$count" -v directory="$directory" -v limit="$limit" '
+  function size(from, to) { return offset[to + 1] - offset[from] }
+
+  # A unit is a line with text and the empty lines that stay with it. Before each one stand so many bytes of text (offset) and
+  # of headers (heads). The header of the file that begins there is not among them (own).
+  # The last unit of a piece that starts with this one and gets at most so many bytes.
+  function reach(from, most,    low, high, middle) {
+    low = from - 1
+    high = units
+    while (low < high) {
+      middle = int((low + high + 1) / 2)
+      if (size(from, middle) <= most && size(from, middle) + heads[middle + 1] - heads[from] - own[from] + header <= limit) low = middle
+      else high = middle - 1
+    }
+    return low
+  }
+
+  function fits(from, pieces, most) {
+    while (from <= units && pieces-- > 0) from = reach(from, most) + 1
+    return from > units
+  }
+
+  function refuse(why) {
+    print "ask: " why > "/dev/stderr"
+    refused = 1
+    exit 1
+  }
+
+  function too_large() { refuse("a part would get more than " limit " bytes, so nothing was asked. Use more PARTS or shorter lines.") }
+
+  function widen(line) { if (length("[" next_name "from line " line "]") >= header) header = length("[" next_name "from line " line "]") + 1 }
+
+  function changed() { refuse("a file changed while it was read, so nothing was asked. Copy it first.") }
+
+  # The least size that the largest piece can have, by halving.
+  function least(    low, high, middle) {
+    low = 1
+    high = size(1, units)
+    while (low < high) {
+      middle = int((low + high) / 2)
+      if (fits(1, count, middle)) high = middle; else low = middle + 1
+    }
+    return low
+  }
+
+  # The end of the piece that starts here, with so many pieces after it.
+  function choose(from, left, most,    low, high, middle, last, share, to, far, rank, best, best_rank) {
+    last = reach(from, most)
+    if (last > units - left) last = units - left
+    low = from
+    high = last
+    while (low < high) {
+      middle = int((low + high) / 2)
+      if (fits(middle + 1, left, most)) high = middle; else low = middle + 1
+    }
+    share = size(from, units) / (left + 1)
+    for (to = last; to >= low; to--) {
+      far = size(from, to) - share
+      if (far < 0) far = -far
+      rank = far + ((to + 1) in even && far <= share / 8 ? 0 : total)
+      if (!best || rank < best_rank) {
+        best = to
+        best_rank = rank
+      }
+    }
+    return best
+  }
+
+  function plan(    most, from, piece) {
+    planned = offset[units + 1] = total
+    heads[units + 1] = headers
+    if (count > units) count = units
+    if (!count) return
+    if (!fits(1, count, total)) too_large()
+    most = least()
+    most += int(most / 8)
+    from = 1
+    for (piece = 1; piece < count; piece++) {
+      from = choose(from, count - piece, most) + 1
+      starts[offset[from]]
+    }
+  }
+
+  function start_unit(at, good) {
+    if (++units > 2000000) refuse("the text has more than 2000000 lines, so nothing was asked. Search or cut it first.")
+    begins = empty ? 1 : FNR
+    offset[units] = units == 1 ? 0 : at
+    heads[units] = units == 1 ? 0 : empty ? headers_before : headers
+    if (units == 1) own[1] = opening; else if (empty) own[units] = headers - headers_before
+    if (good) even[units]
+  }
+
+  function close_piece() {
+    print origin (origin_file == last_file ? " to " : " to " name "line ") line > (directory "/labels")
+    close(directory "/" piece)
+  }
+
+  BEGIN {
+    while ((getline name < (directory "/names")) > 0) names[++files] = name
+    RS = "\0"
+    for (place = 1; (getline path < (directory "/files")) > 0; place++) ARGV[1 + place] = ARGV[2 + files + place] = path
+    RS = "\n"
+    ARGV[1] = "pass=1"
+    ARGV[2 + files] = "pass=2"
+    ARGC = 3 + 2 * files
+    printf "" > (directory "/labels")
+  }
+  BEGINFILE {
+    if (pass == 2 && !second++) {
+      plan()
+      total = file = 0
+    }
+    next_name = names[++file]
+  }
+  ENDFILE {
+    if (begins) widen(begins)
+    begins = 0
+    if (pass == 1) ends[file] = total; else if (total != ends[file]) changed()
+  }
+  FNR == 1 {
+    before = total
+    headers_before = headers
+    headers += length("[" next_name "from line 1]") + 1 + unended
+    if (!headers_before) opening = headers
+    widen(1)
+    empty = 1
+  }
+  pass == 1 {
+    if (/[^ \t\r\f\v]/) {
+      start_unit(empty ? before : total, empty || blank)
+      blank = empty = 0
+    } else blank = 1
+    total += length($0 RT)
+    unended = RT == ""
+    if (total > count * limit) too_large()
+    next
+  }
+  !count { exit }
+  {
+    opens = !piece || (FNR == 1 ? before : total) in starts
+    if (opens) {
+      if (piece) close_piece()
+      piece++
+      origin_file = file
+      origin = next_name "line " FNR
+    }
+    if (opens || FNR == 1) print (opens || !unended ? "" : "\n") "[" next_name "from line " FNR "]" > (directory "/" piece)
+    printf "%s", $0 RT > (directory "/" piece)
+    total += length($0 RT)
+    unended = RT == ""
+    if (total > planned) changed()
+    name = next_name
+    last_file = file
+    line = FNR
+  }
+  END {
+    if (refused || !count) exit
+    if (piece) close_piece()
+    if (piece != count) changed()
+  }
+'

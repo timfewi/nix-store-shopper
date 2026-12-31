@@ -1,6 +1,6 @@
 Package {
     name: "nix_store_shopper"
-    version: "0.2.6"
+    version: "0.2.7"
     toolchain: "0.0.26"
     src: "src"
     entry: "nix_store_shopper.main"

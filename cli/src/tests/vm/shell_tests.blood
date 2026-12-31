@@ -25,6 +25,7 @@ test "the shell keeps state, bounds output and recovers from exits and time limi
         assert shell(mut m, "echo next")?.text.starts_with("next\n[exit 0")
         assert shell(mut m, "chmod 000 /out; chmod 000 /work; exit 7")?.code == 7
         assert shell(mut m, "chmod 755 /work; ls /work")?.text.contains("deep")
+        assert shell(mut m, "echo 'print(1)' > part.py; python3 -c 'import part'; ls -A")?.text.starts_with("1\n.git\n.gitignore\ndeep\npart.py\nvalue\n")
         assert send(mut m, "bash", "while :; do echo junk; done >&4", 1)?.code == 124
     }
 }
@@ -46,6 +47,110 @@ test "sub-queries carry their input, run from pipelines and stop at the budget" 
         assert send(mut m, "bash", "while :; do ask more > /dev/null; done", 1)?.code == 124
         assert std.sys.Clock.now() - start < 5 * SECOND
         assert send(mut m, "turn", "", 60)?.asks == 16
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "one question goes to all parts of a text or of several files at the same time" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        let whole = shell(mut m, "seq -f 'line %g' 400 > long; ask -n 4 'Which?' < long")?
+        assert whole.code == 0 && whole.asks == 12 && m.rounds == 1 && m.prompts.len() == 4
+        assert whole.text.starts_with("== line 1 to 1") && whole.text.contains(" to 400 ==\nanswer 4\n[exit 0")
+        let lines: u64 = 0
+        for prompt in m.prompts {
+            assert prompt.starts_with("Which?\n\n[from line ")
+            lines += std.text.count(prompt, "\nline ")
+        }
+        assert lines == 400
+
+        assert shell(mut m, "ask -n 100 Why 2>&1")?.text.contains("up to 99 PARTS")
+        let _ = shell(mut m, "mkdir notes; printf 'alpha\n\nbeta\n' > notes/a=1; echo gamma > notes/b")?
+        assert shell(mut m, "ask 'Do they agree?' notes/*")?.text.starts_with("answer 5\n[exit 0")
+        assert m.prompts[4] == "Do they agree?\n\n[notes/a=1 from line 1]\nalpha\n\nbeta\n[notes/b from line 1]\ngamma\n"
+        let each = shell(mut m, "ask -n 3 'Same?' notes/*")?
+        assert each.text.starts_with("== notes/a=1 line 1 to 2 ==\nanswer 6\n== notes/a=1 line 3 to 3 ==\nanswer 7\n== notes/b line 1 to 1 ==\nanswer 8\n") && m.rounds == 3
+        for (command, reason) in [("yes x | head -2000001 | ask -n 9 Why 2>&1", "ask: the text has more than 2000000 lines"), ("yes | ask -n 2 Why 2>&1", "ask: a part would get more than"), ("truncate -s 9G hole; ask -n 9 Why hole 2>&1; rm hole", "ask: a part would get more than")] {
+            assert shell(mut m, command)?.text.starts_with(reason)
+        }
+        assert shell(mut m, "ask Why notes 2>&1")?.text.starts_with("ask: notes is no file") && shell(mut m, "ask -n 0 Why 2>&1")?.text.starts_with("usage: ask")
+        assert shell(mut m, "ask -n 2 Why < /dev/null 2>&1")?.text.starts_with("ask: the text is empty") && m.prompts.len() == 8
+
+        let lines = shell(mut m, "export pieces=notes; printf 'one\ntwo\n' | ask -n 2 'Which?'; ls notes")?
+        assert lines.text.starts_with("== line 1 to 1 ==\nanswer 9\n== line 2 to 2 ==\nanswer 10\na=1\nb\n") && m.prompts[9] == "Which?\n\n[from line 2]\ntwo\n"
+        assert shell(mut m, "printf 'one\ntwo\n' | ask -n 1 'Which?'; echo two | ask 'Which?'")?.text.starts_with("== line 1 to 2 ==\nanswer 11\nanswer 12\n[exit 0") && m.prompts[10] == "Which?\n\n[from line 1]\none\ntwo\n"
+
+        let short = shell(mut m, "ask -n 12 'More?' < long")?
+        assert short.code == 1 && short.asks == 0 && m.prompts.len() == 16 && m.rounds == 7
+        assert short.text.contains("answer 16\n== ") && std.text.count(short.text, "ask: no sub-queries left in this turn") == 8
+        assert shell(mut m, "ls -A /run/ask; ls -A /tmp | grep -c ask")?.text.starts_with("0\n")
+        let start = std.sys.Clock.now()
+        assert send(mut m, "bash", "while :; do ask Why < /dev/null; done", 3)?.code == 124 && std.sys.Clock.now() - start < 6 * SECOND
+        assert shell(mut m, "ls -A /run/ask; ls -A /tmp | grep -c ask")?.text.starts_with("0\n")
+
+        let _ = send(mut m, "turn", "", 60)?
+        let slashes = shell(mut m, "for i in {1..16}; do head -c 1040000 /dev/zero | tr '\\0' '\\\\'; echo; done > long; ask -n 16 Why < long | grep -c answer")?
+        assert slashes.text.starts_with("16\n") && m.prompts.len() == 32 && m.prompts[31].len() > 1040000 && m.rounds == 8
+
+        let _ = send(mut m, "turn", "", 60)?
+        let uneven = "row() { head -c $$1 /dev/zero | tr '\\0' $$2; echo; }; { row 1000000 a; row 100000 b; row 900000 c; } > long; ask -n 2 Why < long; printf '\nabcdefghij\nb\n' | ask -n 2 Why"
+        assert shell(mut m, uneven)?.text.starts_with("== line 1 to 1 ==\nanswer 33\n== line 2 to 3 ==\nanswer 34\n== line 1 to 2 ==\nanswer 35\n== line 3 to 3 ==\nanswer 36\n")
+        assert shell(mut m, "row 1100000 a | ask -n 2 Why")?.text.starts_with("ask: a part would get more than 1048571 bytes, so nothing was asked") && m.prompts.len() == 36
+        assert shell(mut m, "{ row 900000 a; yes '' | head -100; row 1048500 b; echo c; } | ask -n 3 Q")?.text.starts_with("== line 1 to 101 ==\nanswer 37\n== line 102 to 102 ==\nanswer 38\n== line 103 to 103 ==\nanswer 39\n")
+        assert shell(mut m, "{ echo a; row 60000 b; row 40000 c; } | ask -n 2 Q; cd notes; echo x > 'c line 1 to d'; ask -n 1 Q b c*")?.text.starts_with("== line 1 to 2 ==\nanswer 40\n== line 3 to 3 ==\nanswer 41\n== b line 1 to c\\ line\\ 1\\ to\\ d line 1 ==\nanswer 42\n")
+        assert shell(mut m, "echo x > 1; yes x | head -19 > 2; ask -n 2 Q 1 2; printf 'a\r\n\r\nb\r\n' | ask -n 3 Q")?.text.starts_with("== 1 line 1 to 2 line 9 ==\nanswer 43\n== 2 line 10 to 19 ==\nanswer 44\n== line 1 to 2 ==\nanswer 45\n== line 3 to 3 ==\nanswer 46\n")
+        assert shell(mut m, "row 1048559 a | ask -n 1 Q; (while :; do echo x; done >> log) & sleep 0.5; ask -n 2 Q log; kill $$!; ls /tmp/.ask* /run/ask/*")?.text.starts_with("ask: a part would get more than 1048573 bytes, so nothing was asked. Use more PARTS or shorter lines.\nask: a file changed while it was read, so nothing was asked. Copy it first.\nls:")
+        assert m.prompts.len() == 46 && shell(mut m, "{ row 1048549 a; yes '' | head -9; } | ask -n 1 Q; printf 'one\ntwo' | ask -n 1 Q")?.text.starts_with("== line 1 to 10 ==\nanswer 47\n== line 1 to 2 ==\nanswer 48\n") && m.prompts[47] == "Q\n\n[from line 1]\none\ntwo"
+        let _ = send(mut m, "turn", "", 60)?
+        let deep = "cd /work; deep=/work; name=$$(printf 'd%.0s' {1..250}); for i in {1..15}; do mkdir $$name; cd $$name; deep=$$deep/$$name; done; for i in {1..35}; do mkdir d; cd d; deep=$$deep/d; done; short=$$((4095 - $${#deep} - 1)); long=$$(printf 'f%.0s' $$(seq $$short)); echo deep > $$long; cd /work"
+        assert shell(mut m, "$deep; ask -n 1 Why $$deep/$$long | tail -1; rm -rf /work/ddd*")?.text.starts_with("answer 49\n") && m.prompts[48].ends_with("]\ndeep\n")
+        assert shell(mut m, "row 1046000 a > near; ask -n 1 Q near /sys/kernel/mm/transparent_hugepage/enabled; rm near")?.text.starts_with("== near line 1 to /sys/kernel/mm/transparent_hugepage/enabled line 1 ==\nanswer 50\n")
+        assert shell(mut m, "echo dash > ./-; row() { printf '%*s' 2097152 ''; }; row > wide; ask -n 1 Why - < wide; rm ./- wide")?.text.starts_with("== - line 1 to 1 ==\nanswer 51\n") && m.prompts[50] == "Why\n\n[- from line 1]\ndash\n"
+    }
+}
+
+/// The files of `ask` that stay, after a while in which one that ends can still remove its own.
+priv fn leftovers(mut m: Machine) -> str fails { Trouble, std.sys.IoError } {
+    shell(mut m, "left() { ls -A /run/ask; ls -A /tmp | grep ask; }; for i in {1..50}; do [[ -z $$(left) ]] && break; sleep 0.1; done; left | wc -l")?.text
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "a question that nobody waits for any more leaves no file behind" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine(VALUE_CHECK)?
+        defer stop_machine(move m)
+        for command in ["echo text | env SHELLOPTS=noglob POSIXLY_CORRECT=1 ask -n 1 Q", "seq 40 | timeout 1 ask -n 2 Why", "(ask Why < /dev/null > late &) 4>&4; sleep 0.3", "ask Why < /dev/null & sleep 0.3; kill $$!; wait", "sleep 3 | timeout 1 ask -n 2 Why"] {
+            give(mut m, Order { op: "bash", text: command.clone(), seconds: 20, limit: 2000 })?
+            let report = machine_report(mut m)?
+            if report.kind == "ask" {
+                pause(1500)
+                let replies: Vec<Reply> = []
+                for _ in report.questions { replies.push(Reply { text: "no" }) }
+                give(mut m, Order { op: "answer", text: std.json.encode(replies) })?
+                report = settled(mut m)?
+            }
+            assert report.kind == "done" && !report.interrupted
+            assert leftovers(mut m)?.starts_with("0\n")
+        }
+        assert shell(mut m, "cat late")?.text.starts_with("no\n")
+        let stopping = "for i in {1..60}; do seq 9 | ask -n 9 Why & sleep 0.0$$((i % 10)); kill $$!; wait; done 2> /dev/null"
+        assert shell(mut m, stopping)?.text.starts_with("[exit 0") && leftovers(mut m)?.starts_with("0\n")
+        let _ = send(mut m, "turn", "", 60)?
+        let _ = shell(mut m, "mkdir own; printf '#!/bin/bash\nkill -TERM $$PPID\nexec /bin/rm \"$$@\"\n' > own/rm; chmod +x own/rm")?
+        assert shell(mut m, "seq 9 | PATH=$$PWD/own:$$PATH ask -n 2 Why")?.text.starts_with("== line 1 to 5 ==\nanswer") && leftovers(mut m)?.starts_with("0\n")
+        let refused = "ask: some bytes are no UTF-8 text, so nothing was asked. LC_ALL=C tr -d '\\200-\\377' takes them out.\n"
+        assert shell(mut m, "printf 'good\\n\\377\\n' | ask -n 2 Why; printf 'a\\360\\237' | ask Why; ask $$'\\302'; printf 'nul\\0 \\303\\274\\r\\n' | ask Why")?.text.starts_with("${refused.repeat(3)}answer")
+        for bytes in ["\\364\\220\\200\\200", "\\355\\240\\200", "\\300\\200", "\\370\\210\\200\\200\\200"] {
+            assert shell(mut m, "printf 'x $bytes y\\n' | ask Why; printf 'a\\nb $bytes\\n' | ask -n 2 Why; ask $$'x $bytes'")?.text.starts_with("${refused.repeat(3)}[exit 1")
+        }
+        assert m.prompts[m.prompts.len() - 1] == "Why\n\nnul\u{0} ü\r\n" && leftovers(mut m)?.starts_with("0\n")
+        assert shell(mut m, "echo text | env SHELLOPTS=noglob POSIXLY_CORRECT=1 ask -n 1 Q")?.text.starts_with("== line 1 to 1 ==\nanswer") && m.prompts[m.prompts.len() - 1] == "Q\n\n[from line 1]\ntext\n"
+        assert shell(mut m, "umask 0444; echo x | ask -n 1 Why; umask 022")?.text.starts_with("== line 1 to 1 ==\nanswer") && leftovers(mut m)?.starts_with("0\n")
+        assert shell(mut m, "pad=$$(printf 'x%.0s' {1..200}); for i in {1..12000}; do : > /run/ask/$$pad$$i; done; exit")?.text.contains("shell exited") && leftovers(mut m)?.starts_with("0\n")
+        let links = shell(mut m, "echo kept > victim; ln -s $$PWD/victim /tmp/.ask.Ax1; ln -s $$PWD/victim /run/ask/Bx1; : > /tmp/.ask.Bx1; echo 'ask A 1' >&4; echo 'ask B 1' >&4; sleep 1; cat victim; head -1 /run/ask/Bx1; ls /run/ask; rm /tmp/.ask.* /run/ask/*")?
+        assert links.text.starts_with("kept\n1\nBx1\n[exit 0")
+        assert shell(mut m, "(sleep 3; echo) | (ask -n 2 Why & sleep 0.3; kill $$!; wait $$!; echo $$?)")?.text.starts_with("143\n")
     }
 }
 
@@ -202,7 +307,7 @@ test "steps are finite and the guest has no network, host environment or write a
     provide { std.sys.Host, std.sys.FsSys, Posix } {
         let m = start_machine(VALUE_CHECK)?
         defer stop_machine(move m)
-        let probe = shell(mut m, "ls /sys/class/net; env; id -u\nfor path in /seed/x /context/x /nix/store/x /boot/x /state/x /run/ask/x; do\n  if touch \"$$path\" 2> /dev/null; then echo \"WRITABLE $$path\"; fi\ndone\nls -A /home /mnt /root 2> /dev/null; ls /seed")?
+        let probe = shell(mut m, "ls /sys/class/net; env; id -u\nfor path in /seed/x /context/x /nix/store/x /boot/x /state/x /run/x; do\n  if touch \"$$path\" 2> /dev/null; then echo \"WRITABLE $$path\"; fi\ndone\nls -A /home /mnt /root 2> /dev/null; ls /seed")?
         assert probe.text.starts_with("lo\n") && probe.text.contains("\n1000\n")
         for absent in ["WRITABLE", "SHOPPER_TEST_PROGRAM", "secret"] { assert !probe.text.contains(absent) }
         let steps = probe.steps

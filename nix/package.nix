@@ -18,7 +18,7 @@ in
 pkgs.stdenvNoCC.mkDerivation {
   pname = "nix-store-shopper";
   meta.mainProgram = "shopper";
-  version = "0.2.6";
+  version = "0.2.7";
   dontUnpack = true;
   nativeBuildInputs = [ blood ];
   BLOOD_CC = "${import ./blood-cc.nix { inherit pkgs; }}";

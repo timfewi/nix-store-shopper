@@ -1,6 +1,7 @@
 /// What one turn cost and did. The result goes to the user as a line, or as JSON for scripts.
 namespace nix_store_shopper
 
+@derive(Eq, Show)
 priv struct Request {
     usage: Usage = Usage {}
     usd: Option<f64> = .None
@@ -69,8 +70,14 @@ priv enum Note {
     Halt
 }
 
-priv fn replace_last(mut requests: Vec<Request>, request: Request) {
-    if !requests.is_empty() { requests[requests.len() - 1] = request.clone() }
+/// Sub-queries run side by side, so an answer takes the place of any request that is still open.
+priv fn settle_request(mut requests: Vec<Request>, open: Request, request: Request) {
+    for i in 0..requests.len() {
+        if requests[i] == open {
+            requests[i] = request.clone()
+            return
+        }
+    }
 }
 
 priv fn record(mut turn: Turn, note: Note, now: u64) {
@@ -78,7 +85,7 @@ priv fn record(mut turn: Turn, note: Note, now: u64) {
         .Label { label } => turn.label = label.clone()
         .Begin => if !turn.halted { turn = Turn { label: turn.label.clone(), running: true, started: now } }
         .Request { ask } => if ask { turn.asked.push(Request { failed: true }) } else { turn.requests.push(Request {}) }
-        .Answer { ask, request } => if ask { replace_last(mut turn.asked, request) } else { replace_last(mut turn.requests, request) }
+        .Answer { ask, request } => if ask { settle_request(mut turn.asked, Request { failed: true }, request) } else { settle_request(mut turn.requests, Request {}, request) }
         .Text => if turn.first_text.is_none() { turn.first_text = .Some(now) }
         .Stop { reason } => turn.stop = reason.clone()
         .Limit => turn.limited = true
@@ -203,6 +210,15 @@ priv layer LiveMeter: Meter needs { std.sys.Clock } {
             }
         })
     }
+}
+
+test "sub-queries that run side by side keep their own results" {
+    let turn = Turn {}
+    let first = Request { ms: 5, usd: .Some(1.0) }
+    for note in [Note.Request { ask: true }, Note.Request { ask: true }, Note.Answer { ask: true, request: first.clone() }] { record(mut turn, note, 1) }
+    assert turn.asked == [first.clone(), Request { failed: true }]
+    record(mut turn, .Answer { ask: true, request: Request { ms: 7 } }, 1)
+    assert turn.asked == [first, Request { ms: 7 }]
 }
 
 test "a turn sums its requests, tools and time" {

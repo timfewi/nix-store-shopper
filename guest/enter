@@ -4,7 +4,7 @@ exec unshare --mount --pid --fork --kill-child --mount-proc /bin/sh -euc '
   cd /work
   shift
   exec setpriv --reuid shell --regid shell --init-groups --no-new-privs \
-    env -i HOME=/home/shell USER=shell LANG=C.UTF-8 TERM=dumb PATH=/boot:/bin \
+    env -i HOME=/home/shell USER=shell LANG=C.UTF-8 TERM=dumb PATH=/boot:/bin PYTHONDONTWRITEBYTECODE=1 \
     NIX_PATH="$NIX_PATH" NIX_REMOTE=daemon $(cat /etc/environment) \
     GIT_AUTHOR_NAME=shopper GIT_AUTHOR_EMAIL=shopper@localhost \
     GIT_COMMITTER_NAME=shopper GIT_COMMITTER_EMAIL=shopper@localhost "$@"
