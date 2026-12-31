@@ -67,7 +67,7 @@ priv fn tell_rlm(mut rlm: Rlm, line: str, deadline: u64) needs { std.sys.Clock }
     }
 }
 
-/// The line that gives a cell the answer to its question. Without an answer the cell ends and the text is kept.
+/// The line that gives a cell the answer to its question. After a refused question the cell can go on, and the text is kept.
 priv fn host_reply(id: str, answer: Order) -> str {
     let result = quote(answer.text)
     let answered = answer.op == "answer" && answer.code == 0

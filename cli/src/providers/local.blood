@@ -71,7 +71,7 @@ priv fn start_engine() -> Engine needs { Cleanup, std.sys.Process, std.sys.Fs, s
     let (cpu, _, _) = resources()
     let threads = thread_count(std.sys.Env.var_non_empty("SHOPPER_THREADS"), cpu)?
     let key = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail Trouble { text: "No random numbers for the key of the local model" })
-    let directory = open_session(state_directory())?
+    let directory = open_session(clean_state()?)?
     errdefer discard(directory)
     let cmd = recorded(directory, [
         "${library()?}/llama-server", "--model", path, "--alias", "local", "--host", "127.0.0.1", "--port", "0",

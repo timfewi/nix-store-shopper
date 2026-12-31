@@ -1,0 +1,150 @@
+/// The logins and the model of a person in the configuration directory. The program itself never asks for them again.
+namespace nix_store_shopper
+
+priv const KEY_FILE: str = "keys.json"
+priv const SETTINGS_FILE: str = "settings.json"
+
+@derive(std.Json)
+priv struct Settings { model: Option<str> = .None }
+
+/// A key under the name of its environment variable. It belongs to the server that it was entered for, so another
+/// address in providers.json needs a new login.
+@derive(std.Json)
+priv struct StoredKey { name: str, server: str, key: str }
+
+/// The part of an address that says who gets the key.
+priv fn server_of(url: str) -> str {
+    let parts = url.split("/")
+    if parts.len() < 3 { url.clone() } else { "${parts[0]}//${parts[2]}".lower() }
+}
+
+priv fn stored_keys() -> Vec<StoredKey> needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let path = "${config_directory()}/$KEY_FILE"
+    if !(std.sys.Fs.exists(path) ?? true) { return [] }
+    std.json.decode<Vec<StoredKey>>(std.sys.Fs.read_text(path) ?? "") ?? fail Trouble { text: "$path could not be read. Repair or remove it" }
+}
+
+priv fn stored_key(provider: Provider) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    for stored in stored_keys()? { if stored.name == provider.key && stored.server == server_of(provider.url) { return .Some(stored.key.clone()) } }
+    .None
+}
+
+priv fn make_config_directory() -> str needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let directory = config_directory()
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(directory) ?? "/")?
+        std.sys.Fs.create_dir_mode(directory, 0o700) catch { std.sys.IoError { kind, path } => if kind != std.sys.IoKind.Exists { fail std.sys.io(kind, path) } }
+    } catch { std.sys.IoError { kind, .. } => fail Trouble { text: "$directory could not be made (${kind.message()})" } }
+    directory
+}
+
+/// A new file for the owner alone takes the place of the old one, whatever the old one allowed. A link to it stays.
+/// A key file with a second name is left alone, because the old keys would stay behind there unnoticed.
+priv fn save_config(name: str, text: str) needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let directory = make_config_directory()?
+    let path = std.sys.Fs.resolve("$directory/$name") ?? "$directory/$name"
+    let old = try std.sys.Fs.stat(path)
+    if name == KEY_FILE && old is .Ok(stat) && stat.kind == std.sys.FileKind.File && stat.nlink > 1 { fail Trouble { text: "$path has another name through a hard link, where old keys would stay. Remove that name and try again" } }
+    let (process, nonce) = std.sys.Fs.temp_seed(name)
+    let next = "$path.new-$process-$nonce"
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), .CreateNew, 0o600) catch { std.sys.IoError { kind, .. } => fail unwritten(path, kind) }
+    defer std.sys.Fs.close_quiet(move file)
+    try {
+        std.sys.Fs.write_all(file, std.bytes.of_str("$text\n"))?
+        std.sys.Fs.rename(next, path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.remove(next) ?? ()
+            fail unwritten(path, kind)
+        }
+    }
+}
+
+priv fn unwritten(path: str, kind: std.sys.IoKind) -> Trouble { Trouble { text: "$path could not be written (${kind.message()})" } }
+
+/// Replace the key of a server or remove it. One chat at a time does this, so none writes back what another one has removed.
+priv fn change_key(name: str, server: str, secret: Option<str>) needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let directory = make_config_directory()?
+    let place = std.sys.Fs.open(directory, .Read) ?? fail Trouble { text: "$directory could not be opened" }
+    defer std.sys.Fs.close_quiet(move place)
+    std.sys.Fs.lock(place, .Exclusive) ?? fail Trouble { text: "$directory could not be locked" }
+    let keys = stored_keys()?.filter { stored => stored.name != name || stored.server != server }
+    if secret is .Some(key) { keys.push(StoredKey { name: name.clone(), server: server.clone(), key: key.clone() }) }
+    save_config(KEY_FILE, std.json.encode(keys))?
+}
+
+priv fn store_key(provider: Provider, secret: str) needs { std.sys.Env, std.sys.Fs } fails { Trouble } { change_key(provider.key, server_of(provider.url), .Some(secret.clone()))? }
+
+priv fn forget_key(name: str, server: str) needs { std.sys.Env, std.sys.Fs } fails { Trouble } { change_key(name, server, .None)? }
+
+/// The environment comes first, so a key for one session never changes what is stored.
+priv fn key_for(provider: Provider) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    if std.sys.Env.var_non_empty(provider.key) is .Some(secret) { return .Some(secret) }
+    stored_key(provider)?
+}
+
+/// A choice that cannot be read is no reason to refuse a chat.
+priv fn remembered_model() -> str needs { std.sys.Env, std.sys.Fs } {
+    let settings = std.json.decode<Settings>(std.sys.Fs.read_text("${config_directory()}/$SETTINGS_FILE") ?? "") ?? return ""
+    settings.model ?? ""
+}
+
+priv fn remember_model(model: str) needs { std.sys.Env, std.sys.Fs } fails { Trouble } { save_config(SETTINGS_FILE, std.json.encode(Settings { model: .Some(model.clone()) }))? }
+
+/// Whether a provider can be used now, and why.
+@derive(Eq, Show)
+priv struct Access { ready: bool, text: str }
+
+priv fn access(provider: Provider) -> Access needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if signs_in(provider) {
+        let target = Target { provider: provider.clone(), model: "" }
+        return try {
+            subscription(mut target)?
+            Access { ready: true, text: "login of the Codex CLI" }
+        } catch { Trouble { text } => Access { ready: false, text } }
+    }
+    if provider.key.is_empty() { return Access { ready: true, text: "needs no key" } }
+    if std.sys.Env.var_non_empty(provider.key).is_some() { return Access { ready: true, text: "${provider.key} set" } }
+    if stored_key(provider)?.is_some() { return Access { ready: true, text: "signed in" } }
+    Access { ready: false, text: "${provider.key} missing" }
+}
+
+test "a stored key belongs to the owner alone and the environment comes first" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let place = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move place)
+        let home = place.path()
+        let anthropic = standard_providers()[0].clone()
+        let openai = Provider { name: "openai", url: "https://api.openai.com/v1", key: "OPENAI_API_KEY", wire: .Responses }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone())])?) } {
+            assert key_for(anthropic)?.is_none() && !access(anthropic)?.ready && remembered_model().is_empty()
+            store_key(openai, "other")?
+            let path = "$home/.config/nix-store-shopper/keys.json"
+            store_key(anthropic, "old")?
+            std.sys.Fs.rename(path, "$home/elsewhere")?
+            std.sys.Fs.symlink("$home/elsewhere", path)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$home/elsewhere"), std.path.OsPath.from_str("$home/again"))?
+            assert (try store_key(anthropic, "stored")) is .Err(Trouble { text }) && text.contains("another name")
+            assert stored_key(anthropic)? == .Some("old") && std.sys.Fs.read_text("$home/again")?.contains("old")
+            std.sys.Fs.remove("$home/again")?
+            store_key(anthropic, "stored")?
+            assert std.sys.Fs.resolve(path)?.ends_with("/elsewhere")
+            std.sys.Fs.rename("$home/elsewhere", path)?
+            assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600 && std.sys.Fs.lstat("$home/.config/nix-store-shopper")?.mode & 0o777 == 0o700
+            assert key_for(anthropic)? == .Some("stored") && access(anthropic)? == Access { ready: true, text: "signed in" }
+            assert connect_provider("claude-haiku-5-5")?.secret == "stored"
+            assert key_for(Provider { url: "https://API.anthropic.com/v2", ..anthropic.clone() })? == .Some("stored")
+            for url in ["https://api.anthropic.com.example/v1", "http://api.anthropic.com/v1", "https://api.anthropic.com:8443/v1"] { assert key_for(Provider { url: url.clone(), ..anthropic.clone() })?.is_none() }
+            forget_key("ANTHROPIC_API_KEY", "https://api.anthropic.com")?
+            assert key_for(anthropic)?.is_none() && stored_key(openai)? == .Some("other")
+            remember_model("anthropic/claude-haiku-5-5")?
+            assert remembered_model() == "anthropic/claude-haiku-5-5"
+            std.sys.write_text(path, "broken")?
+            assert (try key_for(anthropic)) is .Err(_)
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.make_dir_all("$path/in the way")?
+            assert (try save_config(KEY_FILE, "secret")) is .Err(Trouble { text }) && text.contains("could not be written")
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("ANTHROPIC_API_KEY", "session")])?) } { assert key_for(anthropic)? == .Some("session") }
+    }
+}

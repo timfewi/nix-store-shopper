@@ -189,6 +189,16 @@ priv fn encode_input(wire: Wire, input: Input, cached: bool) -> str {
     }
 }
 
+/// A plain answer, as if the model had given it.
+priv fn encode_answer(wire: Wire, text: str) -> str {
+    let content = match wire {
+        .Messages => array([object([("type", quote("text")), ("text", quote(text))])])
+        .Responses => array([object([("type", quote("output_text")), ("text", quote(text))])])
+        .Completions => quote(text)
+    }
+    object([("type", if wire == Wire.Responses { quote("message") } else { "" }), ("role", quote("assistant")), ("content", content)])
+}
+
 /// The body of a request. `history` holds the encoded turns so far.
 priv fn encode_request(wire: Wire, outline: Outline, history: Vec<str>, input: Input) -> str {
     match wire {

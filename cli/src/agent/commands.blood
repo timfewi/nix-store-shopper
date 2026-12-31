@@ -1,0 +1,71 @@
+/// The commands of a chat. They start with a slash and need no model.
+namespace nix_store_shopper
+
+/// A line that a person can choose from a list.
+@derive(Eq, Show)
+priv struct Choice { name: str, note: str = "" }
+
+priv fn commands() -> Vec<Choice> {
+    [
+        Choice { name: "/model", note: "choose the model, or name it: /model PROVIDER/MODEL" },
+        Choice { name: "/login", note: "sign in to a provider" },
+        Choice { name: "/logout", note: "remove a stored API key" },
+        Choice { name: "/show", note: "the full result of the last tool" },
+        Choice { name: "/forget", note: "take the last turn out of the chat" },
+        Choice { name: "/budget", note: "processors and memory for builds" },
+        Choice { name: "/system", note: "the operating system and its health" },
+        Choice { name: "/network", note: "network addresses and routes" },
+        Choice { name: "/cluster", note: "configured remote systems" },
+        Choice { name: "/inference", note: "hardware for local models" },
+        Choice { name: "/inspect", note: "a service and its store paths: /inspect UNIT.service" },
+        Choice { name: "/help", note: "this list" },
+        Choice { name: "/quit", note: "leave" },
+    ]
+}
+
+priv const KEYS: str = """
+Enter sends, Alt+Enter starts a new line, Up and Down bring back messages.
+Ctrl+C clears the text and leaves when there is none.
+"""
+
+priv fn command_help() -> str {
+    let lines: Vec<str> = []
+    for command in commands() {
+        let row = "  "
+        std.text.push_pad_end(mut row, command.name, 12, std.text.Char(32))
+        lines.push("$row${command.note}")
+    }
+    "${std.text.join(lines, "\n")}\n\n${KEYS.trim()}"
+}
+
+/// The command of a line and what follows it. A message can start with a path, so only a known command or a single
+/// word counts.
+priv fn command_in(line: str) -> Option<(str, str)> {
+    let text = line.trim()
+    if !text.starts_with("/") { return .None }
+    let words = text.split_whitespace()
+    let name = words[0].clone()
+    let rest = text[name.len()..text.len()].trim()
+    if name == "/exit" { return .Some(("/quit", rest)) }
+    for command in commands() { if command.name == name { return .Some((name, rest)) } }
+    for i in 1..name.len() { if !letter(name.byte(i)) { return .None } }
+    if words.len() == 1 { .Some((name, "")) } else { .None }
+}
+
+priv fn local_action(name: str, rest: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    match name {
+        "/help" => command_help()
+        "/budget" => budget()
+        "/system" | "/network" | "/cluster" | "/inference" => summary(name[1..name.len()])
+        "/inspect" => if rest.is_empty() { "Name a service: /inspect UNIT.service" } else { inspect(rest) }
+        _ => "There is no command $name. /help lists the commands."
+    }
+}
+
+test "a message that starts with a path is no command" {
+    for (line, name, rest) in [("/help", "/help", ""), (" /model  a/b ", "/model", "a/b"), ("/exit", "/quit", ""), ("/modle", "/modle", "")] {
+        let found = command_in(line) ?? ("", "")
+        assert found.0 == name && found.1 == rest
+    }
+    for line in ["", "/work/app.log has errors", "/etc", "/etc is full", "why /help", "/", "/2 of them"] { assert command_in(line).is_none() == (line != "/etc" && line != "/") }
+}

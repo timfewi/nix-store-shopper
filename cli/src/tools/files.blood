@@ -23,8 +23,15 @@ priv fn project_file(name: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails
     allowed_file(std.sys.cwd() ?? fail Trouble { text: "The project directory is not available" }, name)?
 }
 
-priv fn session_file(files: Vec<str>, name: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { Trouble } {
-    for file in files { if std.path.normalize(file) == std.path.normalize(name) { return project_file(file)? } }
+/// A selected file can become the one with the keys during a chat, so every access asks again.
+priv fn open_file(name: str) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { Trouble } {
+    let path = project_file(name)?
+    refuse_keys(path)?
+    path
+}
+
+priv fn session_file(files: Vec<str>, name: str) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { Trouble } {
+    for file in files { if std.path.normalize(file) == std.path.normalize(name) { return open_file(file)? } }
     fail Trouble { text: "File outside this session" }
 }
 

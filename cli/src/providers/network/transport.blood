@@ -32,7 +32,10 @@ priv fn asked_pause(header: str) -> Option<u64> {
     .Some(std.u64.saturating_add(std.num.parse_u64(parts[0]) ?? std.u64.MAX, more))
 }
 
-/// The provider's own words, on one line and without the login.
+/// The words of a provider as the screen shows them. Leaving out line ends and control characters can put the login
+/// together, so it is looked for after that.
+priv fn shown_words(text: str, target: Target) -> str { without_login(one_line(text), target) }
+
 priv fn complaint(status: u16, body: str, target: Target) -> str {
     let text = ""
     if (try std.json.Doc.parse(body)) is .Ok(doc) {
@@ -40,7 +43,7 @@ priv fn complaint(status: u16, body: str, target: Target) -> str {
         for path in [["error", "message"], ["error", "type"]] { if text.is_empty() { text = text_at(root, path) } }
         for path in [["detail"], ["message"], ["error"]] { if text.is_empty() { text = text_at(root, path) } }
     }
-    let line = std.text.join(without_login(text, target).split_whitespace(), " ")
+    let line = shown_words(text, target)
     if line.is_empty() { "The provider answered with status $status." } else { "The provider answered with status $status: $line" }
 }
 
@@ -73,22 +76,35 @@ priv fn endpoint(target: Target) -> str {
 priv fn build_request(target: Target, outline: Outline, body: str, total: u64) -> http.ClientRequest fails { http.InvalidHeader } {
     let request = http.ClientRequest.post(endpoint(target))
         .with_header("accept", "text/event-stream")?
-        .with_header("user-agent", AGENT_NAME)?
         .with_json_body(body)
         .with_timeout(http.ClientTimeout { connect_ms: std.num.min(total, 10_000), headers_ms: std.num.min(total, 300_000), idle_ms: std.num.min(total, 300_000), total_ms: total })
-    if target.provider.wire == Wire.Messages {
-        request = request.with_header("anthropic-version", "2023-06-01")?
-        if !target.secret.is_empty() { request = request.with_header("x-api-key", target.secret)? }
-        return request
-    }
-    if !target.secret.is_empty() { request = request.with_bearer(target.secret)? }
     if !target.account.is_empty() {
         request = request.with_header("chatgpt-account-id", target.account)?
             .with_header("originator", AGENT_NAME)?
             .with_header("openai-beta", "responses=experimental")?
         if !outline.session.is_empty() { request = request.with_header("session-id", outline.session)? }
     }
-    request
+    signed_request(target, move request)?
+}
+
+/// Whether a request can carry the login. No provider hands out one with a space, so words around a hidden one never put
+/// it together.
+priv fn sendable(target: Target) -> bool {
+    for word in [target.secret.clone(), target.account.clone()] {
+        for i in 0..word.len() { if word.byte(i) <= ' ' || word.byte(i) >= 127 { return false } }
+    }
+    true
+}
+
+/// Add the login in the form of the API.
+priv fn signed_request(target: Target, move request: http.ClientRequest) -> http.ClientRequest fails { http.InvalidHeader } {
+    if !sendable(target) { fail http.InvalidHeader.BadValueByte { name: "login", at: 0, byte: 0 } }
+    let signed = request.with_header("user-agent", AGENT_NAME)?
+    if target.provider.wire == Wire.Messages {
+        signed = signed.with_header("anthropic-version", "2023-06-01")?
+        return if target.secret.is_empty() { signed } else { signed.with_header("x-api-key", target.secret)? }
+    }
+    if target.secret.is_empty() { signed } else { signed.with_bearer(target.secret)? }
 }
 
 /// Far more than the events of the longest answer.
@@ -122,12 +138,13 @@ priv fn stream_events(mut handle: http.BodyHandle, wire: Wire, mut draft: Draft,
     }
 }
 
-priv fn read_error(mut handle: http.BodyHandle) -> str needs { http.Client } fails { http.ClientError } {
+/// The text of a response, cut after `limit` bytes.
+priv fn read_body(mut handle: http.BodyHandle, limit: u64) -> str needs { http.Client } fails { http.ClientError } {
     let body = std.bytes.Bytes.new()
     loop {
         let chunk = http.Client.read_body(mut handle, 16384)?
-        body.push_bytes(chunk.data[0..std.num.min(chunk.data.len(), ERROR_LIMIT - body.len())])
-        if chunk.done || body.len() == ERROR_LIMIT { return body.to_str() ?? "" }
+        body.push_bytes(chunk.data[0..std.num.min(chunk.data.len(), limit - body.len())])
+        if chunk.done || body.len() == limit { return body.to_str() ?? "" }
     }
 }
 
@@ -143,13 +160,52 @@ priv fn plain_complaint(status: u16, body: str) -> str {
     if too_long(status, body) { "the question is too long for the model" } else { "the provider answered with status $status" }
 }
 
-/// A provider can quote the login in its complaint. The screen must not show it. What the replacement joins could
-/// be the login again, and then nothing of the text is left.
+/// It stands for a login. A login has only ASCII characters, so this can neither hold one nor put one together.
+priv const HIDDEN: str = "•••"
+
+/// A provider can quote the login in its complaint or its answer. Nobody else must see it. The key and the account can
+/// overlap, so everything that belongs to one of them goes.
 priv fn without_login(text: str, target: Target) -> str {
-    let clean = text.clone()
-    for word in [target.secret.clone(), target.account.clone()] { if !word.is_empty() { clean = clean.replace(word, "[hidden]") } }
-    for word in [target.secret.clone(), target.account.clone()] { if !word.is_empty() && clean.contains(word) { return "" } }
+    let words: Vec<str> = []
+    let next: Vec<u64> = []
+    for word in [target.secret.clone(), target.account.clone()] {
+        if word.is_empty() || word == target.provider.name { continue }
+        next.push(text.find(word) ?? text.len())
+        words.push(word.clone())
+    }
+    let clean = ""
+    let end: u64 = 0
+    loop {
+        let start = text.len()
+        let which: u64 = 0
+        for i in 0..next.len() {
+            if next[i] < start {
+                start = next[i]
+                which = i
+            }
+        }
+        if start == text.len() { break }
+        if start >= end { clean.push("${text[end..start]}$HIDDEN") }
+        end = std.num.max(end, start + words[which].len())
+        next[which] = text.find_from(words[which], start + 1) ?? text.len()
+    }
+    clean.push(text[end..text.len()])
     clean
+}
+
+priv fn quotes(text: str, word: str) -> bool { text.contains(word) || one_line(text).contains(word) }
+
+/// The name of a model is on the screen and in the settings, so it must not hold the login. A local server often takes
+/// the name of its provider as the login, and that one is no secret. A login that is only a part of the provider's name
+/// cannot be hidden there, but no model may repeat it.
+priv fn quotes_login(target: Target, model: str) -> bool {
+    let provider = target.provider.name
+    let label = "$provider/$model"
+    for word in [target.secret.clone(), target.account.clone()] {
+        if word.is_empty() || word == provider { continue }
+        if quotes(model, word) || (!provider.contains(word) && quotes(label, word)) { return true }
+    }
+    false
 }
 
 /// Why a sub-query has no answer, in fixed words. Empty when it has one.
@@ -170,7 +226,7 @@ priv fn attempt_request(target: Target, outline: Outline, body: str, aloud: bool
     let wait = asked_pause(http.OpenedResponse.header(opened, "retry-after") ?? "")
     let (status, _, handle) = http.OpenedResponse.into_parts(move opened)
     if status != 200 {
-        let text = read_error(mut handle) ?? ""
+        let text = read_body(mut handle, ERROR_LIMIT) ?? ""
         http.BodyHandle.close_quiet(move handle)
         let failed = Attempt { again: worth_repeating(status, text), wait, ..refused(complaint(status, text, target), plain_complaint(status, text)) }
         failed.answer.oversize = too_long(status, text)
@@ -200,8 +256,9 @@ priv fn request_answer(target: Target, outline: Outline, body: str, aloud: bool)
         let left = std.u64.saturating_sub(deadline, std.sys.Clock.now()) / 1_000_000
         if !aloud && left == 0 { return Answer { stop: .Error, error: expired, usage } }
         let attempt = attempt_request(target, outline, body, aloud, if aloud { TURN_SECONDS * 1000 } else { left })
-        attempt.answer.error = if aloud { without_login(attempt.answer.error, target) } else { silent_trouble(attempt) }
-        if !aloud { attempt.answer.text = without_login(attempt.answer.text, target) }
+        attempt.answer.error = if aloud { shown_words(attempt.answer.error, target) } else { silent_trouble(attempt) }
+        // An answer can go to another provider later.
+        attempt.answer.text = without_login(attempt.answer.text, target)
         let spent = attempt.answer.usage
         if spent != (Usage {}) { spent.usd = cost(spent, listed) }
         usage = add_usage(usage, spent)

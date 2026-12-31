@@ -1,0 +1,153 @@
+/// How a person connects a model during a chat: the login, the list of models and the choice that the next chat starts with.
+namespace nix_store_shopper
+
+priv const NO_MODEL: str = "No model is connected. Name one with shopper chat PROVIDER/MODEL, or start shopper in a terminal and use /login"
+
+/// The target of a model. The scripted and the local one have no provider, and without a model there is none at all.
+priv fn target_named(model: str) -> Target needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if !model.is_empty() && model != "offline" && model != "local" { return connect_provider(model)? }
+    if model == "local" { let _ = model_path()? }
+    Target { provider: Provider { name: model.clone(), url: "", key: "", wire: .Completions }, model: model.clone() }
+}
+
+priv fn price_note(provider: str, model: str) -> str {
+    let .Some(p) = price(provider, model) else { return "" }
+    "$$${std.text.fmt_f64_fixed(p.input, 2)} in, $$${std.text.fmt_f64_fixed(p.output, 2)} out per million tokens"
+}
+
+/// The models of a provider as lines of the list. What went wrong is shown and the name can still be typed.
+priv fn model_lines(provider: Provider, offer: Offer, current: str) -> Vec<Choice> needs { Screen } {
+    if !offer.trouble.is_empty() { Screen.notice("${provider.name}: ${offer.trouble}") }
+    let lines: Vec<Choice> = []
+    for model in offer.models {
+        let name = "${provider.name}/$model"
+        let price = price_note(provider.name, model)
+        let used = name == current
+        lines.push(Choice { name, note: if !used { price } else if price.is_empty() { "in use" } else { "in use · $price" } })
+    }
+    lines
+}
+
+/// The person changed their mind. What they typed ahead was meant for the list or is a key, so it must not become a
+/// message. A script cannot change its mind.
+priv fn give_up() -> Option<str> needs { Keyboard, Screen, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
+    if !std.sys.Stdio.is_tty(0) { fail Trouble { text: "The script did not choose a line of the list" } }
+    drop_ahead()?
+    .None
+}
+
+priv fn drop_ahead() needs { Keyboard, Screen } fails { std.sys.IoError } { if Keyboard.forget()? { Screen.say("What you typed after it was not sent.") } }
+
+/// Take the chosen or typed model and start the next chat with it. `home` is the provider that a short name belongs to.
+/// Without `free` only the models of the list count, because what was typed can be a key.
+priv fn pick_model(lines: Vec<Choice>, home: str, free: bool) -> Option<str> needs { Keyboard, Screen, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Trouble } {
+    let title = if lines.is_empty() { "Name a model as PROVIDER/MODEL · Esc goes back" } else if free { "Choose a model · type to search or to name another · Esc goes back" } else { "Choose a model · type to search · Esc goes back" }
+    let .Some(name) = Keyboard.pick(title, lines, free)? else { return give_up()? }
+    let model = if home.is_empty() || name.starts_with("$home/") { name } else { "$home/$name" }
+    .Some(use_model(model)?)
+}
+
+/// Refuse a model that cannot be reached and remember the others. The local one still has to start.
+priv fn use_model(model: str) -> str needs { Screen, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let _ = target_named(model)?
+    if model != "offline" && model != "local" { remember_model(model) catch { Trouble { text } => Screen.notice(text) } }
+    model.clone()
+}
+
+/// The models of every connected provider. The provider in use comes first.
+priv fn choose_model(current: str) -> Option<str> needs { Keyboard, Screen, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+    let first: Vec<Choice> = []
+    let rest: Vec<Choice> = []
+    let connected = false
+    for provider in known_providers()? {
+        if !access(provider)?.ready { continue }
+        connected = true
+        let lines = model_lines(provider, offered_models(reachable(provider)?), current)
+        for line in lines { if current.starts_with("${provider.name}/") { first.push(line.clone()) } else { rest.push(line.clone()) } }
+    }
+    if (try model_path()) is .Ok(_) { rest.push(Choice { name: "local", note: "the model file on this computer" }) }
+    if !connected && rest.is_empty() { return log_in(current)? }
+    for line in rest { first.push(line.clone()) }
+    pick_model(first, "", true)?
+}
+
+/// A provider with the login of this person and no model yet.
+priv fn reachable(provider: Provider) -> Target needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let target = Target { provider: provider.clone(), model: "" }
+    if signs_in(provider) { subscription(mut target)? } else if !provider.key.is_empty() { target.secret = key_for(provider)? ?? "" }
+    target
+}
+
+/// Only a model of a provider has a connection that can change during a chat.
+priv fn connects(model: str) -> bool { !model.is_empty() && model != "local" && model != "offline" }
+
+/// Sign in to a provider and choose one of its models. A key that the provider refuses is not stored. Without a choice
+/// the model in use connects again, because the new key can be meant for it.
+priv fn log_in(current: str) -> Option<str> needs { Keyboard, Screen, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+    if !std.sys.Stdio.is_tty(0) { fail Trouble { text: "A script cannot sign in. Set the environment variable of the provider" } }
+    let providers = known_providers()?
+    let lines: Vec<Choice> = []
+    for provider in providers {
+        let state = access(provider)?
+        lines.push(Choice { name: provider.name.clone(), note: if state.ready || signs_in(provider) { state.text } else { "with an API key" } })
+    }
+    let .Some(name) = Keyboard.pick("Sign in to a provider · type to search · Esc goes back", lines, false)? else { return give_up()? }
+    let place = providers.find_index { provider => provider.name == name } ?? return .None
+    let provider = providers[place].clone()
+    let state = access(provider)?
+    let typed = !signs_in(provider) && !provider.key.is_empty() && std.sys.Env.var_non_empty(provider.key).is_none()
+    if !typed {
+        if !state.ready { fail Trouble { text: state.text } }
+        let keyless = provider.key.is_empty() && !signs_in(provider)
+        let lines = model_lines(provider, offered_models(reachable(provider)?), current)
+        // Someone who expects the question for the key has typed it ahead. It must not show up in the list.
+        drop_ahead()?
+        if !keyless && lines.is_empty() { fail Trouble { text: "$name did not list its models. Choose one with /model $name/MODEL" } }
+        return pick_model(lines, name, keyless)?
+    }
+    let secret = (Keyboard.secret("API key for $name, hidden while you type · Enter saves it · Esc goes back")? ?? "").trim()
+    if secret.is_empty() { return give_up()? }
+    let offer = offered_models(Target { provider: provider.clone(), model: "", secret: secret.clone() })
+    if offer.refused { fail Trouble { text: "The key was not saved. ${offer.trouble}" } }
+    store_key(provider, secret)?
+    let checked = if offer.trouble.is_empty() { "Signed in to $name." } else { "The key for $name is stored but could not be checked." }
+    Screen.say("$checked Only you can read ${config_directory()}/$KEY_FILE.")
+    // The key has changed, so a refused name must not leave the chat on its old connection. What follows it can be a key.
+    let picked = pick_model(model_lines(provider, offer, current), name, true) catch {
+        Trouble { text } => {
+            Screen.say(text)
+            drop_ahead()?
+            .None
+        }
+        _ => ?
+    }
+    if picked.is_none() && connects(current) { .Some(current.clone()) } else { picked }
+}
+
+test "the list of models names the price and the one in use" {
+    provide { std.sys.Host } { provide { PlainScreen(false, false) } {
+        let provider = standard_providers()[0].clone()
+        let lines = model_lines(provider, Offer { models: ["claude-haiku-5-5", "unknown"] }, "anthropic/claude-haiku-5-5")
+        assert lines[0].name == "anthropic/claude-haiku-5-5" && lines[0].note.starts_with("in use · $$") && lines[0].note.ends_with("per million tokens")
+        assert lines[1] == Choice { name: "anthropic/unknown" }
+    } }
+}
+
+/// Remove a stored key. The model in use connects again with what is left, because the settings of its provider can
+/// have changed since the chat took the key. Without a login the chat has no model afterwards.
+priv fn log_out(current: str) -> Option<str> needs { Keyboard, Screen, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Trouble } {
+    let keys = stored_keys()?
+    if keys.is_empty() { fail Trouble { text: "No API key is stored. Keys in the environment and the login of the Codex CLI stay as they are" } }
+    let lines: Vec<Choice> = []
+    for stored in keys {
+        let users: Vec<str> = []
+        for provider in known_providers()? { if provider.key == stored.name && server_of(provider.url) == stored.server { users.push(provider.name.clone()) } }
+        lines.push(Choice { name: "${stored.name} for ${stored.server}", note: std.text.join(users, ", ") })
+    }
+    let .Some(chosen) = Keyboard.pick("Remove a stored API key · Esc goes back", lines, false)? else { return give_up()? }
+    let place = lines.find_index { line => line.name == chosen } ?? return .None
+    forget_key(keys[place].name, keys[place].server)?
+    Screen.say("$chosen is removed.")
+    if !connects(current) { return .None }
+    .Some(if (try target_named(current)) is .Ok(_) { current.clone() } else { "" })
+}

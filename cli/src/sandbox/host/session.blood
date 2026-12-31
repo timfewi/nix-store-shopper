@@ -191,6 +191,15 @@ priv fn export_turn(mut guest: Guest) -> (Outcome, str) needs { Model, Kernel, M
     (outcome, patch)
 }
 
+/// Wait for the guest that boots while the person types the first message.
+priv fn wake_guest(mut guest: Guest) needs { Kernel } fails { Trouble } {
+    if !guest.seed.is_empty() { return }
+    let tree = Kernel.ready()?.tree
+    guest.seed = tree.clone()
+    guest.exported = tree.clone()
+    guest.accepted = Accepted { tree }
+}
+
 /// Prepare the guest for a new turn. Its limits start again and it sees the memory that belongs to the message.
 priv fn begin_turn(mut guest: Guest, message: str) needs { Model, Kernel, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Trouble, std.sys.IoError } {
     guest.outcomes.clear()

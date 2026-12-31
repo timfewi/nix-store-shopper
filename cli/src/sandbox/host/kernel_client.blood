@@ -39,11 +39,11 @@ priv fn start_kernel(session: str, check: str) -> std.sync.Mutex<std.sys.IoChild
     std.sync.Mutex.new<std.sys.IoChild>(move child)
 }
 
-/// The kernel stops its guest when its input ends.
-priv fn stop_kernel(move kernel: std.sync.Mutex<std.sys.IoChild>) needs { std.sys.Process } {
+/// The kernel stops its guest when its input ends. While the guest boots it reads no input, and nothing of the chat is in there yet.
+priv fn stop_kernel(move kernel: std.sync.Mutex<std.sys.IoChild>, move awake: std.sync.Atomic<bool>) needs { std.sys.Process } {
     let child = std.sync.Mutex.into_inner(move kernel)
     child.close_stdin()
-    let _ = child.wait_within(2 * SECOND) ?? .None
+    let _ = child.wait_within(if std.sync.Atomic.into_inner(move awake) { 2 * SECOND } else { SECOND / 10 }) ?? .None
     std.sys.IoChild.abort(move child)
 }
 
@@ -89,10 +89,12 @@ priv fn request_kernel(question: Outline, order: Order) -> Report needs { Model,
 
 priv layer GuestKernel(session: str, check: str): Kernel needs { Cleanup, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let kernel: std.sync.Mutex<std.sys.IoChild> = start_kernel(session, check)?
-    defer stop_kernel(move kernel)
+    let awake: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    defer stop_kernel(move kernel, move awake)
 
     fn ready() -> Report fails { Trouble } {
         let result = std.sync.Mutex.with<std.sys.IoChild, Result<Report, Trouble>>(kernel) { mut child => try next_report(mut child) }
+        awake.store(true, .Release)
         match move result { .Ok(report) => report, .Err(e) => fail e }
     }
     fn exchange(order: Order) -> Report fails { Trouble } {

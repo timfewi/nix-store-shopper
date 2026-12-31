@@ -1,0 +1,105 @@
+/// The models that a provider offers to this login.
+namespace nix_store_shopper
+
+priv const LISTING_LIMIT: u64 = 8388608
+priv const LISTING_SECONDS: u64 = 15
+
+/// `refused` means that the provider does not accept the login.
+priv struct Offer {
+    models: Vec<str> = []
+    trouble: str = ""
+    refused: bool = false
+}
+
+@derive(std.Json)
+priv struct Listed {
+    id: str
+    created: Option<u64> = .None
+    supported_parameters: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct Listing { data: Vec<Listed> }
+
+@derive(std.Json)
+priv struct Cached {
+    slug: str
+    visibility: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct CodexListing { models: Vec<Cached> }
+
+/// OpenAI lists everything that it serves, also what cannot hold a conversation with tools.
+priv fn conversational(provider: str, model: Listed) -> bool {
+    if model.supported_parameters is .Some(names) { return names.contains("tools") }
+    if provider != "openai" { return true }
+    for kind in ["embedding", "whisper", "tts", "dall-e", "moderation", "image", "audio", "realtime", "transcribe", "sora", "babbage", "davinci", "instruct"] {
+        if model.id.contains(kind) { return false }
+    }
+    true
+}
+
+/// The newest model comes first where the provider says when it appeared.
+priv fn listed_models(provider: str, body: str) -> Option<Vec<str>> {
+    let listing = std.json.decode<Listing>(body) ?? return .None
+    let models = listing.data.filter { model => conversational(provider, model) }
+    models.sort_by { (a: Listed, b: Listed) -> Ordering => (b.created ?? 0).cmp(a.created ?? 0) }
+    let names: Vec<str> = []
+    for model in models { names.push(model.id.clone()) }
+    .Some(names)
+}
+
+/// The names that the list can show as they are.
+priv fn harmless(models: Vec<str>, target: Target) -> Vec<str> {
+    let provider = target.provider.name
+    models.filter { name => !name.is_empty() && one_line("$provider/$name") == "$provider/$name" && !quotes_login(target, name) }
+}
+
+/// The Codex CLI keeps the list for its login next to it.
+priv fn subscribed_models(target: Target) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let listing = std.json.decode<CodexListing>(std.sys.Fs.read_text("${codex_directory()}/models_cache.json") ?? "") ?? return []
+    let names: Vec<str> = []
+    for model in listing.models { if (model.visibility ?? "list") == "list" { names.push(model.slug.clone()) } }
+    harmless(names, target)
+}
+
+priv fn request_listing(target: Target) -> Offer needs { http.Client } {
+    let query = if target.provider.wire == Wire.Messages { "?limit=1000" } else { "" }
+    let total = LISTING_SECONDS * 1000
+    let plain = http.ClientRequest.get("${target.provider.url}/models$query").with_timeout(http.ClientTimeout { connect_ms: total, headers_ms: total, idle_ms: total, total_ms: total })
+    let request = signed_request(target, move plain) ?? return Offer { trouble: "The API key holds characters that cannot be sent.", refused: true }
+    let opened = match move (try http.Client.open(request)) {
+        .Ok(response) => response
+        .Err(error) => return Offer { trouble: network_trouble(error).0 }
+    }
+    let (status, _, handle) = http.OpenedResponse.into_parts(move opened)
+    let body = read_body(mut handle, if status == 200 { LISTING_LIMIT } else { ERROR_LIMIT }) ?? ""
+    http.BodyHandle.close_quiet(move handle)
+    if status != 200 { return Offer { trouble: complaint(status, body, target), refused: status == 401 || status == 403 } }
+    let .Some(models) = listed_models(target.provider.name, body) else { return Offer { trouble: "The provider sent no list of models." } }
+    Offer { models: harmless(models, target) }
+}
+
+priv fn offered_models(target: Target) -> Offer needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, nix_store_shopper.openssl.Sys } {
+    if signs_in(target.provider) { return Offer { models: subscribed_models(target) } }
+    let own = target.provider.custom
+    let config = http.ClientReactorConfig { allow_http: own, allow_private_ips: own }
+    provide { http.DnsLookup, OwnRoots(std.sys.Env.var_non_empty("SSL_CERT_FILE") ?? "") } {
+        if target.provider.url.starts_with("http://") { return provide { http.Client.Reactor(config) } { request_listing(target) } }
+        let answer = try { provide { nix_store_shopper.openssl.Live } { provide { Https } { provide { http.Client.ReactorWithTls(config) } { request_listing(target) } } } }
+        match move answer {
+            .Ok(offer) => offer
+            .Err(_) => Offer { trouble: "The certificates of the system could not be loaded. Set SSL_CERT_FILE" }
+        }
+    }
+}
+
+test "only models that can use tools are offered and the newest comes first" {
+    let openai = "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-5.4\",\"object\":\"model\",\"created\":10},{\"id\":\"text-embedding-3\",\"created\":30},{\"id\":\"gpt-5.6\",\"created\":20}]}"
+    assert (listed_models("openai", openai) ?? []) == ["gpt-5.6", "gpt-5.4"]
+    let router = "{\"data\":[{\"id\":\"a/text\",\"supported_parameters\":[\"top_p\"]},{\"id\":\"a/tools\",\"supported_parameters\":[\"tools\"]}]}"
+    assert (listed_models("openrouter", router) ?? []) == ["a/tools"]
+    assert (listed_models("anthropic", "{\"data\":[{\"id\":\"b\",\"created_at\":\"2026-10-01T00:00:00Z\"},{\"id\":\"a\"}],\"has_more\":false}") ?? []) == ["b", "a"]
+    assert listed_models("lab", "<html>").is_none()
+}

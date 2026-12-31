@@ -27,6 +27,7 @@ priv struct Outcome {
 }
 
 priv struct Turn {
+    label: Label = Label {}
     running: bool = false
     started: u64 = 0
     requests: Vec<Request> = []
@@ -48,6 +49,8 @@ priv struct Turn {
 
 /// `ask` marks a sub-query of the guest.
 priv enum Note {
+    /// The session that the next turns belong to.
+    Label { label: Label }
     Begin
     Request { ask: bool }
     Answer { ask: bool, request: Request }
@@ -72,7 +75,8 @@ priv fn replace_last(mut requests: Vec<Request>, request: Request) {
 
 priv fn record(mut turn: Turn, note: Note, now: u64) {
     match note {
-        .Begin => if !turn.halted { turn = Turn { running: true, started: now } }
+        .Label { label } => turn.label = label.clone()
+        .Begin => if !turn.halted { turn = Turn { label: turn.label.clone(), running: true, started: now } }
         .Request { ask } => if ask { turn.asked.push(Request { failed: true }) } else { turn.requests.push(Request {}) }
         .Answer { ask, request } => if ask { replace_last(mut turn.asked, request) } else { replace_last(mut turn.requests, request) }
         .Text => if turn.first_text.is_none() { turn.first_text = .Some(now) }
@@ -123,10 +127,10 @@ priv fn total(turn: Turn) -> Total {
 
 /// Everything about the session that the numbers of a turn belong to.
 priv struct Label {
-    model: str
-    mode: str
-    plain: bool
-    tools: Vec<Tool>
+    model: str = ""
+    mode: str = ""
+    plain: bool = false
+    tools: Vec<Tool> = []
 }
 
 priv fn origin_name(origin: Origin) -> str {

@@ -19,6 +19,16 @@ instructions do not isolate processes. Explicitly enabling tools can
 make file contents, project memory or infrastructure metadata available
 to the selected provider. Inspect edits before running changed code.
 
+`/login` stores an API key as plain text in `~/.config/nix-store-shopper/keys.json` with
+access for your user only. Every program that runs as your user can read it. Use an
+environment variable from a secret manager instead if that is too much. Shopper sends
+the key only to the server that it was entered for and never puts it into a guest or a
+prompt. That server knows the key, so its own answers can repeat it.
+A guest does not start while Git tracks this file or the login of the Codex CLI, because
+it gets every tracked file.
+While a hard link gives the file another name, `/login` and `/logout` do not write it,
+because the old keys would stay there.
+
 Local inference requires trusted GGUF files. Keep them outside the checkout.
 The guest shell isolates model commands in an offline virtual machine and
 exports patches only. A hosted model can still read every tracked file of

@@ -45,6 +45,10 @@ test "a chat exports checked patches only and leaves the checkout alone" {
         std.sys.write_text(patches, "in the way")?
         let blocked = run_chat(bench, bench.program, ["offline", "--shell"], "echo other > value\n/quit\n", [])?
         assert blocked.code == 1 && blocked.err.contains("Error: The patch could not be saved.") && std.sys.Fs.read_text(patches)? == "in the way"
+        std.sys.Fs.make_dir_all("${bench.root}/.config/nix-store-shopper")?
+        std.sys.write_text("${bench.root}/.config/nix-store-shopper/providers.json", "{\"lab\":{\"url\":\"http://127.0.0.1:9/v1\"}}")?
+        let switched = run_chat(bench, bench.program, ["offline", "--shell"], "echo third > value\n/model lab/small\n/quit\n", [])?
+        assert switched.code == 1 && switched.out.contains("The chat goes on with lab/small.") && switched.err.contains("Error: The patch could not be saved.")
     }
 }
 
@@ -60,6 +64,17 @@ test "a session with the RLM kernel and a Nix session change the project" {
         let report = measured(run.err)
         for part in ["\"mode\":\"nix-rlm\"", "\"verificationPassed\":true", "\"patchExported\":true"] { assert report.contains(part) }
         assert number_in(report, "verificationMs") > 500 && number_in(report, "totalMs") > number_in(report, "verificationMs")
+    }
+}
+
+@tag("vm") @timeout(ms: 240000)
+test "a start without options works on the project in a guest" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let run = run_plainly(bench, "offline", [], "echo good > value\n/quit\n")?
+        assert run.code == 0 && run.out.contains("Ready · offline · RLM kernel · changes come as a patch") && run.out.contains("Patch · unchecked · value")
+        assert std.sys.Fs.read_text("${bench.project}/value")? == "bad\n"
     }
 }
 
@@ -166,6 +181,23 @@ test "a killed program and a closed terminal stop the guest and remove the sessi
         assert leaves_nothing("KILL")?
         assert leaves_nothing("TERM")?
         assert leaves_nothing("HUP")?
+    }
+}
+
+@tag("vm") @timeout(ms: 60000)
+test "leaving while the guest boots stops it and removes the session" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        for wait in [0i64, 60, 150, 400, 900] {
+            let chat = start_chat(bench, bench.program, ["offline", "--shell"], [])?
+            defer stop_chat(move chat)
+            pause(wait)
+            let family = children_of(chat.child.pid().to_u64())
+            chat.child.close_stdin()
+            assert chat.child.wait_within(5 * SECOND)? == .Some(.Code(0)) && all_ended(family, 5)
+            assert names_in("${bench.root}/state/nix-store-shopper").is_empty()
+        }
     }
 }
 
