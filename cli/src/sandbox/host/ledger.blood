@@ -22,7 +22,7 @@ priv enum Event {
     Turn
     Run { closing: bool }
     Check { closing: bool }
-    Ask
+    Ask { count: u64 }
     Answer
     Done
     Verdict { tree: str, passed: bool }
@@ -57,7 +57,7 @@ priv fn successor(l: Ledger, event: Event) -> Option<Ledger> ensures { r => lawf
         (.Idle, .Turn) => .Some(Ledger { steps: TURN_STEPS, asks: TURN_ASKS, ..l.clone() })
         (.Idle, .Run { closing }) if affordable(l, closing) => .Some(Ledger { phase: .Running, steps: l.steps - 1, ..l.clone() })
         (.Idle, .Check { closing }) if affordable(l, closing) => .Some(Ledger { phase: .Checking, steps: l.steps - 1, ..l.clone() })
-        (.Running, .Ask) if l.asks > 0 => .Some(Ledger { phase: .Asking, asks: l.asks - 1, ..l.clone() })
+        (.Running, .Ask { count }) if count > 0 && count <= l.asks => .Some(Ledger { phase: .Asking, asks: l.asks - count, ..l.clone() })
         (.Asking, .Answer) => .Some(Ledger { phase: .Running, ..l.clone() })
         (.Running, .Done) => .Some(Ledger { phase: .Idle, ..l.clone() })
         (.Checking, .Verdict { tree, passed }) => {
@@ -70,7 +70,8 @@ priv fn successor(l: Ledger, event: Event) -> Option<Ledger> ensures { r => lawf
 }
 
 priv fn every_event() -> Vec<Event> {
-    let events: Vec<Event> = [.Turn, .Ask, .Answer, .Done, .Lost]
+    let events: Vec<Event> = [.Turn, .Answer, .Done, .Lost]
+    for count in 0..6 { events.push(.Ask { count }) }
     for closing in [false, true] {
         events.push(.Run { closing })
         events.push(.Check { closing })
@@ -100,7 +101,7 @@ test "every transition in the bounded state space is lawful and only the listed 
         }
     }
     let idle: u64 = 75 + 2 * (60 + 30)
-    let running: u64 = 60 + 75 + 75
+    let running: u64 = 15 * (1 + 2 + 3 + 4) + 75 + 75
     let asking: u64 = 75 + 75
     let checking: u64 = 4 * 75 + 75
     assert enabled == idle + running + asking + checking
@@ -115,7 +116,7 @@ test "the model leaves the closing steps and only a user turn refills them" {
 
 test "a broken transition is caught by the law" {
     let state = Ledger { phase: .Running, steps: 1, asks: 1, accepted: "a" }
-    assert !lawful(state, .Ask, .Some(state.clone()))
+    assert !lawful(state, .Ask { count: 1 }, .Some(state.clone()))
     assert !lawful(state, .Done, .Some(Ledger { phase: .Idle, accepted: "b", ..state.clone() }))
     let checking = Ledger { phase: .Checking, ..state.clone() }
     let failed = Event.Verdict { tree: "b", passed: false }
@@ -127,7 +128,7 @@ test "the longest turn is bounded by its initial potential" {
     let state = successor(idle, .Turn) ?? idle
     let bound = potential(state)
     let events: u64 = 0
-    let greedy: Vec<Event> = [.Ask, .Answer, .Run { closing: true }, .Done]
+    let greedy: Vec<Event> = [.Ask { count: 1 }, .Answer, .Run { closing: true }, .Done]
     loop {
         let moved = false
         for event in greedy {

@@ -40,7 +40,7 @@ test "a loaded text answers cells, slices and sub-queries" {
         let asked = rlm_call(mut m, "ask", "{\"question\":\"What broke?\",\"start\":3,\"end\":14}")?
         assert asked.text.starts_with("answer 1\n[exit 0") && asked.asks == 15 && m.prompts == ["What broke?\n\nerror: disk"]
 
-        let guide = guest_prompt(.Blood, "", false, false, [])
+        let guide = guest_prompt(.Blood, "", false, false, [], "")
         let example = guide[guide.find("fn number(")?..guide.find("\nCells know")?].clone()
         let _ = shell(mut m, "printf 'GET size=1200\nPUT size=9999\nGET size=70\nGET size=1001 x\n' > sizes")?
         let _ = rlm_call(mut m, "load", "/work/sizes")?
@@ -61,7 +61,7 @@ test "a refused request leaves the text and the guest as they were" {
             assert refused.code == 1 && !refused.interrupted && refused.text.len() > 20
         }
         assert send(mut m, "load", "/tmp/pipe", 1)?.code == 124 && shell(mut m, "pgrep head")?.code == 1
-        for (code, reason) in [("fn main(", "SourceError: "), ("pub fn main(ctx: [u8]) -> u64 { ctx[99].to_u64() }", "Trap: "), ("pub fn main() -> u64 { while true {}; 0 }", "Check that every loop moves on"), ("pub fn main() -> bool { true }", "main must return u64 or [u8]"), ("pub fn main(ctx: [u8]) -> [u8] { ctx[0..6] }", "not valid UTF-8")] {
+        for (code, reason) in [("fn main(", "SourceError: "), ("pub fn main(ctx: [u8]) -> u64 { ctx[99].to_u64() }", "Trap: "), ("pub fn main() -> u64 { while true {}; 0 }", "Check that every loop moves on"), ("pub fn main() -> bool { true }", "main must return u64, [u8] or str"), ("pub fn main(ctx: [u8]) -> [u8] { ctx[0..6] }", "not valid UTF-8")] {
             let refused = rlm_call(mut m, "execute", object([("code", quote(code))]))?
             assert refused.code == 1 && refused.text.contains(reason)
         }
@@ -126,9 +126,9 @@ test "the examples of the rlm-blood skill give the results that it names" {
         let _ = shell(mut m, "printf '✓\\nERR disk\\nok\\n' > app.log")?
         assert rlm_call(mut m, "load", "/work/app.log")?.text.starts_with("Loaded 16 bytes in 3 lines.")
         let parts = guide.split("```blood\n")
-        assert parts.len() == 8
+        assert parts.len() == 9
         m.opinion = "yes"
-        let results: Vec<(u64, str)> = [(1, "ERR disk"), (2, "4"), (3, "1"), (6, "ERR disk")]
+        let results: Vec<(u64, str)> = [(1, "ERR disk"), (2, "4"), (3, "1"), (6, "line 2: ERR disk"), (7, "ERR disk")]
         for (at, result) in results {
             let cell = parts[at].split("\n```")[0].clone()
             assert rlm_call(mut m, "execute", object([("code", quote(cell))]))?.text.starts_with("$result\n[exit 0")
@@ -161,8 +161,9 @@ test "the examples of the rlm-blood skill give the results that it names" {
         }
         let _ = shell(mut m, "(echo ok; seq -f 'ERR %g' 20) > many")?
         let _ = rlm_call(mut m, "load", "many")?
-        assert rlm_call(mut m, "execute", object([("code", quote(parts[7].split("\n```")[0]))]))?.text.starts_with("15015\n[exit 0")
+        assert rlm_call(mut m, "execute", object([("code", quote(parts[8].split("\n```")[0]))]))?.text.starts_with("judged 15, serious at 3 9 15 21 27 33 39 45 51 57 64 71 78 85 92\n[exit 0")
         assert m.prompts.len() == 16
+        let _ = send(mut m, "turn", "", 60)?
         assert shell(mut m, "printf 'ERR disk' > app.log")?.code == 0
         let script = guide.split("```sh\n")[1].split("\n```")[0].clone()
         assert shell(mut m, script)?.text.starts_with("load 8\nfind 0\nend 8\nquote ERR disk\nrest \nlines 0\n[exit 0")
@@ -172,11 +173,12 @@ test "the examples of the rlm-blood skill give the results that it names" {
 }
 
 /// Run a cell with a limit of one second and answer its question after that.
-priv fn slow_answer(mut machine: Machine, cell: str, answer: Order) -> Report needs { std.sys.Clock } fails { Trouble, std.sys.IoError } {
+priv fn slow_answer(mut machine: Machine, cell: str, answer: Reply) -> Report needs { std.sys.Clock } fails { Trouble, std.sys.IoError } {
     give(mut machine, Order { op: "rlm", text: cell.clone(), seconds: 1, limit: 2000 })?
     if machine_report(mut machine)?.kind != "ask" { fail Trouble { text: "The cell asked nothing" } }
     pause(1500)
-    give(mut machine, answer)?
+    let replies: Vec<Reply> = [answer.clone()]
+    give(mut machine, Order { op: "answer", text: std.json.encode(replies) })?
     settled(mut machine)?
 }
 
@@ -207,12 +209,12 @@ test "a cell puts questions to the host within the budget and its time" {
         assert whole.text.starts_with("8\n[exit 0") && m.prompts[2] == "Size?\n\nok\nERR disk\nok\nERR nät\n"
 
         let patient = object([("type", quote("execute")), ("id", quote("patient")), ("code", quote("pub fn main(ctx: [u8]) -> [u8] { ask(b\"Slow?\", ctx) }")), ("timeout_ms", "900")])
-        assert slow_answer(mut m, patient, Order { op: "answer", text: "in the end" })?.text.starts_with("in the end\n[exit 0")
-        let failed = slow_answer(mut m, patient, Order { op: "answer", text: "ask: the model failed", code: 1 })?
+        assert slow_answer(mut m, patient, Reply { text: "in the end" })?.text.starts_with("in the end\n[exit 0")
+        let failed = slow_answer(mut m, patient, Reply { text: "ask: the model failed", code: 1 })?
         assert failed.code == 1 && !failed.interrupted && failed.text.starts_with("HostError: ask: the model failed\n[exit 1")
         assert rlm_call(mut m, "slice", "{\"start\":3,\"end\":11}")?.text.starts_with("ERR disk\n[exit 0")
         let twice = object([("type", quote("execute")), ("id", quote("twice")), ("code", quote("pub fn main(ctx: [u8]) -> u64 { let n: u64 = 0; for i in 0..2 { if (try_ask(b\"Slow?\", ctx) ?? b\"none\").starts_with(\"answer\") { n += i + 5 } }; n }"))])
-        assert slow_answer(mut m, twice, Order { op: "answer", text: "ask: the model failed", code: 1 })?.text.starts_with("6\n[exit 0")
+        assert slow_answer(mut m, twice, Reply { text: "ask: the model failed", code: 1 })?.text.starts_with("6\n[exit 0")
 
         let _ = rlm_call(mut m, "load", "many")?
         let spent = rlm_call(mut m, "execute", judge)?

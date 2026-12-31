@@ -15,13 +15,13 @@ priv const STREAM: str = "event: message_start\ndata: {\"type\":\"message_start\
 priv const STREAM_END: str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 
 /// One question and the number of requests that it took.
-priv fn asked(aloud: bool) -> (Answer, u64) needs { http.Client, http.ClientStubCtrl, std.sys.Clock, Meter, Screen } {
-    let answer = provide { RemoteModel(anthropic()) } { Model.answer(question(), [], .Prompt { text: "Hello" }, aloud) }
+priv fn asked(aloud: bool) -> (Answer, u64) needs { http.Client, http.ClientStubCtrl, std.sys.Clock, Meter, Screen, std.tasks.Tasks } {
+    let answer = provide { RemoteModel(anthropic()) } { if aloud { Model.answer(question(), [], .Prompt { text: "Hello" }) } else { Model.judge(question(), ["Hello"])[0].clone() } }
     (answer, http.ClientStubCtrl.request_count())
 }
 
 test "an answer survives any split of its stream" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, "$STREAM$STREAM_END")) } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, "$STREAM$STREAM_END")) } {
         provide { LiveMeter, PlainScreen(false, false) } {
             let (answer, requests) = asked(true)
             assert answer.text == "Grüße" && answer.stop == Stop.Done && answer.usage.input == 3 && requests == 1
@@ -36,7 +36,7 @@ test "an endless stream is cut" {
         (7u64, STREAM.len(), "The response is too large."), (65536, STREAM.len(), "The response is too large."),
         (7, STREAM.len() + STREAM_END.len(), ""), (65536, STREAM.len() + STREAM_END.len(), ""),
     ] {
-        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, "$STREAM$STREAM_END: more\n\n").with_chunk_size(chunk)) } {
+        provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, "$STREAM$STREAM_END: more\n\n").with_chunk_size(chunk)) } {
             provide { LiveMeter, PlainScreen(false, false) } {
                 let opened = http.Client.open(http.ClientRequest.post("https://api.anthropic.com/v1/messages"))?
                 let (_, _, handle) = http.OpenedResponse.into_parts(move opened)
@@ -52,7 +52,7 @@ test "an endless stream is cut" {
 test "an overloaded provider is asked again and a refused key is not" {
     let cases: Vec<(u16, u64)> = [(529, 4), (500, 4), (429, 4), (401, 1), (400, 1)]
     for (status, expected) in cases {
-        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(status, "{\"error\":{\"message\":\"told so\"}}")) } {
+        provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(status, "{\"error\":{\"message\":\"told so\"}}")) } {
             provide { LiveMeter, PlainScreen(false, false) } {
                 let (answer, requests) = asked(true)
                 assert answer.stop == Stop.Error && answer.error == "The provider answered with status $status: told so" && requests == expected
@@ -67,9 +67,9 @@ test "a complaint never repeats the login" {
     let cases: Vec<(u16, str)> = [(401, quoted.clone()), (200, "event: error\ndata: $quoted\n\n")]
     for (status, body) in cases {
         for aloud in [true, false] {
-            provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(status, body)) } {
+            provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(status, body)) } {
                 provide { LiveMeter, PlainScreen(false, false) } {
-                    let answer = provide { RemoteModel(target) } { Model.answer(question(), [], .Prompt { text: "Hello" }, aloud) }
+                    let answer = provide { RemoteModel(target) } { if aloud { Model.answer(question(), [], .Prompt { text: "Hello" }) } else { Model.judge(question(), ["Hello"])[0].clone() } }
                     assert answer.stop == Stop.Error
                     if aloud { assert answer.error.ends_with("bad key ••• of •••") } else { assert !answer.error.contains("bad") && !answer.error.is_empty() }
                 }
@@ -88,21 +88,21 @@ test "a sub-query learns why it failed but not in the words of the provider" {
         (200, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"sk-12***89\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", "the model gave no complete answer"),
     ]
     for (status, body, reason) in cases {
-        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(status, body)) } {
+        provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(status, body)) } {
             provide { LiveMeter, PlainScreen(false, false) } { assert asked(false).0.error == reason }
         }
     }
     let faults: Vec<http.RequestError> = [.Dns { host: "internal.example", detail: "gone" }, .Connect { detail: "10.0.0.1" }]
     for fault in faults {
         let config = http.ClientStubConfig.empty().with_route(http.StubRoute.err(.Post, .Exact { path: "/v1/messages" }, fault.clone()))
-        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config) } {
+        provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config) } {
             provide { LiveMeter, PlainScreen(false, false) } { assert asked(false).0.error == "the provider could not be reached" }
         }
     }
 }
 
 test "a failed sub-query counts as failed and keeps its usage" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(400, "no")) } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(400, "no")) } {
         provide { LiveMeter, PlainScreen(false, false) } {
             std.sys.Clock.Test.set_step(std.time.seconds(1))
             Meter.note(.Begin)
@@ -112,7 +112,7 @@ test "a failed sub-query counts as failed and keeps its usage" {
         }
     }
     let cut = "$STREAM${"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"busy\"}}\n\n"}"
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, cut)) } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, cut)) } {
         provide { LiveMeter, PlainScreen(false, false) } {
             Meter.note(.Begin)
             let _ = asked(false)
@@ -126,7 +126,7 @@ test "a redirect is refused, so the key stays with the chosen server" {
     let headers = http.ClientHeaders.new()
     http.ClientHeaders.set(mut headers, "location", "https://other.example/v1/messages")?
     let config = http.ClientStubConfig.empty().with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/messages" }, 307, headers, []))
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config) } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config) } {
         provide { LiveMeter, PlainScreen(false, false) } {
             let (answer, requests) = asked(true)
             assert answer.error == "The provider answered with status 307." && requests == 1
@@ -136,7 +136,7 @@ test "a redirect is refused, so the key stays with the chosen server" {
 
 test "the usage of every attempt counts" {
     let busy = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n"
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, busy)) } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, busy)) } {
         provide { LiveMeter, PlainScreen(false, false) } {
             let (answer, requests) = asked(true)
             assert requests == ATTEMPTS && answer.usage.input == 3 * ATTEMPTS
@@ -150,7 +150,7 @@ test "the usage of every attempt counts" {
 test "nothing after the end of a response changes it" {
     for size in [7u64, 65536] {
         let config = replies(200, "$STREAM${STREAM_END}data: {broken\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"late\"}}\n\n").with_chunk_size(size)
-        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config) } {
+        provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config) } {
             provide { LiveMeter, PlainScreen(false, false) } { assert asked(true).0.stop == Stop.Done }
         }
     }
@@ -167,7 +167,7 @@ test "a provider cannot ask for an endless pause" {
         http.ClientHeaders.set(mut headers, "retry-after", wait)?
         let config = http.ClientStubConfig.empty().with_route(http.StubRoute.ok(.Post, .Exact { path: "/v1/messages" }, status, headers, []))
         for aloud in [true, false] {
-            provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config.clone()) } {
+            provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config.clone()) } {
                 provide { LiveMeter, PlainScreen(false, false) } {
                     let (answer, requests) = asked(aloud)
                     let allowed: u64 = if !aloud && wait == "60.0" { ASK_SECONDS / 60 } else { expected }
@@ -179,19 +179,19 @@ test "a provider cannot ask for an endless pause" {
 }
 
 test "an empty account is reported at once" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(429, "{\"error\":{\"message\":\"no credit\",\"code\":\"insufficient_quota\"}}")) } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(429, "{\"error\":{\"message\":\"no credit\",\"code\":\"insufficient_quota\"}}")) } {
         provide { LiveMeter, PlainScreen(false, false) } { assert asked(true).1 == 1 }
     }
 }
 
 test "a stream that breaks off is repeated only before the first text" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, STREAM)) } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, STREAM)) } {
         provide { LiveMeter, PlainScreen(false, false) } {
             let (answer, requests) = asked(true)
             assert answer.stop == Stop.Error && requests == 1
         }
     }
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, "event: ping\ndata: {\"type\":\"ping\"}\n\n")) } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, "event: ping\ndata: {\"type\":\"ping\"}\n\n")) } {
         provide { LiveMeter, PlainScreen(false, false) } {
             let (answer, requests) = asked(false)
             assert answer.stop == Stop.Error && requests == 4
@@ -209,9 +209,9 @@ test "no provider is asked again after visible text" {
         for rest in ["", "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n"] {
             let config = http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Exact { path: path.clone() }, 200, "$text$rest"))
             let target = Target { provider: Provider { name: "lab", url: "https://lab.example/v1", key: "", wire }, model: "m", secret: "key" }
-            provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config) } {
+            provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config) } {
                 provide { LiveMeter, PlainScreen(false, false), RemoteModel(target) } {
-                    let answer = Model.answer(Outline { wire, ..question() }, [], .Prompt { text: "Hello" }, true)
+                    let answer = Model.answer(Outline { wire, ..question() }, [], .Prompt { text: "Hello" })
                     assert answer.stop == Stop.Error && http.ClientStubCtrl.request_count() == 1
                 }
             }
@@ -220,7 +220,7 @@ test "no provider is asked again after visible text" {
 }
 
 test "all attempts of a sub-query share one time limit" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(503, "busy")) } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(503, "busy")) } {
         provide { LiveMeter, PlainScreen(false, false) } {
             std.sys.Clock.Test.set_step(std.time.seconds(20))
             let (answer, requests) = asked(false)
@@ -243,7 +243,7 @@ priv layer LateClock: std.sys.Clock needs { std.sys.Clock } {
 }
 
 test "a sub-query is not asked again after its time limit" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(503, "busy")) } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(503, "busy")) } {
         provide { LiveMeter, PlainScreen(false, false), LateClock } {
             let (answer, requests) = asked(false)
             assert requests == 1 && answer.error == "no answer within $ASK_SECONDS seconds"
@@ -253,7 +253,7 @@ test "a sub-query is not asked again after its time limit" {
 
 test "two small requests never cost as much as a large one" {
     let busy = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":60000}}}\n\n"
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, busy)) } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, busy)) } {
         provide { LiveMeter, PlainScreen(false, false) } {
             let usage = asked(true).0.usage
             assert usage.input == 60000 * ATTEMPTS && near(usage.usd ?? 0.0, 0.006 * ATTEMPTS.to_f64())
@@ -264,19 +264,19 @@ test "two small requests never cost as much as a large one" {
 test "a request that does not fit is marked and an answer never hands out the login" {
     let cases: Vec<(u16, str, bool)> = [(413, "", true), (400, "the request exceeds the available context size", true), (400, "bad", false), (401, "too long", false)]
     for (status, body, oversize) in cases {
-        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(status, body)) } {
+        provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(status, body)) } {
             provide { LiveMeter, PlainScreen(false, false) } { assert asked(true).0.oversize == oversize }
         }
     }
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, "${STREAM.replace("Grüße", "the key")}$STREAM_END")) } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, "${STREAM.replace("Grüße", "the key")}$STREAM_END")) } {
         provide { LiveMeter, PlainScreen(false, false) } { for aloud in [true, false] { assert asked(aloud).0.text == "the •••" } }
     }
 }
 
 test "the notice of a retry hides the login as a whole" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(503, "{\"error\":{\"message\":\"bad key aNext for a\"}}")) } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(503, "{\"error\":{\"message\":\"bad key aNext for a\"}}")) } {
         provide { LiveMeter, PlainScreen(false, false), RemoteModel(Target { secret: "aNext", ..anthropic() }) } {
-            let _ = Model.answer(question(), [], .Prompt { text: "Hello" }, true)
+            let _ = Model.answer(question(), [], .Prompt { text: "Hello" })
         }
         let shown = std.sys.Stdio.Capture.stderr_text()?
         assert shown.contains("•••") && !shown.contains("aNext")
@@ -288,11 +288,11 @@ test "no error shows a login that the screen would put together" {
     for quoted in ["Invalid aNext", "Invalid aNext\\n", "Invalid \\t aNext", "Invalid aN\\u0001ext"] {
         let refusal = "{\"type\":\"error\",\"error\":{\"message\":\"$quoted\"}}"
         let config = replies(200, "event: error\ndata: $refusal\n\n").with_route(http.StubRoute.text(.Get, .Exact { path: "/v1/models" }, 401, refusal))
-        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config) } {
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config), std.tasks.PoolTasks } {
             provide { LiveMeter, PlainScreen(false, false) } {
                 let offer = request_listing(target)
                 assert offer.refused && offer.trouble == "The provider answered with status 401: Invalid •••"
-                let answer = provide { RemoteModel(target) } { Model.answer(question(), [], .Prompt { text: "Hello" }, true) }
+                let answer = provide { RemoteModel(target) } { Model.answer(question(), [], .Prompt { text: "Hello" }) }
                 assert answer.stop == Stop.Error && answer.error.ends_with("Invalid •••")
             }
         }
@@ -344,5 +344,41 @@ test "a login with a space or a character that no header takes is not sent" {
     for wire in [Wire.Messages, Wire.Completions, Wire.Responses] {
         assert signs(wire, "", "") && signs(wire, "key", "") && signs(wire, "key", "me")
         for word in ["a key", "key\n", "k\u{e9}y"] { assert !signs(wire, word, "") && !signs(wire, "key", word) }
+    }
+}
+
+test "a sub-query with a very long answer is measured as a failure with its tokens" {
+    let long = STREAM.replace("Grüße", "x".repeat(ANSWER_LIMIT + 1))
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, "$long$STREAM_END").with_chunk_size(4096)) } {
+        provide { LiveMeter, PlainScreen(false, false) } {
+            Meter.note(.Begin)
+            assert asked(false).0.error == "the answer is larger than $ANSWER_LIMIT bytes"
+            let turn = Meter.turn() ?? Turn {}
+            assert turn.asked.len() == 1 && turn.asked[0].failed && turn.asked[0].usage.input == 3 && turn.asked[0].usd.is_some()
+        }
+    }
+}
+
+test "sub-queries wait for the provider at the same time and for the local model one after the other" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = model_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let lab = Provider { name: "lab", url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1", key: "", wire: .Completions, custom: true }
+        provide { http.DnsLookup, LiveMeter, PlainScreen(false, false) } {
+            provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+                scope {
+                    let server = fork { answer_pair(listener) ?? () }
+                    let answers = provide { RemoteModel(Target { provider: lab.clone(), model: "small", secret: "secret" }) } { Model.judge(Outline { model: "small", wire: .Completions, ..question() }, ["one", "two"]) }
+                    std.tasks.Task.join_ok(move server)
+                    assert answers.len() == 2 && answers[0].text == "heard one" && answers[1].text == "heard two"
+                }
+                scope {
+                    let server = fork { answer_singly(listener, 3) ?? false }
+                    let answers = provide { RemoteModel(Target { provider: Provider { name: "local", ..lab }, model: "local", secret: "secret" }) } { Model.judge(Outline { model: "local", wire: .Completions, ..question() }, ["one", "two", "three"]) }
+                    assert std.tasks.Task.join_ok(move server)
+                    assert answers.len() == 3 && answers[0].text == "heard one" && answers[1].text == "heard two" && answers[2].text == "heard three"
+                }
+            }
+        }
     }
 }

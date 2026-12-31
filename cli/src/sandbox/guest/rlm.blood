@@ -68,9 +68,9 @@ priv fn tell_rlm(mut rlm: Rlm, line: str, deadline: u64) needs { std.sys.Clock }
 }
 
 /// The line that gives a cell the answer to its question. After a refused question the cell can go on, and the text is kept.
-priv fn host_reply(id: str, answer: Order) -> str {
+priv fn host_reply(id: str, answer: Reply) -> str {
     let result = quote(answer.text)
-    let answered = answer.op == "answer" && answer.code == 0
+    let answered = answer.code == 0
     let data: Vec<(str, str)> = if answered && result.len() <= REPLY_LIMIT { [("status", quote("ok")), ("result", result)] } else {
         let reason = if answered { "ask: the answer is larger than 64 KiB" } else { answer.text.clone() }
         [("status", quote("error")), ("error", quote(reason[0..reason.floor_char_boundary(std.num.min(reason.len(), REASON_LIMIT))]))]
@@ -108,12 +108,12 @@ priv fn converse_rlm(mut rlm: Rlm, request: str, deadline: u64) -> Report needs 
             "done" => return report
             "result" => report.text = text_at(root, ["text"])
             "host_request" => {
-                let paused = std.sys.Clock.now()
+                let waited: u64 = 0
                 let answer = if text_at(root, ["data", "type"]) == "rlm.ask" {
-                    ask_host("${text_at(root, ["data", "question"])}\n\n${text_at(root, ["data", "text"])}", mut exhausted)?
-                } else { Order { op: "refuse", text: "The host answers only ask.", code: 1 } }
-                end += std.sys.Clock.now() - paused
-                if answer.op == "refuse" { refusals += 1 }
+                    ask_host(["${text_at(root, ["data", "question"])}\n\n${text_at(root, ["data", "text"])}"], mut exhausted, mut waited)?[0].clone()
+                } else { Reply { text: "The host answers only ask.", code: 1, refused: true } }
+                end += waited
+                if answer.refused { refusals += 1 }
                 let line = if refusals <= REFUSAL_LIMIT { host_reply(text_at(root, ["id"]), answer) } else { interrupt(request) }
                 tell_rlm(mut rlm, line, end)?
             }
@@ -134,7 +134,8 @@ priv fn ask_slice(mut rlm: Rlm, request: str, deadline: u64) -> Report needs { s
     let prompt = "${text_at(doc.root(), ["question"])}\n\n${slice.text}"
     if prompt.len() > ASK_LIMIT { return failure(1, "ask: expected at most $ASK_LIMIT bytes of input") }
     let exhausted = false
-    let answer = ask_host(prompt, mut exhausted)?
+    let waited: u64 = 0
+    let answer = ask_host([prompt], mut exhausted, mut waited)?[0].clone()
     failure(answer.code, answer.text)
 }
 
@@ -252,19 +253,19 @@ test "a request reaches a busy kernel in time or fails" {
 }
 
 test "a cell gets an answer or the reason why there is none" {
-    let answer = Order { op: "answer", text: "yes \"é\"" }
+    let answer = Reply { text: "yes \"é\"" }
     assert host_reply("host-1", answer) == r##"{"type":"host_reply","id":"host-1","data":{"status":"ok","result":"yes \"é\""}}"##
     for (refused, reason) in [
-        (Order { op: "refuse", text: "none left", code: 1 }, "none left"),
-        (Order { op: "answer", text: "ask: the model failed", code: 1 }, "ask: the model failed"),
-        (Order { op: "answer", code: 1 }, ""),
-        (Order { op: "answer", text: "x".repeat(REPLY_LIMIT - 1) }, "ask: the answer is larger than 64 KiB"),
+        (Reply { text: "none left", code: 1, refused: true }, "none left"),
+        (Reply { text: "ask: the model failed", code: 1 }, "ask: the model failed"),
+        (Reply { text: "", code: 1 }, ""),
+        (Reply { text: "x".repeat(REPLY_LIMIT - 1) }, "ask: the answer is larger than 64 KiB"),
     ] {
         let doc = std.json.Doc.parse(host_reply("host-2", refused))?
         assert text_at(doc.root(), ["data", "status"]) == "error" && text_at(doc.root(), ["data", "error"]) == reason
     }
-    let doc = std.json.Doc.parse(host_reply("host-3", Order { op: "refuse", text: "é".repeat(600), code: 1 }))?
+    let doc = std.json.Doc.parse(host_reply("host-3", Reply { text: "é".repeat(600), code: 1, refused: true }))?
     assert text_at(doc.root(), ["data", "error"]) == "é".repeat(512)
-    let full = std.json.Doc.parse(host_reply("host-4", Order { op: "answer", text: "x".repeat(REPLY_LIMIT - 2) }))?
+    let full = std.json.Doc.parse(host_reply("host-4", Reply { text: "x".repeat(REPLY_LIMIT - 2) }))?
     assert text_at(full.root(), ["data", "status"]) == "ok"
 }

@@ -1,22 +1,103 @@
 #!/bin/bash
-set -eu
-question=${1:?usage: ask QUESTION < TEXT}
+set -Ceu
+unset POSIXLY_CORRECT
+umask 077
+usage='usage: ask [-n PARTS] QUESTION [FILE...] < TEXT, with up to 99 PARTS'
+parts=1 split=''
+if [[ ${1-} == -n ]]; then
+  parts=${2-} split=yes
+  shift "$(($# < 2 ? $# : 2))"
+fi
+if [[ ! $parts =~ ^[1-9][0-9]?$ || -z ${1-} ]]; then
+  echo "$usage" >&2
+  exit 2
+fi
+question=$1
+shift
 if ! { true >&4; } 2> /dev/null; then
   echo 'ask: available in the interactive shell only' >&2
   exit 1
 fi
-prompt=$(mktemp /tmp/ask.XXXXXXXXXX)
-id=${prompt##*.}
-trap 'rm -f "$prompt"' EXIT
-printf '%s\n' "$question" > "$prompt"
-if [[ ! /dev/stdin -ef /dev/null ]]; then
-  { printf '\n'; cat; } >> "$prompt"
+
+# Nothing stays behind when a signal ends this script. The names are known before a file exists, bash runs the trap of a
+# signal after the program in the foreground, and the guest agent drops an answer whose prompt is gone. A signal during the
+# cleanup either finds the signals off or starts the cleanup again.
+key=$BASHPID$SRANDOM$SRANDOM
+prompt=/tmp/.ask.$key
+answer=/run/ask/$key
+copying=''
+end() {
+  local status=${1:-$?}
+  trap '' HUP INT PIPE TERM
+  if [[ -n $copying ]]; then kill "$copying" 2> /dev/null || true; fi
+  local prompts=("$prompt") answers=()
+  for ((at = 1; at <= parts; at++)); do prompts+=("${prompt}x$at") answers+=("${answer}x$at"); done
+  rm -rf "${prompts[@]}" || true
+  rm -f "${answers[@]}" || true
+  trap - EXIT
+  exit "$status"
+}
+trap end EXIT
+trap 'end 129' HUP
+trap 'end 130' INT
+trap 'end 141' PIPE
+trap 'end 143' TERM
+
+# Copy the input to a file, but not much more than all parts can hold. In the background it can wait for more input without
+# holding a signal up.
+copy_input() {
+  exec 5>> "$1"
+  head -c "$((parts * 1048576 + 1))" <&0 >&5 &
+  copying=$!
+  exec 5>&-
+  wait "$copying"
+  copying=''
+}
+
+labels=('')
+if [[ -z $split && $# == 0 ]]; then
+  printf '%s\n' "$question" > "${prompt}x1"
+  if [[ ! /dev/stdin -ef /dev/null ]]; then
+    echo >> "${prompt}x1"
+    copy_input "${prompt}x1"
+  fi
+else
+  mkdir "$prompt"
+  if (($# == 0)); then
+    copy_input "$prompt/text"
+    set -- "$prompt/text"
+  fi
+  head=$(printf '%s\n\n' "$question" | wc -c)
+  /boot/pieces "$parts" "$prompt" "$((1048576 - head))" "$@"
+  mapfile -t labels < "$prompt/labels"
+  if ((${#labels[@]} == 0)); then
+    echo 'ask: the text is empty' >&2
+    exit 1
+  fi
+  for at in "${!labels[@]}"; do
+    { printf '%s\n\n' "$question"; cat "$prompt/$((at + 1))"; } > "${prompt}x$((at + 1))"
+  done
 fi
-printf 'ask %s\n' "$id" >&4
-until [[ -e /run/ask/$id ]]; do sleep 0.05; done
-{
-  read -r status
-  cat
-} < "/run/ask/$id"
-printf '\n'
-exit "$status"
+
+# A model gets text. Other bytes would be replaced on the way and could take more room than the parts have.
+prompts=() text=0
+for at in "${!labels[@]}"; do prompts+=("${prompt}x$((at + 1))"); done
+LC_ALL=C.UTF-8 grep -qaxv '.*' "${prompts[@]}" || text=$?
+if ((text != 1)); then
+  echo "ask: some bytes are no UTF-8 text, so nothing was asked. LC_ALL=C tr -d '\\200-\\377' takes them out." >&2
+  exit 1
+fi
+
+printf 'ask %s %s\n' "$key" "${#labels[@]}" >&4
+failed=0
+for at in "${!labels[@]}"; do
+  until [[ -e ${answer}x$((at + 1)) ]]; do sleep 0.05; done
+  if [[ -n $split ]]; then printf '== %s ==\n' "${labels[at]}"; fi
+  {
+    read -r status
+    cat
+  } < "${answer}x$((at + 1))"
+  printf '\n'
+  ((status == 0)) || failed=$status
+done
+exit "$failed"

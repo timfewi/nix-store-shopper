@@ -9,6 +9,8 @@ priv struct Place {
     session: str,
     dir: str,
     parent: str,
+    /// The copy of Shopper for the guests. A new build can take the place of the program while the chat runs.
+    program: str,
 }
 
 priv fn parent() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -34,7 +36,8 @@ priv fn guest_memory(mib: u64) -> u64 {
     if half == 2048 { 2047 } else { half }
 }
 
-/// Read one guest frame. None means the guest stopped or missed the deadline.
+/// Read one guest frame. None means the guest stopped or missed the deadline. The kernel sends the report on in its own words
+/// and with the budget, so it has to fit into a frame then too.
 priv fn hear(mut vm: std.sys.IoChild, place: Place, deadline: u64) -> Option<Report> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let frame = std.bytes.Bytes.new()
     loop {
@@ -47,7 +50,8 @@ priv fn hear(mut vm: std.sys.IoChild, place: Place, deadline: u64) -> Option<Rep
         }
         if count == 0 { return .None }
         if complete(frame) ?? return .None {
-            return .Some(std.json.decode<Report>(frame.to_str() ?? return .None) ?? return .None)
+            let report = std.json.decode<Report>(frame.to_str() ?? return .None) ?? return .None
+            return if std.json.encode(report).len() + 1024 > FRAME_LIMIT { .None } else { .Some(report) }
         }
     }
 }
@@ -68,8 +72,9 @@ priv fn advance(mut ledger: Ledger, event: Event) -> bool {
 }
 
 /// Forward an order and serve its sub-queries. None means that the guest is lost.
-/// Only a budgeted sub-query extends the deadline. A guest that asks again after a refusal
-/// breaks the protocol, so the number of frames per order is bounded.
+/// Only a budgeted sub-query extends the deadline. Of several that wait together the first ones count, and the guest
+/// gets fewer answers than it asked for. A guest that asks again after that breaks the protocol, so the number of
+/// frames per order is bounded.
 priv fn drive(mut vm: std.sys.IoChild, place: Place, mut ledger: Ledger, order: Order) -> Option<Report> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let deadline = std.sys.Clock.now() + (order.seconds + GRACE) * SECOND
     if !say(mut vm, place, order) { return .None }
@@ -77,15 +82,19 @@ priv fn drive(mut vm: std.sys.IoChild, place: Place, mut ledger: Ledger, order: 
     loop {
         let .Some(report) = hear(mut vm, place, deadline)? else { return .None }
         if report.kind == "done" { return .Some(report) }
-        if report.kind != "ask" || refused { return .None }
-        let answer = Order { op: "refuse", text: "ask: no sub-queries left in this turn", code: 1 }
-        if advance(mut ledger, .Ask) {
+        if report.kind != "ask" || refused || report.questions.is_empty() { return .None }
+        let count = std.num.min(report.questions.len(), ledger.asks)
+        let answer = Order { op: "answer", text: "[]" }
+        let granted = advance(mut ledger, .Ask { count })
+        refused = !granted || count < report.questions.len()
+        if granted {
             let paused = std.sys.Clock.now()
-            reply(Report { kind: "ask", text: report.text.clone() })?
+            reply(Report { kind: "ask", questions: report.questions.slice(0, count) })?
             answer = receive()? ?? fail std.sys.io(.UnexpectedEof, "chat")
             if !advance(mut ledger, .Answer) { return .None }
-            deadline += std.sys.Clock.now() - paused
-        } else { refused = true }
+            answer.waited = std.sys.Clock.now() - paused
+            deadline += answer.waited
+        }
         if !say(mut vm, place, answer) { return .None }
     }
 }
@@ -106,7 +115,7 @@ priv fn start_guest(place: Place) -> std.sys.IoChild needs { std.sys.Process, st
     std.sys.Fs.make_dir_all("${place.dir}/inbox")?
     let cmd = std.sys.command(runner)
     cmd.args = [
-        place.session.clone(), "${place.dir}/inbox", std.sys.Process.self_path()?,
+        place.session.clone(), "${place.dir}/inbox", place.program.clone(),
         "${std.num.min(cpu, 4)}", "${guest_memory(mib)}",
     ]
     std.sys.spawn_io(cmd, std.sys.SpawnOptions {
@@ -206,9 +215,11 @@ priv fn session_with(mut vm: std.sys.IoChild, place: Place, mut ledger: Ledger, 
     }
 }
 
-/// Attach the budget that the model can still spend.
+/// Attach the budget that the model can still spend. A report that is put together from two can be too large for a frame.
 priv fn balance(ledger: Ledger, report: Report) -> Report {
-    Report { steps: std.u64.saturating_sub(ledger.steps, CLOSING_STEPS), asks: ledger.asks, ..report.clone() }
+    let whole = Report { steps: std.u64.saturating_sub(ledger.steps, CLOSING_STEPS), asks: ledger.asks, ..report.clone() }
+    if std.json.encode(whole).len() < FRAME_LIMIT { return whole }
+    Report { text: "The guest sent more than fits into a report.", code: 125, interrupted: true, patch: "", questions: [], ..whole }
 }
 
 /// Decide whether another boot is worth it. The first guest gets one, so setup errors show at once.
@@ -226,9 +237,10 @@ priv fn kernel(session: str, check: str) -> u8 needs { std.sys.Process, std.sys.
     let ledger = Ledger { phase: .Idle, steps: 0, asks: 0, accepted: "" }
     let owned = false
     let text = try {
-        let place = Place { session: session.clone(), dir: "$session/main", parent: parent()? }
+        let place = Place { session: session.clone(), dir: "$session/main", parent: parent()?, program: "$session/shopper" }
         require_owner(session, place.parent)?
         owned = true
+        let _ = std.sys.Fs.copy_file_with(std.sys.Process.self_path()?, place.program, std.sys.CopyOptions {})?
         serve_chat(place, mut ledger, check)?
         ""
     } catch {
@@ -283,6 +295,43 @@ test "a failed check of other bytes is an interruption and no verdict" {
     assert verdict(state, "t", stopped).code == 124
     let odd = verdict(state, "other", Report { code: 0, ..stopped })
     assert odd.code == 125 && odd.interrupted
+}
+
+/// A guest that runs a script. The frames are its arguments.
+priv fn scripted_guest(script: str, frames: Vec<Report>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", script.clone(), "guest"]
+    for frame in frames { cmd.args.push(std.json.encode(frame)) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+}
+
+test "a guest that asks again after a refusal or sends too much is lost" {
+    provide { std.sys.Host } {
+        let place = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move place)
+        std.sys.Fs.make_dir_all("${place.path()}/inbox")?
+        let ask = Report { kind: "ask", questions: ["one", "two"] }
+        let scripts: Vec<(Vec<Report>, str)> = [([ask.clone(), Report { kind: "done", text: "over" }], "done"), ([ask.clone(), ask.clone()], "lost"), ([Report { kind: "ask" }], "lost"), ([Report { kind: "other" }], "lost")]
+        for (frames, kind) in scripts {
+            for (phase, asks) in [(Phase.Running, 0u64), (Phase.Checking, 16)] {
+                let vm = scripted_guest("for frame; do read -r line; printf '%s\\n' \"$$frame\"; done; read -r line", frames)?
+                defer std.sys.IoChild.abort(move vm)
+                let ledger = Ledger { phase, steps: 1, asks, accepted: "t" }
+                let report = drive(mut vm, Place { session: place.path(), dir: place.path(), parent: parent()?, program: "" }, mut ledger, Order { op: "bash", seconds: 10 })? ?? Report { kind: "lost" }
+                assert report.kind == kind && ledger.asks == asks
+            }
+        }
+        for (spare, kind) in [(26u64, "lost"), (4096, "done")] {
+            let vm = scripted_guest("read -r line; printf '{\"kind\":\"done\",\"text\":\"'; head -c ${FRAME_LIMIT - spare} /dev/zero | tr '\\0' a; echo '\"}'; read -r line", [])?
+            defer std.sys.IoChild.abort(move vm)
+            let ledger = Ledger { phase: .Running, steps: 1, asks: 0, accepted: "t" }
+            let report = drive(mut vm, Place { session: place.path(), dir: place.path(), parent: parent()?, program: "" }, mut ledger, Order { op: "bash", seconds: 10 })? ?? Report { kind: "lost" }
+            assert report.kind == kind && std.json.encode(balance(ledger, report)).len() < FRAME_LIMIT
+        }
+        let check = Report { kind: "done", code: 124, interrupted: true, text: "a".repeat(FRAME_LIMIT - 4096) }
+        let result = balance(Ledger { phase: .Running, steps: 9, asks: 16, accepted: "t" }, verdict(Report { kind: "done", tree: "t", patch: "p".repeat(8192) }, "t", check))
+        assert "${result.kind} ${result.code} ${result.interrupted} ${result.tree} ${result.asks} ${result.text}" == "done 125 true t 16 The guest sent more than fits into a report." && std.json.encode(result).len() < FRAME_LIMIT
+    }
 }
 
 test "the guest gets half of the headroom and never the size that QEMU cannot boot" {

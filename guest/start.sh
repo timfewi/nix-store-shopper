@@ -1,6 +1,5 @@
 #!/bin/sh
 export PATH=/bin
-nix-store --load-db < "$1"
 nix-daemon > /dev/null 2>&1 &
 ip link set lo up
 port=$(grep -lx frames /sys/class/virtio-ports/*/name)

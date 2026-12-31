@@ -82,7 +82,7 @@ priv fn run_turn(mut talk: Talk, mut hands: Hands, message: str) -> Closing need
     for _ in 0..talk.calls {
         if halted() { return Closing { used, trouble: INTERRUPTED } }
         deliver_pages(mut hands.seen)
-        let answer = Model.answer(talk.outline, talk.history, input, true)
+        let answer = Model.answer(talk.outline, talk.history, input)
         Meter.note(.Stop { reason: stop_name(answer.stop) })
         if answer.oversize || (answer.stop == Stop.Error && used.is_empty()) {
             if !used.is_empty() { let _ = talk.turns.pop() ?? Passed { start: before } }
@@ -142,7 +142,8 @@ test "a new model gets what was said in its own form and can forget it" {
 
 /// A provider with a limit for the whole request. It wants a tool for `go` and `much` and then fails.
 priv layer Strict: Model {
-    fn answer(_outline: Outline, history: Vec<str>, input: Input, _aloud: bool) -> Answer {
+    fn judge(_outline: Outline, _questions: Vec<str>) -> Vec<Answer> { [] }
+    fn answer(_outline: Outline, history: Vec<str>, input: Input) -> Answer {
         let size = encode_input(.Completions, input, false).len()
         for turn in history { size += turn.len() }
         let .Prompt { text } = input else {
@@ -201,7 +202,8 @@ test "only the user removes an earlier turn and then the chat goes on" {
 
 /// The user interrupts while this model answers.
 priv layer Interrupted: Model needs { Meter } {
-    fn answer(_outline: Outline, _history: Vec<str>, _input: Input, _aloud: bool) -> Answer {
+    fn judge(_outline: Outline, _questions: Vec<str>) -> Vec<Answer> { [] }
+    fn answer(_outline: Outline, _history: Vec<str>, _input: Input) -> Answer {
         Meter.note(.Halt)
         Answer { stop: .Calls, raw: "{}", calls: [Call { id: "1", name: "edit", input: "{}" }] }
     }

@@ -108,6 +108,19 @@ slices of them and can put a question about a slice to a fresh context
 with `ask`. The depth is one. A sub-query has no tools, as in the
 published experiments.
 
+`ask -n PARTS` cuts a text into parts and puts all questions at once. A search by halving
+finds the smallest size that the largest part can have. A part gets at most an eighth
+more than that, so that it can end at an empty line or at the end of a file. When one
+would still exceed 1 MiB with its question and headers, the first header counted as long
+as the longest one, nothing is asked. The same goes for bytes that are no UTF-8, because
+a model gets text. The guest agent takes all questions of one `ask` and those of others that arrive within 30
+milliseconds and sends them to the host in one frame, or in several one after the other
+when they are longer than a frame. The kernel on the host grants as many as the turn has
+left, the chat asks the provider about them at the same time, and the answers return
+together. So several `ask` in the background of one command run together as well. A local
+model answers one question after the other. A cell of the RLM
+kernel and a Nix cell wait for each answer before they ask again.
+
 ```mermaid
 flowchart LR
     Model[Model] <--> Chat[Agent loop]
@@ -127,7 +140,7 @@ namely budgets, deadlines and the accepted snapshot.
 The guest agent starts its kernel `rlm-blood` with the first request, as the
 unprivileged user of the shell, and speaks its JSON lines. The kernel holds one
 text and compiles each cell with a JIT, so a cell takes milliseconds. It returns
-a number or a part of the text and can neither run commands nor edit files. Bash
+a number or a text and can neither run commands nor edit files. Bash
 does that. The kernel gives up files, networks and other programs before it reads
 the first request, and each cell runs in a process of its own.
 
@@ -172,11 +185,12 @@ the context directory. All shares are read-only. The guest has no network
 adapter and no host environment. Its writes live in guest memory. Model
 commands run as an unprivileged guest user. The guest agent runs as root
 in the guest and the host treats its frames as untrusted text. Frames are
-limited to 16 MiB. The live shell reports its own completion. A command can
+limited to 48 MiB. The live shell reports its own completion. A command can
 fake that report, which has the same effect as starting a background job. It
 changes neither budgets nor the accepted snapshot. Patches are written to
-the state directory and never applied by the program. The kernel removes the
-session directory when the chat ends or is killed. What stays behind when both
+the state directory and never applied by the program. The session directory holds
+a copy of the program for the guests, so a new build does not disturb an open chat.
+The kernel removes the directory when the chat ends or is killed. What stays behind when both
 are killed at once is readable by its owner alone and goes with the next chat.
 That chat finds the owner by its process number, so containers with their own
 process numbers need separate state directories.
@@ -218,7 +232,7 @@ the open work `w` (0 when Idle, 2 when Asking, otherwise 1), let
 
 | Property | Argument |
 | --- | --- |
-| Every event except a new user turn lowers μ | Starting costs 3 and opens 1. `ask` costs 2 and opens 1. Every other event closes work. |
+| Every event except a new user turn lowers μ | Starting costs 3 and opens 1. `n` questions of an `ask` cost 2n and open 1. Every other event closes work. |
 | A turn has at most 3·34 + 2·16 = 134 kernel events | μ is a natural number and strictly decreases. The longest sequence has 100. |
 | The host can always close a turn | Two of the 34 steps are reserved for the final snapshot and its check. |
 | The accepted snapshot changes only through a passed check | It is the only transition that assigns it. |

@@ -27,9 +27,9 @@ priv fn guest_tools(options: Options) -> Vec<Tool> {
         tools.push(tool("nix", .Guest, NIX_SCHEMA, "Evaluate one cell in the persistent Nix REPL. A cell holds bindings, then an optional expression whose value is shown. Names stay available."))
     } else if options.mode == Mode.Blood {
         tools.push(tool("load", .Guest, LOAD_SCHEMA, "Make a file the text of the RLM kernel, up to 64 MiB. It replaces the previous text and does not enter this conversation. Returns its size."))
-        tools.push(tool("execute", .Guest, EXECUTE_SCHEMA, "Compile a Blood cell and run it over the loaded text at once. `main` takes the text and returns a number or a part of the text. `ask(b\"QUESTION\", part)` in a cell returns the answer of a fresh model and costs one sub-query. Without an answer it ends the cell, while `try_ask` fails and needs `??`."))
+        tools.push(tool("execute", .Guest, EXECUTE_SCHEMA, "Compile a Blood cell and run it over the loaded text at once. `main` takes the text and returns a number, a part of the text or a `str` that it writes itself. `ask(b\"QUESTION\", part)` in a cell returns the answer of a fresh model and costs one sub-query. Without an answer it ends the cell, while `try_ask` fails and needs `??`."))
         tools.push(tool("slice", .Guest, SLICE_SCHEMA, "Show up to 4096 bytes of the loaded text."))
-        tools.push(tool("ask", .Guest, ASK_SCHEMA, "Ask a fresh model without tools about up to 4096 bytes of the loaded text. Costs one sub-query."))
+        tools.push(tool("ask", .Guest, ASK_SCHEMA, "Ask a fresh model without tools about up to 4096 bytes of the loaded text. Costs one sub-query. For more text use `ask -n PARTS` in bash."))
     }
     tools.push(tool("rollback", .Guest, EMPTY_SCHEMA, "Discard edits and start a fresh guest at the last accepted snapshot."))
     if !options.check.is_empty() {

@@ -163,6 +163,61 @@ priv fn answer_provider(peer: std.os.Fd) needs { std.sys.Net } fails { std.sys.I
     }
 }
 
+priv fn accept_soon(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..1000 { return std.sys.Net.accept(listener) ?? {
+        pause(10)
+        continue
+    } }
+    fail std.sys.io(.TimedOut, "request")
+}
+
+/// The question of a request.
+priv fn heard_question(peer: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(peer, false)?
+    let received = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(peer, mut received, 65536)? == 0 { return "" }
+        let .Some(body) = whole_body(received.to_str() ?? continue) else { continue }
+        return asked_last(std.json.Doc.parse(body) ?? std.json.Doc.new())
+    }
+}
+
+priv fn answer_question(peer: std.os.Fd, question: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let reply = "${said("heard $question")}data: [DONE]\n\n"
+    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${reply.len()}\r\nConnection: close\r\n\r\n$reply"))?
+}
+
+/// Answer the questions `one` and `two` of a provider, but none before both have arrived, and `two` first.
+priv fn answer_pair(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let first = accept_soon(listener)?
+    defer std.sys.Net.close_quiet(move first)
+    let second = accept_soon(listener)?
+    defer std.sys.Net.close_quiet(move second)
+    let (early, late) = (heard_question(first)?, heard_question(second)?)
+    if early == "two" { answer_question(first, early)? } else { answer_question(second, late)? }
+    pause(50)
+    if early == "two" { answer_question(second, late)? } else { answer_question(first, early)? }
+}
+
+/// Answer so many questions one after the other. Returns whether none came before the answer to the last one.
+priv fn answer_singly(listener: std.os.Fd, count: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let single = true
+    for _ in 0..count {
+        let peer = accept_soon(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let question = heard_question(peer)?
+        pause(100)
+        if (try std.sys.Net.accept(listener)) is .Ok(other) {
+            std.sys.Net.close_quiet(move other)
+            single = false
+        }
+        answer_question(peer, question)?
+    }
+    single
+}
+
 /// Run a whole chat against the planned model.
 priv fn planned_chat(bench: Bench, program: str, args: Vec<str>, input: str, extra: Vec<str>, listener: std.os.Fd, plan: Plan, environment: str) -> Finished needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let chat = start_chat(bench, program, args, extra)?

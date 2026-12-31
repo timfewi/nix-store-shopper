@@ -51,6 +51,9 @@ priv fn boot_id() -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("/proc/sys
 /// the chat was killed.
 priv const SERVER_FILE: str = "server"
 
+/// The longest map of a project.
+priv const MAP_LINES: u64 = 40
+
 /// False when the record cannot be read now or the server cannot be stopped.
 priv fn stop_left_server(session: str) -> bool needs { std.sys.Process, std.sys.Fs } {
     let facts = std.sys.Fs.read_text("$session/$SERVER_FILE") catch {
@@ -206,18 +209,18 @@ priv fn recheck_keys(root: str, files: Vec<str>) needs { std.sys.Fs, std.sys.Env
 }
 
 /// Copy one tracked file. A deleted one and one below a link, which belongs to another place, are left out.
-/// The files `keys` never get into a guest, under no name.
-priv fn seed_file(root: str, file: str, copy: str, keys: KeyFiles) needs { Cleanup, std.sys.Fs, std.sys.FsSys, Posix } fails { std.sys.IoError, Trouble } {
+/// The files `keys` never get into a guest, under no name. Returns the size of a copied file.
+priv fn seed_file(root: str, file: str, copy: str, keys: KeyFiles) -> Option<u64> needs { Cleanup, std.sys.Fs, std.sys.FsSys, Posix } fails { std.sys.IoError, Trouble } {
     let source = "$root/$file"
     let stat = std.sys.Fs.lstat(source) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return
-        std.sys.IoError { kind: .NotDir, .. } => return
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { kind: .NotDir, .. } => return .None
         std.sys.IoError { kind, .. } => fail Trouble { text: "The file $file could not be read (${kind.message()})" }
     }
-    if stat.kind != std.sys.FileKind.File && stat.kind != std.sys.FileKind.Symlink { return }
+    if stat.kind != std.sys.FileKind.File && stat.kind != std.sys.FileKind.Symlink { return .None }
     refuse_tracked(keys, source, stat)?
     let parent = std.path.parent(source) ?? root
-    if std.sys.Fs.resolve(parent)? != parent { return }
+    if std.sys.Fs.resolve(parent)? != parent { return .None }
     Cleanup.enter()?
     defer Cleanup.leave()
     std.sys.Fs.make_dir_all(std.path.parent(copy) ?? "/")?
@@ -226,10 +229,61 @@ priv fn seed_file(root: str, file: str, copy: str, keys: KeyFiles) needs { Clean
     } else {
         copy_link(source, copy) ?? fail Trouble { text: "The link $file could not be copied" }
     }
+    .Some(stat.len)
 }
 
-/// Copy the tracked files as they are now, including uncommitted edits. Returns the root and the number of untracked files.
-priv fn seed_project(directory: str, session: str) -> (str, u64) needs { Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, Posix } fails { std.sys.IoError, Trouble } {
+priv fn size_text(bytes: u64) -> str { if bytes < 1024 { "$bytes B" } else if bytes < 1048576 { "${bytes / 1024} KiB" } else { "${bytes / 1048576} MiB" } }
+
+/// One line for each file, and for each folder below `depth` its number of files and their size.
+priv fn map_lines(files: Vec<(str, u64)>, depth: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < files.len() {
+        let (name, bytes) = files[at]
+        let parts = name.split("/")
+        at += 1
+        if parts.len() <= depth {
+            lines.push("$name · ${size_text(bytes)}")
+            continue
+        }
+        let folder = "${std.text.join(parts.slice(0, depth), "/")}/"
+        let count: u64 = 1
+        let sum = bytes
+        while at < files.len() && files[at].0.starts_with(folder) {
+            sum += files[at].1
+            count += 1
+            at += 1
+        }
+        lines.push("$folder · $count ${if count == 1 { "file" } else { "files" }}, ${size_text(sum)}")
+    }
+    lines
+}
+
+/// What the project holds, as deep as a short list allows. With it a model does not have to look around first.
+/// Git sorts the names, so the files of a folder stand together.
+priv fn project_map(files: Vec<(str, u64)>) -> str {
+    let lines = map_lines(files, 1)
+    for depth in 2..9 {
+        let deeper = map_lines(files, depth)
+        if deeper.len() > MAP_LINES || deeper == lines { break }
+        lines = deeper
+    }
+    let shown: Vec<str> = []
+    for line in lines.slice(0, std.num.min(lines.len(), MAP_LINES)) {
+        let text = safe_output(line)
+        for mark in ["\n", "\t", "\u{2028}", "\u{2029}"] { text = text.replace(mark, " ") }
+        shown.push(clip(text, 200))
+    }
+    if lines.len() > MAP_LINES { shown.push("and ${lines.len() - MAP_LINES} more") }
+    std.text.join(shown, "\n")
+}
+
+/// A checkout that was copied for a guest.
+@derive(Eq, Show)
+priv struct Project { root: str, untracked: u64, map: str }
+
+/// Copy the tracked files as they are now, including uncommitted edits.
+priv fn seed_project(directory: str, session: str) -> Project needs { Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, Posix } fails { std.sys.IoError, Trouble } {
     let scratch = "$session/names"
     let absent = "The guest needs a Git checkout to select project files"
     let top = git_bytes(directory, ["rev-parse", "--show-toplevel"], scratch) ?? fail Trouble { text: absent }
@@ -239,16 +293,28 @@ priv fn seed_project(directory: str, session: str) -> (str, u64) needs { Cleanup
     if git_bytes(root, ["rev-parse", "--show-object-format"], scratch)? != std.bytes.of_str("sha1\n") { fail Trouble { text: "The guest supports only Git checkouts with SHA-1 objects" } }
     let keys = key_files()?
     let files = tracked_files(root, scratch)?
-    for file in files { seed_file(root, file, "$session/seed/$file", keys)? }
+    let copied: Vec<(str, u64)> = []
+    for file in files { if seed_file(root, file, "$session/seed/$file", keys)? is .Some(size) { copied.push((file.clone(), size)) } }
     recheck_keys(root, files)?
     let untracked = count_untracked(root, scratch)?
     std.sys.Fs.remove(scratch)?
-    (root, untracked)
+    Project { root, untracked, map: project_map(copied) }
 }
 
 /// A system that has no random numbers to give.
 priv layer NoRandom: std.sys.Random {
     fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: 5 } }
+}
+
+test "the map of a project goes as deep as a short list allows" {
+    let files: Vec<(str, u64)> = [("README.md", 900), ("docs.txt", 5), ("docs/a.md", 2048), ("docs/deep/b.md", 1024), ("src/main.c", 3145728)]
+    assert project_map(files) == "README.md · 900 B\ndocs.txt · 5 B\ndocs/a.md · 2 KiB\ndocs/deep/b.md · 1 KiB\nsrc/main.c · 3 MiB"
+    for i in 0..MAP_LINES { files.push(("src/part/$i.c", 1024)) }
+    assert project_map(files).ends_with("docs/deep/ · 1 file, 1 KiB\nsrc/main.c · 3 MiB\nsrc/part/ · $MAP_LINES files, $MAP_LINES KiB")
+    let flat: Vec<(str, u64)> = []
+    for i in 0..MAP_LINES + 2 { flat.push(("$i\nx", 1)) }
+    assert project_map(flat).starts_with("0 x · 1 B\n1 x") && project_map(flat).ends_with("\nand 2 more") && project_map([]).is_empty()
+    assert project_map([("a\tb\r\u{1b}[1m\u{2028}\u{2029}\u{9b}c", 1), ("x".repeat(300), 1)]) == "a b[1m  c · 1 B\n${"x".repeat(199)}…"
 }
 
 test "a session whose owner could not be found again does not start" {

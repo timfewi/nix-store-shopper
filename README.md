@@ -227,8 +227,26 @@ or without a guest. Without it the provider's default for the model applies.
 | `/context`              | Startup budget, the skills enabled in the catalog and project memory with `--memory`                   |
 | `/out/N`                | Output of the last 32 commands, up to 8 MiB each                                                       |
 | `ask "QUESTION" < FILE` | One question about one text to a fresh model context without tools                                     |
+| `ask -n 12 "…" < FILE`  | The same question about 12 parts of a text, read at the same time                                      |
 | `nixr CELL`             | Persistent Nix REPL with the pinned nixpkgs loaded                                                     |
 | `blood run FILE.blood`  | Typed scripts for repeated or exact computation                                                        |
+
+### Reading a whole text
+
+A search finds words and not what people mean. For questions such as “Which customers
+have already decided to leave?” the agent cuts the text into parts and lets a fresh
+model read each of them at the same time:
+
+```sh
+ask -n 12 "Which customers have decided to leave? One line each: ID yes or ID no" < interviews.jsonl
+ask -n 4 "Does this page contradict the release rules?" docs/*.md
+```
+
+The parts end at the end of a line, and where possible at an empty line or at the end of
+a file. A record that must stay whole belongs on one line. The parts are about equally
+large, and none holds more than 1 MiB. Each answer names the lines that it is about. A
+part costs one of the 16 sub-queries of a turn. Questions to a local model run one after
+the other.
 
 ### Nix cells
 
@@ -266,7 +284,7 @@ Bash. It keeps one text of up to 64 MiB outside the conversation.
 | Tool      | Purpose                                                                     |
 | --------- | --------------------------------------------------------------------------- |
 | `load`    | Make a file the text of the kernel, for example `/work/app.log` or `/out/3` |
-| `execute` | Compile a cell and run it over the text. It returns a number or an excerpt  |
+| `execute` | Compile a cell and run it over the text. It returns a number or a text     |
 | `slice`   | Show up to 4096 bytes                                                       |
 | `ask`     | Put up to 4096 bytes and a question to a fresh model context                |
 
@@ -296,7 +314,7 @@ pub fn main(ctx: [u8]) -> [u8] {
 ```
 
 [jit-blood](https://github.com/timfewi/jit-blood) compiles a cell within
-milliseconds. It knows numbers, byte slices, lists of numbers and errors, but neither
+milliseconds. It knows numbers, texts, lists of numbers and errors, but neither
 files nor output, so commands and edits go through Bash. Positions are byte offsets in the
 file, also when it is no UTF-8. `load` then shows `?` for every byte outside
 ASCII. An excerpt holds at most 64 KiB. The work of a cell and its time of 50
@@ -310,7 +328,7 @@ The revision of the kernel is pinned in `flake.lock`. Use
 ### Checks and patches
 
 The model also gets `rollback` and, with `--check COMMAND`, `check`. Both
-start a fresh guest, which takes about two seconds. A check rebuilds the
+start a fresh guest, which takes about a second. A check rebuilds the
 state there from the original and the patch. Only a state that passes
 becomes a patch. A turn with new edits ends with a `git apply`
 command. Without `--check` the patch is labelled `unchecked`. The model

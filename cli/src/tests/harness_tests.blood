@@ -204,6 +204,8 @@ priv struct Machine {
     session: str
     tree: str
     prompts: Vec<str>
+    /// How often the kernel waited for answers. Questions that wait together count once.
+    rounds: u64 = 0
     /// The answer to every sub-query. Empty counts them instead.
     opinion: str = ""
 }
@@ -223,8 +225,13 @@ priv fn settled(mut machine: Machine) -> Report fails { Trouble, std.sys.IoError
     loop {
         let report = machine_report(mut machine)?
         if report.kind != "ask" { return report }
-        machine.prompts.push(report.text.clone())
-        give(mut machine, Order { op: "answer", text: if machine.opinion.is_empty() { "answer ${machine.prompts.len()}" } else { machine.opinion.clone() } })?
+        machine.rounds += 1
+        let replies: Vec<Reply> = []
+        for question in report.questions {
+            machine.prompts.push(question.clone())
+            replies.push(Reply { text: if machine.opinion.is_empty() { "answer ${machine.prompts.len()}" } else { machine.opinion.clone() } })
+        }
+        give(mut machine, Order { op: "answer", text: std.json.encode(replies) })?
     }
 }
 
@@ -249,7 +256,10 @@ priv fn start_machine(check: str) -> Machine needs { std.sys.Clock, std.sys.Env,
     for directory in ["context", "seed"] { std.sys.Fs.make_dir_all("$session/$directory")? }
     std.sys.write_text("$session/owner", "${std.sys.Process.pid()}")?
     provide { LiveCleanup } { let _ = seed_project(bench.project, session)? }
-    let cmd = std.sys.command(bench.program)
+    let program = "${bench.root}/shopper"
+    let _ = std.sys.Fs.copy_file_with(bench.program, program, std.sys.CopyOptions {})?
+    std.sys.Fs.symlink("${std.path.parent(bench.program) ?? "/"}/lib", "${bench.root}/lib")?
+    let cmd = std.sys.command(program)
     cmd.args = ["kernel", session.clone(), check.clone()]
     cmd.env = .Some(child_environment([]))
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
@@ -258,6 +268,7 @@ priv fn start_machine(check: str) -> Machine needs { std.sys.Clock, std.sys.Env,
     let turn: Option<Report> = try send(mut machine, "turn", "", 60)
     if turn.is_some() && first is .Some(report) {
         machine.tree = report.tree.clone()
+        discard(program)
         return machine
     }
     stop_machine(move machine)

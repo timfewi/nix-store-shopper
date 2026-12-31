@@ -35,10 +35,14 @@ priv fn double_reply(mut d: Double, order: Order) -> Report needs { std.sys.Fs }
     if d.stopped { fail Trouble { text: "The shell kernel stopped" } }
     let base = match order.op {
         "turn" => Report { kind: "done" }
-        "answer" => Report { kind: "done", text: "answered ${order.text}" }
+        "answer" => {
+            let lines: Vec<str> = []
+            for given in std.json.decode<Vec<Reply>>(order.text) ?? [] { lines.push("answered ${given.text} ${given.code}") }
+            Report { kind: "done", text: std.text.join(lines, "\n") }
+        }
         "check" | "verify" => double_check(mut d)
         "bash" => match order.text {
-            "ask" => Report { kind: "ask", text: "question" }
+            "ask" => Report { kind: "ask", questions: ["question", "another"] }
             "refuse" => Report { kind: "refused", text: "No shell steps left" }
             "context" => Report { kind: "done", text: std.sys.Fs.read_text("${d.session}/context/memory.json") ?? "none" }
             _ => if order.text.starts_with("nixr ") {
@@ -75,8 +79,11 @@ priv layer DoubleKernel(session: str, check: str): Kernel needs { std.sys.Fs } {
 
 /// The model of a sub-query.
 priv layer Echo(stop: Stop): Model {
-    fn answer(_outline: Outline, _history: Vec<str>, _input: Input, _aloud: bool) -> Answer {
-        if stop == Stop.Done { Answer { text: "reply" } } else { Answer { stop, error: "the provider could not be reached" } }
+    fn answer(_outline: Outline, _history: Vec<str>, _input: Input) -> Answer { Answer { stop: .Error } }
+    fn judge(_outline: Outline, questions: Vec<str>) -> Vec<Answer> {
+        let answers: Vec<Answer> = []
+        for question in questions { answers.push(if stop == Stop.Done { Answer { text: "to $question" } } else { Answer { stop, error: "the provider could not be reached" } }) }
+        answers
     }
 }
 
@@ -354,9 +361,9 @@ test "sub-queries, refusals and repeated commands reach the model as results" {
         let guest = double_guest(place.path(), "")?
         guest.memory = true
         provide { DoubleKernel(guest.session, guest.check), LiveMeter } {
-            provide { Echo(.Error) } { assert bash(mut guest, "ask")?.starts_with("answered ask: the provider could not be reached\n") }
+            provide { Echo(.Error) } { assert bash(mut guest, "ask")?.starts_with("answered ask: the provider could not be reached 1\n") }
             provide { Echo(.Done) } {
-                assert bash(mut guest, "ask")? == "answered reply\n[9 steps, 9 sub-queries left]"
+                assert bash(mut guest, "ask")? == "answered to question 0\nanswered to another 0\n[9 steps, 9 sub-queries left]"
                 assert (try bash(mut guest, "refuse")) == .Err(Trouble { text: "No shell steps left" })
                 assert (try bash(mut guest, "true\0value")) is .Err(Trouble { text }) && text.contains("NUL byte and did not run")
                 for expected in ["\n[9", "\n[9", "[Run 3 of the same command with unchanged output"] { assert bash(mut guest, "repeat")?.starts_with(expected) }
@@ -405,11 +412,11 @@ test "the seed holds current tracked files and never untracked or ignored ones" 
             for (name, setup) in [("nix-store-shopper/keys.json", "true"), ("nested/again", "true"), ("nested/again", "ln -sf ../nested/again nix-store-shopper/keys.json")] {
                 run_shell(root, setup)?
                 run_git(root, ["add", name.clone()])?
-                let refused: (str, u64) = seed_project(root, "$base/one") catch {
-                    Trouble { text } => (text, 0)
+                let refused: Project = seed_project(root, "$base/one") catch {
+                    Trouble { text } => Project { root: text, untracked: 0, map: "" }
                     std.sys.IoError { path, kind } => fail std.sys.io(kind, path)
                 }
-                assert refused.0.starts_with("Git tracks $root/$name, which holds your API keys") && !std.sys.Fs.exists("$base/one/seed/$name")?
+                assert refused.root.starts_with("Git tracks $root/$name, which holds your API keys") && !std.sys.Fs.exists("$base/one/seed/$name")?
                 run_git(root, ["rm", "-q", "--cached", name.clone()])?
                 discard("$base/one/seed")
             }
@@ -420,7 +427,7 @@ test "the seed holds current tracked files and never untracked or ignored ones" 
             assert !holds_keys(earlier, "$root/kept", std.sys.Fs.lstat("$root/kept")?)
             std.sys.Fs.remove("$root/nested/again")?
             run_shell(root, "ln -sf keys.json nix-store-shopper/keys.json")?
-            let unknown: Option<(str, u64)> = try seed_project(root, "$base/one")
+            let unknown: Option<Project> = try seed_project(root, "$base/one")
             assert unknown.is_none()
             discard("$root/nix-store-shopper")
         }
@@ -430,32 +437,33 @@ test "the seed holds current tracked files and never untracked or ignored ones" 
         provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("CODEX_HOME", "$root/codex")?) } {
             for name in ["codex/auth.json", "nested/again"] {
                 run_git(root, ["add", name.clone()])?
-                let refused: (str, u64) = seed_project(root, "$base/one") catch {
-                    Trouble { text } => (text, 0)
+                let refused: Project = seed_project(root, "$base/one") catch {
+                    Trouble { text } => Project { root: text, untracked: 0, map: "" }
                     std.sys.IoError { path, kind } => fail std.sys.io(kind, path)
                 }
                 let given: Option<()> = try refuse_keys("$root/$name")
-                assert refused.0.starts_with("Git tracks $root/$name, which holds your API keys or login") && given.is_none()
+                assert refused.root.starts_with("Git tracks $root/$name, which holds your API keys or login") && given.is_none()
                 run_git(root, ["rm", "-q", "--cached", name.clone()])?
                 discard("$base/one/seed")
             }
         }
         std.sys.Fs.remove("$root/nested/again")?
         discard("$root/codex")
-        assert seed_project("$root/nested", "$base/one")? == (root.clone(), 1)
+        let seeded = seed_project("$root/nested", "$base/one")?
+        assert seeded.root == root && seeded.untracked == 1 && seeded.map.contains("edited · 4 B\nkept · ") && seeded.map.contains("nested/tracked file · ")
         assert names_in("$base/one/seed") == ".gitignore edited kept link nested piped"
         assert std.sys.Fs.read_text("$base/one/seed/edited")? == "new\n"
         let target: Vec<u8> = Vec.filled<u8>(16, 0)
         assert std.sys.FsSys.readlink("$base/one/seed/link", mut target)?.to_u64() == 2 && target[1] == 255
-        let outside: Option<(str, u64)> = try seed_project("/", "$base/one")
+        let outside: Option<Project> = try seed_project("/", "$base/one")
         assert outside.is_none()
         std.sys.Fs.make_dir_all("$base/long")?
         run_git("$base/long", ["init", "--quiet", "--object-format=sha256"])?
-        let long: (str, u64) = seed_project("$base/long", "$base/one") catch {
-            Trouble { text } => (text, 0)
+        let long: Project = seed_project("$base/long", "$base/one") catch {
+            Trouble { text } => Project { root: text, untracked: 0, map: "" }
             _ => ?
         }
-        assert long.0.ends_with("SHA-1 objects")
+        assert long.root.ends_with("SHA-1 objects")
 
         std.sys.write_text("$base/outside/tracked file", "private\n")?
         std.sys.Fs.remove_tree("$root/nested")?
@@ -488,7 +496,7 @@ test "a file name that is not UTF-8 cannot select a different file" {
         for directory in ["$base/project", "$base/copy/seed"] { std.sys.Fs.make_dir_all(directory)? }
         run_git("$base/project", ["init", "--quiet"])?
         run_shell("$base/project", "echo tracked > \"$$(printf 'name\\377')\"")?
-        assert seed_project("$base/project", "$base/copy")?.1 == 1
+        assert seed_project("$base/project", "$base/copy")?.untracked == 1
         run_git("$base/project", ["add", "--all"])?
         std.sys.write_text("$base/project/name${std.text.from_scalar(0xfffd)}", "private\n")?
         let refused = try {

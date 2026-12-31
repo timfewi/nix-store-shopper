@@ -2,25 +2,45 @@
 namespace nix_store_shopper
 
 priv service Model {
-    /// `aloud` shows the text while it arrives. A sub-query of the guest stays silent.
-    fn answer(outline: Outline, history: Vec<str>, input: Input, aloud: bool) -> Answer;
+    /// The next answer of the chat. Its text is shown while it arrives.
+    fn answer(outline: Outline, history: Vec<str>, input: Input) -> Answer;
+    /// The answers to sub-queries of the guest, in their order. Nobody sees them, and they know nothing of each other.
+    fn judge(outline: Outline, questions: Vec<str>) -> Vec<Answer>;
 }
 
-priv layer RemoteModel(target: Target): Model needs { http.Client, std.sys.Clock, Meter, Screen } {
-    fn answer(outline: Outline, history: Vec<str>, input: Input, aloud: bool) -> Answer {
-        Meter.note(.Request { ask: !aloud })
-        let started = std.sys.Clock.now()
-        let answer = request_answer(target, outline, encode_request(outline.wire, outline, history, input), aloud)
-        let ms = milliseconds(started, std.sys.Clock.now())
-        let usd = cost(answer.usage, price(target.provider.name, target.model))
-        Meter.note(.Answer { ask: !aloud, request: Request { usage: answer.usage, usd, ms, failed: answer.stop != Stop.Done } })
-        answer
+/// An answer to a sub-query has a length that all of a turn can have. An empty one is none.
+priv fn judged(move answer: Answer) -> Answer {
+    if answer.stop != Stop.Done { return answer }
+    if answer.text.trim().is_empty() { return Answer { stop: .Error, error: "the model gave an empty answer", usage: answer.usage } }
+    if answer.text.len() > ANSWER_LIMIT { return Answer { stop: .Error, error: "the answer is larger than $ANSWER_LIMIT bytes", usage: answer.usage } }
+    answer
+}
+
+/// `aloud` shows the text while it arrives. Without it this is a sub-query.
+priv fn metered_answer(target: Target, outline: Outline, history: Vec<str>, input: Input, aloud: bool) -> Answer needs { http.Client, std.sys.Clock, Meter, Screen } {
+    Meter.note(.Request { ask: !aloud })
+    let started = std.sys.Clock.now()
+    let answer = request_answer(target, outline, encode_request(outline.wire, outline, history, input), aloud)
+    if !aloud { answer = judged(move answer) }
+    let ms = milliseconds(started, std.sys.Clock.now())
+    let usd = cost(answer.usage, price(target.provider.name, target.model))
+    Meter.note(.Answer { ask: !aloud, request: Request { usage: answer.usage, usd, ms, failed: answer.stop != Stop.Done } })
+    answer
+}
+
+/// A provider answers sub-queries at the same time. The local model has a single place and gets one after the other.
+priv layer RemoteModel(target: Target): Model needs { http.Client, std.sys.Clock, Meter, Screen, std.tasks.Tasks } {
+    fn answer(outline: Outline, history: Vec<str>, input: Input) -> Answer { metered_answer(target, outline, history, input, true) }
+    fn judge(outline: Outline, questions: Vec<str>) -> Vec<Answer> {
+        let together = if target.provider.name == "local" { questions.len() } else { 1 }
+        std.tasks.par_map_dynamic(questions, std.num.max(together, 1), { question => metered_answer(target, outline, [], .Prompt { text: question.clone() }, false) })
     }
 }
 
 /// A chat that waits for its first login.
 priv layer NoModel: Model {
-    fn answer(_outline: Outline, _history: Vec<str>, _input: Input, _aloud: bool) -> Answer { Answer { stop: .Error, error: "No model is connected." } }
+    fn answer(_outline: Outline, _history: Vec<str>, _input: Input) -> Answer { Answer { stop: .Error, error: "No model is connected." } }
+    fn judge(_outline: Outline, _questions: Vec<str>) -> Vec<Answer> { [] }
 }
 
 /// The scripted model for tests and demonstrations. It passes the message to `tool`, or reads `file`, and reports the result.
@@ -72,17 +92,33 @@ priv fn scripted(script: Script, history: Vec<str>, input: Input) -> Answer {
 }
 
 priv layer OfflineModel(script: Script): Model needs { Meter, Screen } {
-    fn answer(outline: Outline, history: Vec<str>, input: Input, aloud: bool) -> Answer {
-        Meter.note(.Request { ask: !aloud })
-        let answer = if aloud { scripted(script, history, input) } else {
-            let length: u64 = if input is .Prompt { text } { std.text.char_count(text) } else { 0 }
-            Answer { text: "Offline answer · $length characters" }
-        }
-        Meter.note(.Answer { ask: !aloud, request: Request { failed: answer.stop != Stop.Done } })
-        if aloud && !answer.text.is_empty() {
+    fn answer(_outline: Outline, history: Vec<str>, input: Input) -> Answer {
+        Meter.note(.Request { ask: false })
+        let answer = scripted(script, history, input)
+        Meter.note(.Answer { ask: false, request: Request { failed: answer.stop != Stop.Done } })
+        if !answer.text.is_empty() {
             Meter.note(.Text)
             Screen.text(answer.text)
         }
         answer
     }
+    fn judge(_outline: Outline, questions: Vec<str>) -> Vec<Answer> {
+        let answers: Vec<Answer> = []
+        for question in questions {
+            Meter.note(.Request { ask: true })
+            Meter.note(.Answer { ask: true, request: Request {} })
+            answers.push(Answer { text: "Offline answer · ${std.text.char_count(question)} characters" })
+        }
+        answers
+    }
+}
+
+test "an empty or a very long answer to a sub-query is a failure and every other one stays" {
+    for text in ["", " \n"] {
+        let answer = judged(Answer { text: text.clone() })
+        assert answer.stop == Stop.Error && answer.error == "the model gave an empty answer" && answer.text.is_empty()
+    }
+    let long = judged(Answer { text: "x".repeat(ANSWER_LIMIT + 1), usage: Usage { output: 7 } })
+    assert long.stop == Stop.Error && long.text.is_empty() && long.usage.output == 7 && judged(Answer { text: "x".repeat(ANSWER_LIMIT) }).text.len() == ANSWER_LIMIT
+    assert judged(Answer { text: "no" }).text == "no" && judged(Answer { stop: .Error, error: "late" }).error == "late"
 }

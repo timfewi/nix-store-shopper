@@ -1,9 +1,11 @@
 namespace nix_store_shopper
 
-priv const FRAME_LIMIT: u64 = 16777216
+/// All 16 sub-queries of a turn with 1 MiB of text each fit into one frame, even if JSON escapes every character of the text
+/// with a backslash.
+priv const FRAME_LIMIT: u64 = 50331648
 
 /// A request from the chat to the kernel or from the kernel to the guest.
-/// `code` is the exit status of an answered sub-query. The guest reads `text` from its
+/// The answers to sub-queries are a list of `Reply` in `text`. The guest reads `text` from its
 /// inbox share. A frame to the guest therefore always fits into an empty pipe.
 @derive(std.Json)
 priv struct Order {
@@ -11,16 +13,26 @@ priv struct Order {
     text: str = ""
     seconds: u64 = 0
     limit: u64 = 0
-    code: u64 = 0
+    /// How many nanoseconds the host waited for these answers.
+    waited: u64 = 0
 }
 
-/// A guest or kernel answer. `kind` is ready, ask, done or refused.
+/// The answer to one sub-query. `code` is the exit status of `ask`. A refused question was never put to a model.
+@derive(Eq, Show, std.Json)
+priv struct Reply {
+    text: str
+    code: u64 = 0
+    refused: bool = false
+}
+
+/// A guest or kernel answer. `kind` is ready, ask, done or refused. An `ask` holds sub-queries that wait together.
 /// `interrupted` tells a lost guest or an expired limit from a command that failed by itself.
 /// `patch` is Base64 because Git patches can hold text in any encoding.
 @derive(std.Json)
 priv struct Report {
     kind: str
     text: str = ""
+    questions: Vec<str> = []
     code: u64 = 0
     interrupted: bool = false
     tree: str = ""

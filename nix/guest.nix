@@ -41,6 +41,22 @@ let
       cc
     ];
   };
+  # Made once here, because reading the registration would delay every start.
+  database =
+    pkgs.runCommand "shopper-guest-database"
+      {
+        nativeBuildInputs = [
+          pkgs.nix
+          pkgs.sqlite
+        ];
+      }
+      ''
+        export USER=nobody NIX_REMOTE="local?root=$TMPDIR/root"
+        nix-store --load-db < ${closure}/registration
+        made=$TMPDIR/root/nix/var/nix/db
+        sqlite3 "$made/db.sqlite" 'UPDATE ValidPaths SET registrationTime = 1'
+        install -Dm644 -t "$out" "$made/db.sqlite" "$made/schema"
+      '';
   modules = pkgs.makeModulesClosure {
     kernel = pkgs.aggregateModules [ kernel.modules ];
     firmware = pkgs.emptyDirectory;
@@ -72,13 +88,14 @@ let
       sandbox = false
       substituters =
       flake-registry =
+      gc-reserved-space = 0
     '';
     "/etc/environment" = ''
       BLOOD_CC=${cc}
       BLOOD_STD_STORE=${blood}/libexec/blood/std-store
       BLOOD_TOOLCHAIN_AUTO=0
     '';
-    "/guest.conf" = "${tools} ${closure}/registration ${pkgs.path}\n";
+    "/guest.conf" = "${tools} ${database} ${pkgs.path}\n";
   };
   initrd = pkgs.makeInitrdNG {
     contents = [
@@ -107,7 +124,8 @@ let
   host = pkgs.closureInfo {
     rootPaths = [
       tools
-      closure
+      cc
+      database
       pkgs.path
       pkgs.qemu_kvm
     ];
@@ -119,7 +137,7 @@ pkgs.writeShellScriptBin "run-guest" ''
   binds=()
   while read -r path; do binds+=(--ro-bind "$path" "$path"); done < ${host}/store-paths
   scripts=()
-  for script in start.sh repl ask enter nixr nix-call rlm.nix; do scripts+=(--ro-bind "${../guest}/$script" "/boot/$script"); done
+  for script in start.sh repl ask pieces enter nixr nix-call rlm.nix; do scripts+=(--ro-bind "${../guest}/$script" "/boot/$script"); done
   shares=()
   for name in store seed context inbox boot; do
     source=/$name
@@ -141,12 +159,12 @@ pkgs.writeShellScriptBin "run-guest" ''
     --tmpfs /boot ''${scripts[@]} --ro-bind "$shopper" /boot/shopper \
     --remount-ro / -- \
     ${pkgs.qemu_kvm}/bin/qemu-system-x86_64 \
-    -machine microvm,accel=kvm,isa-serial=on,pcie=on -cpu host -smp "$cpus" -m "$memory" \
+    -machine microvm,accel=kvm,isa-serial=on,pcie=on,rtc=on -cpu host -smp "$cpus" -m "$memory" \
     -nodefaults -no-user-config -no-reboot -display none -monitor none -nic none \
     -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny \
     -chardev stdio,id=frames,signal=off \
     -device virtio-serial-pci -device virtserialport,chardev=frames,name=frames \
     -chardev file,id=console,path=/dev/stderr -serial chardev:console \
     "''${shares[@]}" \
-    -kernel /kernel -initrd /initrd -append "console=ttyS0 quiet loglevel=1 panic=-1 reboot=t"
+    -kernel /kernel -initrd /initrd -append "console=ttyS0 quiet loglevel=1 cryptomgr.notests no_timer_check panic=-1 reboot=t"
 ''

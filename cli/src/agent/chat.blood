@@ -219,7 +219,7 @@ priv fn arrange(mut talk: Talk, mut hands: Hands, setting: Setting, target: Targ
     let local = options.model == "local"
     hands.tools = session_tools(options)
     talk.calls = if guest { GUEST_CALLS } else if local { LOCAL_CALLS } else { HOST_CALLS }
-    let guide = if guest { guest_prompt(options.mode, options.check, options.plain, options.memory, all_skills()?) } else { "" }
+    let guide = if guest { guest_prompt(options.mode, options.check, options.plain, options.memory, all_skills()?, hands.guest.map) } else { "" }
     let outline = Outline {
         model: target.model.clone(), system: "", tools: [], effort: options.effort.clone(), session: setting.session.clone(),
         limit: output_limit(target), provider: target.provider.name.clone(), wire: target.provider.wire,
