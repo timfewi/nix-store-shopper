@@ -19,10 +19,10 @@
     "rlm-blood": {
       "flake": false,
       "locked": {
-        "lastModified": 1798667190,
-        "narHash": "sha256-tlwJ6/q847gU+lBRTb45RosPLJjTimoFTWcUb1Zn7HY=",
+        "lastModified": 1798672525,
+        "narHash": "sha256-fg+A4xr7+Ri1F7sh4NhU3DMSoulo9ZBWKzuR6q7jX84=",
         "ref": "refs/heads/main",
-        "rev": "3a78743549b036d0a3399df928d560bf55d6642e",
+        "rev": "1a7120f0cef7d67ca84203d6414b67f36fd1040a",
         "shallow": true,
         "submodules": true,
         "type": "git",

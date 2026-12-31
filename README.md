@@ -224,13 +224,30 @@ pub fn main(ctx: [u8]) -> u64 { ctx.count_byte('\n') }
 pub fn main(ctx: [u8]) -> [u8] { ctx[0..ctx.find_byte(0, ctx.len(), '\n')] }
 ```
 
+A cell can also ask. This one returns the first error that a fresh model finds
+serious. Each question costs one of the 16 sub-queries of a turn, and the waits do
+not count towards the time of the cell. Without a sub-query left the cell ends with
+an error. The text stays loaded.
+
+```blood
+pub fn main(ctx: [u8]) -> [u8] {
+    let at: u64 = 0
+    while at < ctx.len() {
+        let line = ctx[at..ctx.next_line(mut at)]
+        if line.starts_with("ERR") && ask(b"Is this serious? Answer yes or no in lower case.", line).starts_with("yes") { return line }
+    }
+    ctx[0..0]
+}
+```
+
 [jit-blood](https://github.com/timfewi/jit-blood) compiles a cell within
 milliseconds. It knows numbers and byte slices and neither lists, files nor
 output, so commands and edits go through Bash. Positions are byte offsets in the
 file, also when it is no UTF-8. `load` then shows `?` for every byte outside
-ASCII. An excerpt holds at most 64 KiB. The work of a cell is limited. Splitting
-64 MiB into words takes about a fifth of the limit, and an endless cell stops
-without losing the text. A new shell keeps the text and a rollback discards it.
+ASCII. An excerpt holds at most 64 KiB. The work of a cell and its time of 50
+seconds are limited. Splitting 64 MiB into words takes about a fifth of the work,
+and an endless cell stops without losing the text. A new shell keeps the text and
+a rollback discards it.
 
 The revision of the kernel is pinned in `flake.lock`. Use
 `nix flake update rlm-blood` to move to its latest version.

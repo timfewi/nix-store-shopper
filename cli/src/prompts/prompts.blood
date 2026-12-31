@@ -31,7 +31,7 @@ pub fn main(ctx: [u8]) -> u64 {
 }
 Cells know u64, u8, bool and [u8] with let, if, while, loop, for, return and functions. They have no lists, structs, output, files or `as`. A `let` can be changed without `mut`.
 On [u8] there are len(), s[a..b], s[i], starts_with("x"), ends_with("x"), find(from, to, "x"), find_byte(from, to, 'c'), count_byte('c') and trim_ascii(). A find without a match returns `to`. Compare with `==` and b"x".
-`ask` puts one slice to a fresh model without tools. Use it to judge what a search cannot. In bash `ask "QUESTION" < FILE` takes a longer text.
+`ask` puts one slice to a fresh model without tools. Use it to judge what a search cannot. To judge several places, call it in a cell, for example `if ask(b"Is this an outage? Answer yes or no in lower case.", line).starts_with("yes") { return line }`. Count the places first, because each question costs a sub-query and a cell without one left ends without a result. In bash `ask "QUESTION" < FILE` takes a longer text.
 `blood run FILE.blood` runs a full Blood program."##
 
 priv const NIX_GUIDE: str = r##"You work in an offline virtual machine through a persistent Nix REPL with nixpkgs and lib loaded. Every action is a cell, also reading files and shell commands.

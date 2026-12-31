@@ -1,5 +1,5 @@
-/// The guest side of the RLM kernel rlm-blood. It keeps one text outside the conversation, runs
-/// cells over it and sends slices to fresh models. Requests and events are JSON lines.
+/// The guest side of the RLM kernel rlm-blood. It keeps one text outside the conversation and runs
+/// cells over it. Slices and questions of a cell go to fresh models. Requests and events are JSON lines.
 namespace nix_store_shopper
 
 priv const TEXT_LIMIT: u64 = 67108864
@@ -10,6 +10,10 @@ priv const PAUSE: u64 = 1_000_000
 /// JSON can make a byte six times as long, and a frame of the kernel holds 1 MiB.
 priv const FRAME: u64 = 1048576
 priv const PIECE: u64 = 131072
+
+/// What the kernel takes as the answer to a question of a cell, and as the reason why there is none.
+priv const REPLY_LIMIT: u64 = 65536
+priv const REASON_LIMIT: u64 = 1024
 
 /// The running kernel. Its text is gone with the process.
 priv struct Rlm { child: std.sys.IoChild, pending: std.bytes.Bytes }
@@ -31,9 +35,9 @@ priv fn failure(code: u64, text: str) -> Report { Report { kind: "done", code, t
 
 priv fn lost(code: u64, text: str) -> Report { Report { interrupted: true, ..failure(code, "$text The kernel was restarted without a text. Load it again.") } }
 
-/// The work of a cell is limited, so that an endless one stops while the text is kept.
+/// The work and the time of a cell are limited, so that an endless one stops while the text is kept.
 priv fn trouble(kind: str, message: str) -> str {
-    if message != "fuel_exhausted" { return "$kind: $message" }
+    if message != "fuel_exhausted" && kind != "Timeout" { return "$kind: $message" }
     "$kind: $message. The cell never ends or does too much work. Check that every loop moves on, or cover a part of the text."
 }
 
@@ -59,13 +63,27 @@ priv fn tell_rlm(mut rlm: Rlm, line: str, deadline: u64) needs { std.sys.Clock }
     }
 }
 
+/// The line that gives a cell the answer to its question. Without an answer the cell ends and the text is kept.
+priv fn host_reply(id: str, answer: Order) -> str {
+    let result = quote(answer.text)
+    let answered = answer.op == "answer" && answer.code == 0
+    let data: Vec<(str, str)> = if answered && result.len() <= REPLY_LIMIT { [("status", quote("ok")), ("result", result)] } else {
+        let reason = if answered { "ask: the answer is larger than 64 KiB" } else { answer.text.clone() }
+        [("status", quote("error")), ("error", quote(reason[0..reason.floor_char_boundary(std.num.min(reason.len(), REASON_LIMIT))]))]
+    }
+    object([("type", quote("host_reply")), ("id", quote(id)), ("data", object(data))])
+}
+
 /// Send one request and wait until the kernel is done with it. An error without an ID has no `done`.
-priv fn converse_rlm(mut rlm: Rlm, request: str, deadline: u64) -> Report needs { std.sys.Clock } fails { std.sys.IoError } {
+/// A cell can put questions to the host in between. Like an `ask` in the shell they do not use up its time.
+priv fn converse_rlm(mut rlm: Rlm, request: str, deadline: u64) -> Report needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     if request.len() > FRAME { return failure(1, "The request is larger than 1 MiB.") }
     tell_rlm(mut rlm, request, deadline)?
     let report = Report { kind: "done" }
+    let end = deadline
+    let exhausted = false
     loop {
-        let line = match control(mut rlm.child, mut rlm.pending, deadline)? {
+        let line = match control(mut rlm.child, mut rlm.pending, end)? {
             .Line { text } => text
             .Expired => fail std.sys.io(.TimedOut, KERNEL)
             .Closed => fail std.sys.io(.BrokenPipe, KERNEL)
@@ -75,6 +93,14 @@ priv fn converse_rlm(mut rlm: Rlm, request: str, deadline: u64) -> Report needs 
         match text_at(root, ["event"]) {
             "done" => return report
             "result" => report.text = text_at(root, ["text"])
+            "host_request" => {
+                let paused = std.sys.Clock.now()
+                let answer = if text_at(root, ["data", "type"]) == "rlm.ask" {
+                    ask_host("${text_at(root, ["data", "question"])}\n\n${text_at(root, ["data", "text"])}", mut exhausted)?
+                } else { Order { op: "refuse", text: "The host answers only ask.", code: 1 } }
+                end += std.sys.Clock.now() - paused
+                tell_rlm(mut rlm, host_reply(text_at(root, ["id"]), answer), end)?
+            }
             "error" => {
                 report = failure(1, trouble(text_at(root, ["ename"]), text_at(root, ["evalue"])))
                 if text_at(root, ["id"]).is_empty() { return report }
@@ -120,7 +146,7 @@ priv fn staged_text(order: Order) -> Result<(str, str), Report> needs { std.sys.
 }
 
 /// Make a text of a known size the text of the kernel. The first piece replaces the previous one.
-priv fn load_text(mut rlm: Rlm, text: str, deadline: u64) -> Report needs { std.sys.Clock } fails { std.sys.IoError } {
+priv fn load_text(mut rlm: Rlm, text: str, deadline: u64) -> Report needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let open: u64 = if text.is_empty() || text.ends_with("\n") { 0 } else { 1 }
     let lines = std.bytes.count_byte(std.bytes.of_str(text), '\n') + open
     let start: u64 = 0
@@ -207,4 +233,22 @@ test "a request reaches a busy kernel in time or fails" {
             assert failed == kind
         }
     }
+}
+
+test "a cell gets an answer or the reason why there is none" {
+    let answer = Order { op: "answer", text: "yes \"é\"" }
+    assert host_reply("host-1", answer) == r##"{"type":"host_reply","id":"host-1","data":{"status":"ok","result":"yes \"é\""}}"##
+    for (refused, reason) in [
+        (Order { op: "refuse", text: "none left", code: 1 }, "none left"),
+        (Order { op: "answer", text: "ask: the model failed", code: 1 }, "ask: the model failed"),
+        (Order { op: "answer", code: 1 }, ""),
+        (Order { op: "answer", text: "x".repeat(REPLY_LIMIT - 1) }, "ask: the answer is larger than 64 KiB"),
+    ] {
+        let doc = std.json.Doc.parse(host_reply("host-2", refused))?
+        assert text_at(doc.root(), ["data", "status"]) == "error" && text_at(doc.root(), ["data", "error"]) == reason
+    }
+    let doc = std.json.Doc.parse(host_reply("host-3", Order { op: "refuse", text: "é".repeat(600), code: 1 }))?
+    assert text_at(doc.root(), ["data", "error"]) == "é".repeat(512)
+    let full = std.json.Doc.parse(host_reply("host-4", Order { op: "answer", text: "x".repeat(REPLY_LIMIT - 2) }))?
+    assert text_at(full.root(), ["data", "status"]) == "ok"
 }
