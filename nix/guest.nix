@@ -8,6 +8,7 @@ let
     paths = [
       (import ./offline-blood.nix { inherit pkgs blood; })
       (import ./rlm-blood.nix { inherit pkgs blood; })
+      (import ./sangulum.nix { inherit pkgs blood; })
     ]
     ++ (with pkgs; [
       bashInteractive

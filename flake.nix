@@ -9,6 +9,11 @@
       url = "git+https://github.com/timfewi/rlm.blood?shallow=1&submodules=1";
       flake = false;
     };
+    # Read from the lock file by nix/sangulum.nix.
+    sangulum-build = {
+      url = "github:timfewi/sangulum.build";
+      flake = false;
+    };
   };
 
   outputs =
@@ -53,6 +58,10 @@
                 inherit pkgs;
                 runtime = tools;
                 withGuest = true;
+              };
+              sangulum = import ./nix/sangulum.nix {
+                inherit pkgs;
+                blood = pkgs.callPackage ./nix/blood.nix { };
               };
             };
           shell = pkgs.mkShell (development.env // { inherit (development) packages; });

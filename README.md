@@ -391,7 +391,9 @@ Rebuild after editing. No home-directory skill search is performed.
 | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | `linux-engineer`, `process-debugging`, `nix-native` | Linux evidence, process diagnosis and Nix build reasoning                                                   |
 | `git-expert`                                        | Repository discovery, worktrees, history, object storage and optional Git tools                             |
-| `blood`, `sangulum-build`, `sangulum-engine`        | Blood development, affected targets and workspace forks                                                     |
+| `blood`                                             | Blood development                                                                                           |
+| `sangulum-build`                                    | What a change affects, and builds and tests of the targets in `BUILD.sangulum`                              |
+| `sangulum-engine`                                   | Copies of the workspace to try several solutions side by side                                               |
 | `ichnora-memory`                                    | Add `--memory` to enable service history for the current worktree.                                          |
 | `nixos-mcp-rust`                                    | Add `--nix` to enable `nix_inputs` for the current flake.lock.                                              |
 | `rlm`                                               | Large inputs with slices, sub-queries and snapshots. Add `--shell`, `--nix-rlm` or `--blood` for the tools. |
@@ -440,12 +442,11 @@ mcp-nixos and Fly.io's `flyctl`.
 | `nix flake check`                              | Build and smoke-test the local target                                                             |
 | `just program-test`                            | Run the built program without a guest                                                             |
 | `just shell-test`                              | Check the guest modes with real virtual machines                                                  |
-| `just sangulum CHECKOUT`                       | Build and test the Blood program with [Sangulum Build](https://github.com/timfewi/sangulum.build) |
+| `just sangulum`                                | Build and test the Blood program with [Sangulum Build](https://github.com/timfewi/sangulum.build) |
 | `just vm-test`                                 | Boot the isolated guest and check two offline sessions                                            |
 | `just vm`                                      | Open the guest on the terminal                                                                    |
 
-`just sangulum` needs a checkout of Sangulum Build after `just build` there.
-It compiles in separate workspaces that contain only the files declared in
+`just sangulum` compiles in separate workspaces that contain only the files declared in
 [BUILD.sangulum](cli/BUILD.sangulum), so add new source files to that list. It takes
 about five seconds each time. `just build` is faster because it reuses results.
 
