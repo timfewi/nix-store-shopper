@@ -54,6 +54,19 @@ priv fn use_model(model: str) -> str needs { Screen, std.sys.Env, std.sys.Fs, st
     model.clone()
 }
 
+/// How much the model thinks. An empty text leaves it to the provider.
+priv fn choose_effort(wanted: str, current: str) -> Option<str> needs { Keyboard, Screen, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
+    let name = wanted.clone()
+    if name.is_empty() {
+        let lines: Vec<Choice> = [Choice { name: "default", note: if current.is_empty() { "in use" } else { "what the provider takes" } }]
+        for effort in efforts() { lines.push(Choice { name: effort.clone(), note: if effort == current { "in use" } else { "" } }) }
+        name = Keyboard.pick("How much should the model think? · Esc goes back", lines, false)? ?? return give_up()?
+    }
+    if name == "default" { return .Some("") }
+    if !efforts().contains(name) { fail Trouble { text: "Use /effort with default, ${std.text.join(efforts(), ", ")}" } }
+    .Some(name)
+}
+
 /// The models of every connected provider. The provider in use comes first.
 priv fn choose_model(current: str) -> Option<str> needs { Keyboard, Screen, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
     let first: Vec<Choice> = []

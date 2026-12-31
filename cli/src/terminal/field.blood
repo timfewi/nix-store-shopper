@@ -19,6 +19,8 @@ priv service Keyboard {
     fn pick(title: str, choices: Vec<Choice>, free: bool) -> Option<str> fails { std.sys.IoError };
     /// A text that never appears on the screen or among the earlier messages.
     fn secret(title: str) -> Option<str> fails { std.sys.IoError };
+    /// A message that is sent before the person types one.
+    fn offer(message: str);
     /// Drop what was typed ahead for a question that nobody asks any more. True when there was something. It fails when
     /// the terminal keeps it, because a key must not become a message.
     fn forget() -> bool fails { std.sys.IoError };
@@ -162,6 +164,13 @@ priv fn paste(mut field: Field, bytes: [u8]) {
         let _ = field.input.insert(text)
         field.mark = 0
     }
+}
+
+/// Send the message of the command line as it is. Only the text that Up brings back is free of control characters.
+priv fn send_first(mut field: Field, message: str) {
+    field.past.push(safe_output(message))
+    field.sent.push(message.clone())
+    reset_field(mut field)
 }
 
 /// The choices that hold every typed word. The one with exactly this name comes first, then those that differ only in case.
@@ -499,6 +508,11 @@ priv layer FieldInput(color: bool): Keyboard needs { Desk, Screen, std.sys.Env, 
     fn pick(title: str, choices: Vec<Choice>, free: bool) -> Option<str> fails { std.sys.IoError } {
         ask_line(place, Field { menu: .Some(Menu { choices: choices.clone(), free }), ..new_field() }, title, color)?
     }
+    fn offer(message: str) {
+        let field = Field { commands: commands(), ..new_field() }
+        send_first(mut field, message)
+        std.sync.Mutex.with(place, { mut kept => kept = .Some(field) })
+    }
     fn secret(title: str) -> Option<str> fails { std.sys.IoError } { ask_line(place, Field { hidden: true, ..new_field() }, title, color)? }
     fn forget() -> bool fails { std.sys.IoError } {
         let waited = flush_terminal()?
@@ -519,9 +533,21 @@ priv fn typed_choice(line: str, choices: Vec<Choice>, free: bool) -> Option<str>
     if free && !line.is_empty() { .Some(line.clone()) } else { .None }
 }
 
+priv fn new_offer() -> std.sync.Mutex<str> { std.sync.Mutex.new<str>("") }
+
+priv fn drop_offer(move offer: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move offer) }
+
 /// Whole lines, as a script or a simple terminal sends them.
 priv layer LineInput: Keyboard needs { Screen, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
+    let first: std.sync.Mutex<str> = new_offer()
+    defer drop_offer(move first)
+
     fn read(footer: str) -> Option<str> fails { std.sys.IoError } {
+        let offered = std.sync.Mutex.with(first, { mut kept => std.mem.replace(mut kept, "") })
+        if !offered.is_empty() {
+            Screen.sent(footer, offered, terminal_width())
+            return .Some(offered)
+        }
         loop {
             Screen.prompt(footer, terminal_width())
             let .Some(line) = next_line()? else { return .None }
@@ -540,6 +566,7 @@ priv layer LineInput: Keyboard needs { Screen, std.sys.Stdio, std.sys.Tty, std.s
             Screen.say("The list has no such line. An empty line goes back.")
         }
     }
+    fn offer(message: str) { std.sync.Mutex.with(first, { mut kept => kept = message.clone() }) }
     /// A simple terminal and a script would show it.
     fn secret(_title: str) -> Option<str> fails { std.sys.IoError } {
         Screen.say("This terminal cannot hide what you type. Set the environment variable of the provider instead.")
@@ -727,6 +754,18 @@ test "Num Lock does not change the keys" {
     }
 }
 
+test "the message of the command line is sent as it is" {
+    let field = Field { commands: commands(), ..new_field() }
+    let hidden = std.text.from_scalar(127)
+    for message in ["Why does it fail?\nLook at a.nix", "/effort max", "/qui${hidden}t now"] {
+        send_first(mut field, message)
+        assert field.sent == [message.clone()] && field.input.is_empty()
+        field.sent = []
+    }
+    press(mut field, tui.KeyEvent { code: terminal.KEY_UP })
+    assert field.input.text() == "/quit now"
+}
+
 test "a slash offers the commands and a longer line is a message" {
     let field = Field { commands: commands(), ..new_field() }
     type_keys(mut field, "/lo")
@@ -739,6 +778,14 @@ test "a slash offers the commands and a longer line is a message" {
     assert field.sent == ["/model", "/work/app.log is long"]
     press_key(mut field, terminal.KEY_UP, 0)
     assert field.input.text() == "/work/app.log is long"
+}
+
+test "the start of a command never begins a new chat" {
+    for (typed, taken) in [("/n", "/network"), ("/ne", "/network"), ("/new", "/new"), ("/net", "/network")] {
+        let field = Field { commands: commands(), ..new_field() }
+        type_keys(mut field, "$typed\n")
+        assert field.sent == [taken.clone()]
+    }
 }
 
 test "a menu finds a choice by its words and takes another name only when it may" {

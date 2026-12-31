@@ -2,8 +2,8 @@ namespace nix_store_shopper
 
 priv const USAGE: str = """
 shopper  |  Linux coding agent
-  shopper [OPTIONS] [FILE ...]      start a chat with the model of the last time
-  shopper chat MODEL [OPTIONS] [FILE ...]
+  shopper [OPTIONS] ["MESSAGE"] [FILE ...]      start a chat with the model of the last time
+  shopper chat MODEL [OPTIONS] ["MESSAGE"] [FILE ...]
      MODEL: PROVIDER/MODEL, for example anthropic/claude-haiku-5-5, or local | offline
      where the model works: --blood | --shell | --nix-rlm [--check COMMAND] [--host]
      on the host: [--plain] [--edit] [--fly] [--nix] [FILE ...]
@@ -12,7 +12,11 @@ shopper  |  Linux coding agent
   shopper inspect UNIT.service      a service and its store paths
   shopper demo UNIT.service [--memory] | ask UNIT.service MODEL [--memory]
   shopper panes [offline|local]     two chats side by side
+  shopper --version
 """
+
+/// The version of the package, which cli/package.blood names as well.
+priv const VERSION: str = "0.2.8"
 
 priv fn safe_output(text: str) -> str {
     let output = ""
@@ -71,7 +75,7 @@ priv fn agent(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { std.sys.IoError } {
     let bare: Vec<str> = [""]
     for arg in args { bare.push(arg.clone()) }
-    if args.is_empty() || (args[0].starts_with("--") && args[0] != "--help") { return chat(bare, "")? }
+    if args.is_empty() || (args[0].starts_with("--") && args[0] != "--help" && args[0] != "--version") { return chat(bare, "")? }
     if args[0] == "panes" { return panes(args)? }
     if args.len() == 1 && args[0] == "guest" { return guest()? }
     if args.len() == 3 && args[0] == "kernel" { return kernel(args[1], args[2]) }
@@ -85,13 +89,17 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.F
         std.sys.Stdio.write_out("$USAGE\nIn a chat:\n${command_help()}\n")?
         return 0
     }
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out("shopper $VERSION\n")?
+        return 0
+    }
     let topics: Vec<str> = ["budget", "system", "cluster", "network", "inference"]
     if args.len() == 1 && topics.contains(args[0]) {
         std.sys.Stdio.write_out("${safe_output(local_action("/${args[0]}", ""))}\n")?
         return 0
     }
     // A command comes before a file with the same name, also the ones that this program calls itself with.
-    if args[0] != "chat" && (try project_file(args[0])) is .Ok(_) { return chat(bare, "")? }
+    if args[0] != "chat" && (sentence(args[0]) || (try project_file(args[0])) is .Ok(_)) { return chat(bare, "")? }
     std.sys.Stdio.eprintln(USAGE)
     2
 }

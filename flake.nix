@@ -73,6 +73,10 @@
             grep -q 'chat MODEL' agent-help
             ${agent}/bin/nix-store-shopper chat offline <<< 'hello' > reply
             grep -q 'Offline turn 1' reply
+            ${agent}/bin/shopper chat offline 'one message' < /dev/null > reply
+            test "$(grep -c 'Offline turn' reply)" = 1
+            grep -q 'Offline turn 1 .* one message' reply
+            test "$(${agent}/bin/shopper --version)" = 'shopper ${agent.version}'
             touch "$out"
           '';
         }

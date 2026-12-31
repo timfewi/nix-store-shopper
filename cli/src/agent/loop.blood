@@ -67,6 +67,13 @@ priv fn shorten(mut talk: Talk, mut hands: Hands, length: u64) {
     hands.seen.clear()
 }
 
+/// Start again. The guest and its files stay as they are.
+priv fn forget_all(mut talk: Talk, mut hands: Hands) {
+    talk.turns.clear()
+    talk.spent.context = 0
+    shorten(mut talk, mut hands, 0)
+}
+
 /// Take the last turn out of the conversation when the user asks for it.
 priv fn forget_turn(mut talk: Talk, mut hands: Hands) -> str {
     let turn = talk.turns.pop() ?? return "There is no turn to forget."
