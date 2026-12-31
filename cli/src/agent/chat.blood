@@ -261,7 +261,8 @@ priv fn chat_model(given: Options, unit: str) -> () needs { Keyboard, Meter, Scr
     provide { NoKernel } { hold_chat(mut talk, mut hands, setting)? }
 }
 
-/// Without a chosen mode a guest that cannot start is an obstacle that the chat goes around. An empty text means that the chat took place.
+/// Without a chosen mode a guest that cannot start is an obstacle that the chat goes around, before it copies the project.
+/// A chosen one fails before the chat shows anything. An empty text means that the chat took place.
 priv fn guest_chat(mut talk: Talk, mut hands: Hands, setting: Setting) -> str needs { Keyboard, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
     let state = state_directory()
     let session = try { open_session(clean_state()?)? } catch {
@@ -270,8 +271,9 @@ priv fn guest_chat(mut talk: Talk, mut hands: Hands, setting: Setting) -> str ne
     defer discard(session)
     hands.guest = Guest { state, session: session.clone(), check: hands.options.check.clone(), plain: hands.options.plain, memory: hands.options.memory }
     try {
-        let _ = guest_runner()?
+        if hands.options.usual { let _ = guest_runner()? }
         prepare_session(mut hands.guest, std.sys.cwd()?, setting.budget)?
+        let _ = guest_runner()?
     } catch {
         Trouble { text } => if hands.options.usual { return text } else { fail Trouble { text } }
         std.sys.IoError { path, kind } => if hands.options.usual { return "$path (${kind.message()})" } else { fail std.sys.io(kind, path) }
