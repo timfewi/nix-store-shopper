@@ -13,7 +13,12 @@ priv struct Ending {
 /// The task that waits for signals keeps the status line moving, so this service is shared between tasks.
 priv shareable service Screen {
     fn ready(line: str);
+    /// The line of a script or a simple terminal. The input field draws its own.
     fn prompt(footer: str, width: u64);
+    /// Leave room for the input field.
+    fn gap();
+    /// A message from the input field.
+    fn sent(footer: str, message: str, width: u64);
     fn begin(width: u64);
     fn text(delta: str);
     fn notice(line: str);
@@ -77,6 +82,8 @@ priv layer PlainScreen(live: bool, guest: bool): Screen needs { std.sys.Stdio } 
 
     fn ready(line: str) { put("${safe_output(line)}\n") }
     fn prompt(_footer: str, _width: u64) {}
+    fn gap() {}
+    fn sent(_footer: str, _message: str, _width: u64) {}
     fn begin(_width: u64) { std.sync.Mutex.with(page, { mut p =>
         p.streamed = false
         p.open = false
@@ -124,6 +131,23 @@ priv fn draw_note(c: Canvas, note: str) -> str {
     out
 }
 
+priv fn draw_footer(c: Canvas, footer: str) -> str { "${paint(c.color, DIM, clip(plain_line(footer), std.u64.saturating_sub(c.width, 1)))}\n" }
+
+/// A message stays where the input field was, with the same colours.
+priv fn draw_sent(c: Canvas, footer: str, message: str) -> str {
+    let out = draw_footer(c, footer)
+    let lines = wrap(safe_output(message), 0, std.u64.saturating_sub(c.width, 3)).lines
+    let shown = if lines.len() > CHANGE_PREVIEW + 1 { CHANGE_PREVIEW } else { lines.len() }
+    for i in 0..shown {
+        let lead = if i == 0 { "› " } else { "  " }
+        out.push(if c.color { "${sgr(BAND)}${escape()}[K${paint_lead(lead)}${lines[i]}${sgr("0")}\n" } else { "$lead${lines[i]}\n" })
+    }
+    if lines.len() > shown { out.push("${paint(c.color, DIM, "  … +${lines.len() - shown} lines")}\n") }
+    out
+}
+
+priv fn paint_lead(lead: str) -> str { "${sgr("1")}$lead${sgr("22")}" }
+
 /// Text after an input line, whose background ends first.
 priv fn below_prompt(c: Canvas, text: str) -> str { "${if c.color { "${sgr("0")}${escape()}[K" } else { "" }}\n${safe_output(text)}\n" }
 
@@ -143,9 +167,16 @@ priv layer CellScreen(color: bool, held: bool): Screen needs { std.sys.Stdio, st
         std.sync.Mutex.with(canvas) { mut c =>
             c.width = width
             let out = open_block(mut c, .Quiet)
-            out.push("${paint(c.color, DIM, clip(plain_line(footer), std.u64.saturating_sub(width, 1)))}\n")
+            out.push(draw_footer(c, footer))
             out.push(if c.color { "${sgr(BAND)}${escape()}[K${sgr("1;$BAND")}› ${sgr("22")}" } else { "› " })
             put(out)
+        }
+    }
+    fn gap() { std.sync.Mutex.with(canvas, { mut c => put(open_block(mut c, .Quiet)) }) }
+    fn sent(footer: str, message: str, width: u64) {
+        std.sync.Mutex.with(canvas) { mut c =>
+            c.width = width
+            put(draw_sent(c, footer, message))
         }
     }
     fn begin(width: u64) {

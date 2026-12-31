@@ -182,6 +182,8 @@ test "no tool and no request starts after an interrupt" {
 priv layer LateInterrupt: Screen needs { Meter } {
     fn ready(_line: str) {}
     fn prompt(_footer: str, _width: u64) {}
+    fn gap() {}
+    fn sent(_footer: str, _message: str, _width: u64) {}
     fn begin(_width: u64) {}
     fn text(_delta: str) {}
     fn notice(_line: str) {}
