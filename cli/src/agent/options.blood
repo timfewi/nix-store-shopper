@@ -22,14 +22,28 @@ priv struct Options {
     usual: bool = false
     skills: Vec<str> = []
     files: Vec<str> = []
+    /// The first message of the chat.
+    message: str = ""
+}
+
+priv fn efforts() -> Vec<str> { ["low", "medium", "high", "xhigh", "max"] }
+
+/// A sentence between the options is a message, unless a file has that name. When the search for the file fails it counts as
+/// one, so reading it ends with the reason. Only a text that Linux refuses as too long for a name is a message then.
+priv fn sentence(arg: str) -> bool needs { std.sys.Fs } {
+    if arg.split_whitespace().len() < 2 { return false }
+    match try std.sys.Fs.exists(arg) {
+        .Ok(found) => !found
+        .Err(e) => e.kind == std.sys.IoKind.Other { code: 36 }
+    }
 }
 
 priv fn refuse(text: str) -> str fails { Trouble } { fail Trouble { text: text.clone() } }
 
-priv fn parse_options(args: Vec<str>) -> Options fails { Trouble } {
+priv fn parse_options(args: Vec<str>) -> Options needs { std.sys.Fs } fails { Trouble } {
     if args.is_empty() { refuse("Name a model. Run shopper providers for the known providers")? }
-    // An option in the place of the model must keep its meaning, so the chat has no model yet.
-    let named = !args[0].starts_with("--")
+    // An option or a message in the place of the model must keep its meaning, so the chat has no model yet.
+    let named = !args[0].starts_with("--") && !sentence(args[0])
     let o = Options { model: if named { args[0].clone() } else { "" } }
     let modes: u64 = 0
     let at: u64 = if named { 1 } else { 0 }
@@ -53,8 +67,7 @@ priv fn parse_options(args: Vec<str>) -> Options fails { Trouble } {
                 at += 1
             }
             "--effort" => {
-                let efforts: Vec<str> = ["low", "medium", "high", "xhigh", "max"]
-                if !efforts.contains(next) { refuse("Use --effort with low, medium, high, xhigh, max")? }
+                if !efforts().contains(next) { refuse("Use --effort with ${std.text.join(efforts(), ", ")}")? }
                 o.effort = next
                 at += 1
             }
@@ -65,7 +78,10 @@ priv fn parse_options(args: Vec<str>) -> Options fails { Trouble } {
             _ => {
                 if arg.starts_with("--skill=") {
                     o.skills.push(std.text.strip_prefix(arg, "--skill=") ?? "")
-                } else if arg.starts_with("--") { refuse("Unknown chat option $arg")? } else { o.files.push(arg) }
+                } else if arg.starts_with("--") { refuse("Unknown chat option $arg")? } else if sentence(arg) {
+                    if !o.message.is_empty() { refuse("Start a chat with one message in quotes")? }
+                    o.message = arg
+                } else { o.files.push(arg) }
             }
         }
     }
@@ -85,15 +101,21 @@ priv fn parse_options(args: Vec<str>) -> Options fails { Trouble } {
 }
 
 test "options select one mode and keep host access out of the guest" {
-    let o = parse_options(["claude-haiku-5-5", "--shell", "--check", "just check", "--effort", "low", "--skill", "blood", "--skill=rlm", "--memory", "a.nix"])?
-    assert o == Options { model: "claude-haiku-5-5", mode: .Shell, check: "just check", effort: "low", skills: ["blood", "rlm"], memory: true, files: ["a.nix"] }
-    let refused: Vec<Vec<str>> = [
-        [], ["m", "--shell", "--blood"], ["m", "--shell", "--shell"], ["m", "--shell", "--edit", "a"], ["m", "--shell", "--fly"], ["m", "--blood", "--edit", "a"], ["m", "--blood", "--fly"], ["m", "--nix-rlm", "--edit", "a"], ["m", "--nix-rlm", "--fly"], ["m", "--check", "x"],
-        ["m", "--shell", "--check"], ["m", "--shell", "--check", "--plain"], ["m", "--shell", "--host", "--plain"], ["m", "--host"], ["m", "--blood", "--plain"], ["m", "--effort", "huge"], ["m", "--effort"], ["m", "--yolo"], ["--yolo"], ["--shell", "--blood"],
-    ]
-    assert parse_options([""])? == Options { mode: .Blood, usual: true }
-    assert parse_options(["", "--check", "make", "--memory"])? == Options { mode: .Blood, check: "make", memory: true }
-    for mode in ["--blood", "--shell", "--nix-rlm", "--plain"] { assert parse_options([mode.clone(), "--memory"])? == parse_options(["", mode.clone(), "--memory"])? }
-    assert parse_options(["", "--shell"])? == Options { mode: .Shell } && parse_options(["", "a.nix"])? == Options { files: ["a.nix"] }
-    for args in refused { assert (try parse_options(args)) is .Err(_) }
+    provide { std.sys.Host } {
+        let o = parse_options(["claude-haiku-5-5", "--shell", "--check", "just check", "--effort", "low", "--skill", "blood", "--skill=rlm", "--memory", "a.nix"])?
+        assert o == Options { model: "claude-haiku-5-5", mode: .Shell, check: "just check", effort: "low", skills: ["blood", "rlm"], memory: true, files: ["a.nix"] }
+        let refused: Vec<Vec<str>> = [
+            [], ["m", "--shell", "--blood"], ["m", "--shell", "--shell"], ["m", "--shell", "--edit", "a"], ["m", "--shell", "--fly"], ["m", "--blood", "--edit", "a"], ["m", "--blood", "--fly"], ["m", "--nix-rlm", "--edit", "a"], ["m", "--nix-rlm", "--fly"], ["m", "--check", "x"],
+            ["m", "--shell", "--check"], ["m", "--shell", "--check", "--plain"], ["m", "--shell", "--host", "--plain"], ["m", "--host"], ["m", "--blood", "--plain"], ["m", "--effort", "huge"], ["m", "--effort"], ["m", "--yolo"], ["m", "one message", "and another"], ["--yolo"], ["--shell", "--blood"],
+        ]
+        assert parse_options([""])? == Options { mode: .Blood, usual: true }
+        assert parse_options(["", "--check", "make", "--memory"])? == Options { mode: .Blood, check: "make", memory: true }
+        for first in ["--blood", "--shell", "--nix-rlm", "--plain", "Why does it fail?"] { assert parse_options([first.clone(), "--memory"])? == parse_options(["", first.clone(), "--memory"])? }
+        assert parse_options(["", "--shell"])? == Options { mode: .Shell } && parse_options(["", "a.nix"])? == Options { files: ["a.nix"] }
+        for args in refused { assert (try parse_options(args)) is .Err(_) }
+        assert parse_options(["", "Why does it fail?"])? == Options { mode: .Blood, usual: true, message: "Why does it fail?" }
+        assert parse_options(["m", "a.nix", "--check", "just test", "--shell", "fix\nit"])? == Options { model: "m", mode: .Shell, check: "just test", files: ["a.nix"], message: "fix\nit" }
+        let long = "why ".repeat(2000)
+        assert parse_options(["m", long.clone()])?.message == long
+    }
 }

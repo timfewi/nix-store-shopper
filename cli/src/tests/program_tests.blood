@@ -293,6 +293,31 @@ test "a start without a model on the command line takes the last one" {
 }
 
 @tag("program") @timeout(ms: 60000)
+test "the first message can stand on the command line and a chat can start again" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let run = run_plainly(bench, "offline", ["--plain", "first message"], "second\n/new\nthird\n/effort high\nfourth\n/effort huge\nfifth\n")?
+        for (turn, message) in [(1u64, "first message"), (2, "second"), (1, "third"), (2, "fourth")] { assert run.out.contains("Offline turn $turn · baseline · $message") }
+        assert run.code == 1 && run.out.contains("The effort is high now.") && run.err.contains("Use /effort with default, low") && !run.out.contains("fifth")
+        let command = run_plainly(bench, "offline", ["--plain", "/effort max"], "")?
+        assert command.code == 0 && command.out.contains("The effort is max now.") && !command.out.contains("Offline turn")
+        std.sys.write_text("${bench.project}/two words", "text\n")?
+        assert run_plainly(bench, "offline", ["two words"], "hello\n")?.out.contains("[read] Offline turn 1")
+        let several = run_plainly(bench, "offline", ["one message", "another message"], "")?
+        assert several.code == 1 && several.err.contains("one message in quotes") && several.out.is_empty()
+        let _ = tmux(bench, ["new-session", "-d", "-x", "80", "-y", "40", "-c", bench.project.clone(), "${shell_quote(bench.program)} chat offline 'fix it now'"])?
+        defer { let _ = tmux(bench, ["kill-server"]) ?? "" }
+        let shown = screen_with(bench, "0 out\n\noffline · /help\n›")?
+        assert shown.contains("offline · /help\n› fix it now\n\n• Offline turn 1 · Linux context · fix it now")
+        let _ = tmux(bench, ["send-keys", "Up"])?
+        let _ = screen_with(bench, "0 out\n\noffline · /help\n› fix it now")?
+        let _ = tmux(bench, ["send-keys", "C-c", "/effort", "Enter", "me", "Enter"])?
+        let _ = screen_with(bench, "The effort is medium now.\n\noffline · medium · /help\n›")?
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
 test "a script ends when it does not get the model that it asks for" {
     provide { std.sys.Host } {
         let bench = open_bench()?
@@ -504,6 +529,12 @@ priv fn sign_in_story(bench: Bench, directory: str) needs { std.sys.Process, std
     let _ = screen_with(bench, "• large heard 3")?
     send_keys(bench, ["/work/a and /b", "Enter"])?
     let _ = screen_with(bench, "• large heard 4")?
+    send_keys(bench, ["/effort huge", "Enter", "/effort high", "Enter", "more", "Enter"])?
+    let _ = screen_with(bench, "• large at high heard 5")?
+    send_keys(bench, ["/model lab/small", "Enter", "more", "Enter"])?
+    let _ = screen_with(bench, "• small at high heard 6")?
+    send_keys(bench, ["/effort default", "Enter", "/model lab/large", "Enter", "more", "Enter"])?
+    let _ = screen_with(bench, "• large heard 7")?
     send_keys(bench, ["/quit", "Enter"])?
     let _ = screen_with(bench, "ended")?
 

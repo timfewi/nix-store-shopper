@@ -253,6 +253,7 @@ priv fn chat_model(given: Options, unit: str) -> () needs { Keyboard, Meter, Scr
     let setting = Setting { skills: select_skills(options.skills)?, budget, session: std.enc.hex_str(std.sys.Random.bytes(16) ?? []), unit: unit.clone(), named: !given.model.is_empty() }
     let talk = Talk { outline: Outline { model: "", system: "", tools: [] }, calls: 0 }
     let hands = Hands { options, tools: [] }
+    if !given.message.is_empty() { Keyboard.offer(given.message) }
     if hands.options.mode != Mode.Host {
         let obstacle = guest_chat(mut talk, mut hands, setting)?
         if obstacle.is_empty() { return }
@@ -361,21 +362,23 @@ priv enum Wish {
     Leave
 }
 
-/// The commands about models can take the chat to another one. A script that does not get what it asked for ends, because
-/// its next lines are meant for that model. What a person typed ahead for it is dropped, but `/logout` leads to no other model.
-priv fn model_command(name: str, rest: str, current: str) -> Option<str> needs { Keyboard, Screen, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+/// The commands that ask for a choice. Those about models can take the chat to another one. A script that does not get what
+/// it asked for ends, because its next lines are meant for that model. What a person typed ahead for it is dropped, because
+/// it can be a key, but `/logout` and `/effort` lead to no other model.
+priv fn choice_command(name: str, rest: str, current: str) -> Option<str> needs { Keyboard, Screen, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
     let person = std.sys.Stdio.is_tty(0)
     try {
         match name {
             "/login" => log_in(current)?
             "/logout" => log_out(current)?
+            "/effort" => choose_effort(rest, current)?
             _ => if rest.is_empty() { choose_model(current)? } else { .Some(use_model(rest)?) }
         }
     } catch {
         Trouble { text } => {
             if !person { fail Trouble { text } }
             Screen.say(text)
-            if name != "/logout" { drop_ahead()? }
+            if name != "/logout" && name != "/effort" { drop_ahead()? }
             .None
         }
         std.sys.IoError { path, kind } => fail std.sys.io(kind, path)
@@ -390,8 +393,17 @@ priv fn next_wish(mut talk: Talk, mut hands: Hands) -> Wish needs { Keyboard, Sc
         match name {
             "/quit" => return .Leave
             "/show" => Screen.show()
+            "/new" => {
+                forget_all(mut talk, mut hands)
+                Screen.say("The chat starts again. Files stay as they are.")
+            }
+            "/effort" => if choice_command(name, rest, hands.options.effort)? is .Some(effort) {
+                hands.options.effort = effort.clone()
+                talk.outline.effort = effort.clone()
+                Screen.say(if effort.is_empty() { "The provider decides how much the model thinks." } else { "The effort is $effort now." })
+            }
             "/forget" => Screen.say(forget_turn(mut talk, mut hands))
-            "/model" | "/login" | "/logout" => if model_command(name, rest, current)? is .Some(model) {
+            "/model" | "/login" | "/logout" => if choice_command(name, rest, current)? is .Some(model) {
                 if model != current || current != "local" { return .Switch { model } }
                 // It is running already, but the next chat shall start with it too.
                 remember_local()
@@ -404,7 +416,7 @@ priv fn next_wish(mut talk: Talk, mut hands: Hands) -> Wish needs { Keyboard, Sc
 
 /// A message without a model waits until one is connected.
 priv fn connect_for(mut talk: Talk, message: str) -> Option<str> needs { Keyboard, Screen, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
-    let chosen = model_command("/model", "", "")?
+    let chosen = choice_command("/model", "", "")?
     if chosen.is_some() { talk.waiting = message.clone() } else { Screen.say("Your message was not sent, because no model is connected. The Up key brings it back.") }
     chosen
 }

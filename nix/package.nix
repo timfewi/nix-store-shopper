@@ -14,11 +14,14 @@ let
   };
   guest = import ./guest.nix { inherit pkgs blood; };
   packages = import ./blood-packages.nix { inherit pkgs blood; };
+  version = builtins.head (
+    builtins.match ''.*version: "([0-9.]+)".*'' (builtins.readFile ../cli/package.blood)
+  );
 in
 pkgs.stdenvNoCC.mkDerivation {
   pname = "nix-store-shopper";
   meta.mainProgram = "shopper";
-  version = "0.2.7";
+  inherit version;
   dontUnpack = true;
   nativeBuildInputs = [ blood ];
   BLOOD_CC = "${import ./blood-cc.nix { inherit pkgs; }}";

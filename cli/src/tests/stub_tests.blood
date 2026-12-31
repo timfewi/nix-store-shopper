@@ -155,7 +155,8 @@ priv fn answer_provider(peer: std.os.Fd) needs { std.sys.Net } fails { std.sys.I
             else {
                 let doc = std.json.Doc.parse(body) ?? std.json.Doc.new()
                 let quoted = if asked_last(doc) == "name the key" { " secret" } else { "" }
-                let heard = "${text_at(doc.root(), ["model"])} heard ${count_of(body, "\"role\":\"user\"")}$quoted"
+                let effort = text_at(doc.root(), ["reasoning_effort"])
+                let heard = "${text_at(doc.root(), ["model"])}${if effort.is_empty() { "" } else { " at $effort" }} heard ${count_of(body, "\"role\":\"user\"")}$quoted"
                 ("200 OK", "${said(if retold(body) { heard } else { "the conversation is wrong" })}data: [DONE]\n\n")
             }
         std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Length: ${reply.len()}\r\nConnection: close\r\n\r\n$reply"))?

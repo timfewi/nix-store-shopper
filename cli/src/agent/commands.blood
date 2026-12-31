@@ -8,6 +8,7 @@ priv struct Choice { name: str, note: str = "" }
 priv fn commands() -> Vec<Choice> {
     [
         Choice { name: "/model", note: "choose the model, or name it: /model PROVIDER/MODEL" },
+        Choice { name: "/effort", note: "how much the model thinks, or name it: /effort high" },
         Choice { name: "/login", note: "sign in to a provider" },
         Choice { name: "/logout", note: "remove a stored API key" },
         Choice { name: "/show", note: "the full result of the last tool" },
@@ -15,6 +16,7 @@ priv fn commands() -> Vec<Choice> {
         Choice { name: "/budget", note: "processors and memory for builds" },
         Choice { name: "/system", note: "the operating system and its health" },
         Choice { name: "/network", note: "network addresses and routes" },
+        Choice { name: "/new", note: "start again without what was said so far" },
         Choice { name: "/cluster", note: "configured remote systems" },
         Choice { name: "/inference", note: "hardware for local models" },
         Choice { name: "/inspect", note: "a service and its store paths: /inspect UNIT.service" },
@@ -47,6 +49,7 @@ priv fn command_in(line: str) -> Option<(str, str)> {
     let name = words[0].clone()
     let rest = text[name.len()..text.len()].trim()
     if name == "/exit" { return .Some(("/quit", rest)) }
+    if name == "/clear" { return .Some(("/new", rest)) }
     for command in commands() { if command.name == name { return .Some((name, rest)) } }
     for i in 1..name.len() { if !letter(name.byte(i)) { return .None } }
     if words.len() == 1 { .Some((name, "")) } else { .None }
@@ -63,7 +66,7 @@ priv fn local_action(name: str, rest: str) -> str needs { std.sys.Process, std.s
 }
 
 test "a message that starts with a path is no command" {
-    for (line, name, rest) in [("/help", "/help", ""), (" /model  a/b ", "/model", "a/b"), ("/exit", "/quit", ""), ("/modle", "/modle", "")] {
+    for (line, name, rest) in [("/help", "/help", ""), (" /model  a/b ", "/model", "a/b"), ("/exit", "/quit", ""), ("/clear", "/new", ""), ("/modle", "/modle", "")] {
         let found = command_in(line) ?? ("", "")
         assert found.0 == name && found.1 == rest
     }

@@ -99,11 +99,17 @@ In a Git project with KVM the model works in its [virtual machine](#guest-shell)
 boots while you type. Everywhere else, and in the smaller default package without the
 machine, the chat says so and only reads files that you name: `shopper FILE`.
 
+The first message can stand in the command too, for example
+`shopper "Why does the test in tests/parser fail?"`. With `< /dev/null` at the end the
+chat is over after the answer, which is handy in a script.
+
 | Command | What it does |
 | --- | --- |
 | `/login` | Sign in to a provider with an API key |
 | `/model` | List the models of all your providers, or take one: `/model anthropic/claude-haiku-5-5` |
 | `/logout` | Remove a stored API key |
+| `/effort` | Choose how much the model thinks: `/effort high` |
+| `/new` | Start again without what was said so far. Changed files stay |
 | `/help` | List all commands |
 | `/quit` | Leave |
 
