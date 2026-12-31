@@ -63,11 +63,11 @@ pub fn main(ctx: [u8]) -> u64 {
 }
 ```
 
-- Types are `u64`, `u8`, `bool`, `[u8]`, `str` and `Option` of a number or `bool`.
+- Types are `u64`, `u8`, `bool`, `[u8]`, `str` and `Option` or `Vec` of a number or `bool`.
   There are functions, recursion, `let`, `if`, `match`, `while`, `loop`, `for`,
   `break`, `continue` and `return`.
-- There are no lists, signed numbers, imports, files, output or `test` blocks,
-  and structs only as errors. Use `blood run FILE.blood` in bash for a full program.
+- There are no signed numbers, imports, files, output or `test` blocks, and structs
+  only as errors. Use `blood run FILE.blood` in bash for a full program.
 - Give a text literal its type: `let mark: [u8] = b"ERR "`. `c.to_u64()` is the
   value of a byte. For a digit check `c >= '0' && c <= '9'` first and then use
   `(c - '0').to_u64()`.
@@ -79,19 +79,13 @@ pub fn main(ctx: [u8]) -> u64 {
 
 ## Handle what is missing
 
-A function can return an `Option`, and `??` gives the value for `.None`. This cell adds
-up lines such as `ms=40` and skips those without a whole number of at most 19 digits,
-which always fits. For the text `ms=40\nms=x\nms=2\n` the result is 42.
+A function can fail or return an `Option`, and `??` gives the value for that case. This
+cell adds up lines such as `ms=40` and skips those without a number. For the text
+`ms=40\nms=x\nms=2\n` the result is 42.
 
 ```blood
-fn number(text: [u8]) -> Option<u64> {
-    if text.is_empty() || text.len() > 19 { return .None }
-    let value: u64 = 0
-    for c in text {
-        if c < '0' || c > '9' { return .None }
-        value = value * 10 + (c - '0').to_u64()
-    }
-    .Some(value)
+fn number(text: [u8]) -> u64 fails { std.Malformed, std.Overflow } {
+    std.num.parse_u64(std.text.from_utf8_slice(text)?)?
 }
 pub fn main(ctx: [u8]) -> u64 {
     let total: u64 = 0
@@ -110,7 +104,37 @@ pub fn main(ctx: [u8]) -> u64 {
 - To say why something failed, declare `struct Bad { at: u64 }` with numbers or
   `bool`, write `fails { Bad }` behind the result type and `fail Bad { at: 3 }` in the
   function. Its caller uses `??`, `?` or `f(x) catch { Bad { at } => at }`.
-- `main` cannot fail or return an `Option`. It handles every error itself.
+- If `main` itself fails, the cell ends with `CellError`. It cannot return an `Option`.
+
+## Collect values in a list
+
+A `Vec` holds numbers or `bool` while a cell runs. This one returns the hour with the
+most errors in lines such as `13:02 ERR disk`:
+
+```blood
+fn number(text: [u8]) -> u64 fails { std.Malformed, std.Overflow } {
+    std.num.parse_u64(std.text.from_utf8_slice(text)?)?
+}
+pub fn main(ctx: [u8]) -> u64 {
+    let errors: Vec<u64> = []
+    for _ in 0..24 { errors.push(0) }
+    let at: u64 = 0
+    while at < ctx.len() {
+        let line = ctx[at..ctx.next_line(mut at)]
+        if line.len() < 9 || line[5..9] != b" ERR" { continue }
+        let hour = number(line[0..2]) ?? continue
+        if hour < 24 { errors[hour] += 1 }
+    }
+    let worst: u64 = 0
+    for hour in 1..24 { if errors[hour] > errors[worst] { worst = hour } }
+    worst
+}
+```
+
+- A list has `push`, `pop`, `len`, `get`, `contains`, `clear` and `list[i]`. A function
+  changes the one of its caller with `mut list: Vec<u64>` and is called with `f(mut list)`.
+- All lists of a cell share 64 MiB. `main` cannot return one, so return what you
+  computed from it.
 
 ## Let a model judge many places
 
@@ -132,6 +156,29 @@ pub fn main(ctx: [u8]) -> [u8] {
 - Each question costs one sub-query, like the tool `ask`. Count the places first.
   A cell without a sub-query left ends with `HostError`, and its earlier answers
   are lost. Neither `??` nor `catch` works on `ask`.
+- `try_ask(question, text)` fails instead when it gets no answer, and the cell goes on.
+  This one counts how many errors a model judged and how many of them it finds
+  serious. A result of 16003 means 3 of 16:
+
+```blood
+pub fn main(ctx: [u8]) -> u64 {
+    let judged: u64 = 0
+    let serious: u64 = 0
+    let at: u64 = 0
+    while at < ctx.len() {
+        let line = ctx[at..ctx.next_line(mut at)]
+        if !line.starts_with("ERR ") { continue }
+        let answer: [u8] = try_ask(b"Can this lose data? Answer yes or no in lower case.", line) ?? break
+        judged += 1
+        if answer.starts_with("yes") { serious += 1 }
+    }
+    judged * 1000 + serious
+}
+```
+
+- Leave the loop when the first question fails. Usually no sub-query is left, and then
+  no later question gets an answer either. A cell that keeps asking is ended. Say in
+  your answer what no model has judged.
 - A question holds up to 2 KiB and its text up to 64 KiB, so a cell can also ask
   about a longer part than the tool.
 - Ask for one word and compare its start. A model can add a full stop or more.
@@ -144,6 +191,8 @@ pub fn main(ctx: [u8]) -> [u8] {
 | `Trap: fuel_exhausted` | The cell never ends or does too much work. Check that every loop moves on. If it does, do less per byte or cover a part of the text. |
 | `Timeout: …` | The cell took longer than its time without the waits for answers. Do the same as for `fuel_exhausted`. |
 | `HostError: ask: …` | A question got no answer. The rest of the line says why. The text is still loaded. |
+| `CellError: …` | `main` failed with this error. Handle it with `??` where it comes from. |
+| `MemoryError: …` | The lists need more than 64 MiB. Keep fewer values or cover a part of the text. |
 | Another `Trap` | Check bounds and subtractions, first on a short range. |
 | `Load it again.` | The kernel was replaced. The text is gone, the files are not. |
 | `no sub-queries left` | Answer from slices and say what no model has judged. |

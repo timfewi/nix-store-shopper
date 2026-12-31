@@ -15,6 +15,10 @@ priv const PIECE: u64 = 131072
 priv const REPLY_LIMIT: u64 = 65536
 priv const REASON_LIMIT: u64 = 1024
 
+/// How often a cell can go on after a refused question. Its waits do not count towards its own time, so one
+/// that keeps asking would run until the request ends and takes the text with it.
+priv const REFUSAL_LIMIT: u64 = 10_000
+
 /// The running kernel. Its text is gone with the process.
 priv struct Rlm { child: std.sys.IoChild, pending: std.bytes.Bytes }
 
@@ -74,14 +78,24 @@ priv fn host_reply(id: str, answer: Order) -> str {
     object([("type", quote("host_reply")), ("id", quote(id)), ("data", object(data))])
 }
 
+priv const RELENTLESS: str = "HostError: ask: no sub-queries left in this turn. The cell kept asking. End its loop at the first refusal, for example with `?? break`."
+
+/// The line that ends a cell and keeps the text.
+priv fn interrupt(request: str) -> str {
+    let doc = std.json.Doc.parse(request) ?? return ""
+    object([("type", quote("interrupt")), ("id", quote(text_at(doc.root(), ["id"])))])
+}
+
 /// Send one request and wait until the kernel is done with it. An error without an ID has no `done`.
 /// A cell can put questions to the host in between. Like an `ask` in the shell they do not use up its time.
+/// With `try_ask` it goes on after a refusal, but not forever.
 priv fn converse_rlm(mut rlm: Rlm, request: str, deadline: u64) -> Report needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     if request.len() > FRAME { return failure(1, "The request is larger than 1 MiB.") }
     tell_rlm(mut rlm, request, deadline)?
     let report = Report { kind: "done" }
     let end = deadline
     let exhausted = false
+    let refusals: u64 = 0
     loop {
         let line = match control(mut rlm.child, mut rlm.pending, end)? {
             .Line { text } => text
@@ -99,10 +113,12 @@ priv fn converse_rlm(mut rlm: Rlm, request: str, deadline: u64) -> Report needs 
                     ask_host("${text_at(root, ["data", "question"])}\n\n${text_at(root, ["data", "text"])}", mut exhausted)?
                 } else { Order { op: "refuse", text: "The host answers only ask.", code: 1 } }
                 end += std.sys.Clock.now() - paused
-                tell_rlm(mut rlm, host_reply(text_at(root, ["id"]), answer), end)?
+                if answer.op == "refuse" { refusals += 1 }
+                let line = if refusals <= REFUSAL_LIMIT { host_reply(text_at(root, ["id"]), answer) } else { interrupt(request) }
+                tell_rlm(mut rlm, line, end)?
             }
             "error" => {
-                report = failure(1, trouble(text_at(root, ["ename"]), text_at(root, ["evalue"])))
+                report = failure(1, if refusals > REFUSAL_LIMIT { RELENTLESS } else { trouble(text_at(root, ["ename"]), text_at(root, ["evalue"])) })
                 if text_at(root, ["id"]).is_empty() { return report }
             }
             _ => {}

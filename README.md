@@ -7,10 +7,11 @@ a code change. The native [Blood](https://github.com/anomalyco/blood) CLI
 reads systemd state, follows Nix store references and estimates build
 parallelism from cgroup limits and memory pressure.
 
-**Research question** — Can a coding model solve more verified tasks per
-dollar if it can query operating system state? This project includes a
-baseline, per-turn measurements and an offline NixOS test guest. No cost
-or performance improvement has been established.
+> [!NOTE]
+> **Research question:** Can a coding model solve more verified tasks per
+> dollar if it can query operating system state? This project includes a
+> baseline, per-turn measurements and an offline NixOS test guest. No cost
+> or performance improvement has been established.
 
 ## What makes it different
 
@@ -243,7 +244,8 @@ pub fn main(ctx: [u8]) -> [u8] { ctx[0..ctx.find_byte(0, ctx.len(), '\n')] }
 A cell can also ask. This one returns the first error that a fresh model finds
 serious. Each question costs one of the 16 sub-queries of a turn, and the waits do
 not count towards the time of the cell. Without a sub-query left the cell ends with
-an error. The text stays loaded.
+an error, and the text stays loaded. With `try_ask` instead of `ask` it can go on and
+return what it has so far.
 
 ```blood
 pub fn main(ctx: [u8]) -> [u8] {
@@ -257,8 +259,8 @@ pub fn main(ctx: [u8]) -> [u8] {
 ```
 
 [jit-blood](https://github.com/timfewi/jit-blood) compiles a cell within
-milliseconds. It knows numbers, byte slices and errors, but neither lists, files nor
-output, so commands and edits go through Bash. Positions are byte offsets in the
+milliseconds. It knows numbers, byte slices, lists of numbers and errors, but neither
+files nor output, so commands and edits go through Bash. Positions are byte offsets in the
 file, also when it is no UTF-8. `load` then shows `?` for every byte outside
 ASCII. An excerpt holds at most 64 KiB. The work of a cell and its time of 50
 seconds are limited. Splitting 64 MiB into words takes about a fifth of the work,
@@ -336,9 +338,8 @@ just local --plain --skill nixos-mcp-rust --nix
 ```
 
 The program test runs the built program with an offline tool call, skill selection,
-a planned local model and the pinned helper programs. To exercise
-inference with the local GGUF, run `just bench-local`. Pipe one prompt per
-line to `build/shopper chat local` for headless use.
+a planned local model and the pinned helper programs. Pipe one prompt per
+line to `build/shopper chat local` for headless use with the local GGUF.
 
 The [skill catalog](skills/catalog.json) is the allowlist. The default guest
 prompt lists names and descriptions. The model reads individual guides from
@@ -399,7 +400,6 @@ mcp-nixos and Fly.io's `flyctl`.
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | `nix build`                                    | Packaged CLI                                                                                      |
 | `just local cli/package.blood`                 | Interactive local model session                                                                   |
-| `just bench-local`                             | Three local sessions with checked answers and tool calls                                          |
 | `nix flake check`                              | Build and smoke-test the local target                                                             |
 | `just program-test`                            | Run the built program without a guest                                                             |
 | `just shell-test`                              | Check the guest modes with real virtual machines                                                  |

@@ -14,7 +14,6 @@ a model that skipped the work.
 | `guest/` | Init, Bash loop, `ask` and Nix cells inside the guest |
 | `nix/` | Reproducible package, development dependencies, NixOS module, shell guest and disposable NixOS guest |
 | `skills/` | Declarative catalog and per-task guidance. A skill changes the prompt only. |
-| `benchmarks/` | Real-model experiments with independently checked outcomes |
 
 Inside `cli/src/`:
 
@@ -129,7 +128,9 @@ the first request, and each cell runs in a process of its own.
 For a sub-query the agent takes the slice from the kernel and asks the host itself,
 like an `ask` in the shell and with the same budget. A cell can ask too. The kernel
 then sends a `host_request` while the cell waits, and the agent passes the question on
-in the same way. A refused or failed question ends the cell and keeps the text.
+in the same way. A refused or failed question ends the cell and keeps the text. A cell
+that uses `try_ask` can go on instead. The waits for the host do not count towards the
+time of a cell, so the agent stops one that keeps asking after 10,000 refusals.
 
 The host sends a work limit and a time limit with every cell, and the kernel stops
 the cell itself. The work limit is far below the default of the kernel, so an endless
@@ -231,21 +232,15 @@ when the chat closes the channel.
 
 ## How to measure speed
 
-Run `just bench-local` inside `nix develop`. Each of three new processes
-must read the package manifest, return the actual toolchain version and
-answer a short follow-up without another tool call. The benchmark checks
-the manifest itself. It fails if any trial fails. The OS may cache model
-pages across trials.
+Send standard error of a chat to a file. Each turn then writes a line there that
+starts with `MEASURE` and holds JSON.
 
 | Metric | Measurement |
 | --- | --- |
-| `readyMs` | Spawn to the ready line, including server startup |
 | `firstTextMs` | Prompt submission to the first model text delta, excluding tool markers |
 | `inferenceMs` | Sum of all model requests including sub-queries |
 | `verificationMs` | Final snapshot and check after the model finished |
 | `totalMs` | Prompt submission through the result that the user sees |
-| `wallMs` | Whole session including startup and shutdown |
-| `msPerSuccess` | Total wall time of all trials divided by verified successes, or null if none passed |
 
 Each turn reports its result after the final verification. `modelCompleted`
 only says that the model stopped normally. `callLimitReached` marks a turn that

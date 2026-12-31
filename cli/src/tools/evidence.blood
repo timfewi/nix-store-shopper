@@ -147,7 +147,7 @@ priv fn query_inputs(mut child: std.sys.IoChild) -> str needs { std.sys.Clock } 
     let deadline = std.sys.Clock.now() + 5 * SECOND
     send_rpc(mut child, [("id", "1"), ("method", quote("initialize")), ("params", object([
         ("protocolVersion", quote("2025-11-25")), ("capabilities", "{}"),
-        ("clientInfo", object([("name", quote("nix-store-shopper")), ("version", quote("0.2.3"))])),
+        ("clientInfo", object([("name", quote("nix-store-shopper")), ("version", quote("0.2.4"))])),
     ]))])?
     let frame = std.bytes.Bytes.new()
     loop {
