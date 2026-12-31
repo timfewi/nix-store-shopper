@@ -126,9 +126,9 @@ test "the examples of the rlm-blood skill give the results that it names" {
         let _ = shell(mut m, "printf '✓\\nERR disk\\nok\\n' > app.log")?
         assert rlm_call(mut m, "load", "/work/app.log")?.text.starts_with("Loaded 16 bytes in 3 lines.")
         let parts = guide.split("```blood\n")
-        assert parts.len() == 6
+        assert parts.len() == 8
         m.opinion = "yes"
-        let results: Vec<(u64, str)> = [(1, "ERR disk"), (2, "4"), (3, "1"), (5, "ERR disk")]
+        let results: Vec<(u64, str)> = [(1, "ERR disk"), (2, "4"), (3, "1"), (6, "ERR disk")]
         for (at, result) in results {
             let cell = parts[at].split("\n```")[0].clone()
             assert rlm_call(mut m, "execute", object([("code", quote(cell))]))?.text.starts_with("$result\n[exit 0")
@@ -142,15 +142,27 @@ test "the examples of the rlm-blood skill give the results that it names" {
             let last = "pub fn main(ctx: [u8]) -> u64 { let at = ctx.$search ?? return 99; at }"
             assert rlm_call(mut m, "execute", object([("code", quote(last))]))?.text.starts_with("$result\n[exit 0")
         }
-        let _ = shell(mut m, "printf 'ms=10000000000000000000\\nms=9999999999999999999\\n' > times")?
+        let _ = shell(mut m, "printf 'ms=99999999999999999999\\nms=18446744073709551615\\n' > times")?
         let _ = rlm_call(mut m, "load", "times")?
-        assert rlm_call(mut m, "execute", object([("code", quote(sum))]))?.text.starts_with("9999999999999999999\n[exit 0")
+        assert rlm_call(mut m, "execute", object([("code", quote(sum))]))?.text.starts_with("18446744073709551615\n[exit 0")
+        let _ = shell(mut m, "printf '09:14 ok\\n13:02 ERR disk\\n09:20 ERR net\\n13:40 ERR net\\n99:00 ERR\\n\\nxx:00 ERR' > hours")?
+        let _ = rlm_call(mut m, "load", "hours")?
+        assert rlm_call(mut m, "execute", object([("code", quote(parts[5].split("\n```")[0]))]))?.text.starts_with("13\n[exit 0")
+        for (code, reason) in [("pub fn main(ctx: str) -> u64 fails { std.Malformed, std.Overflow } { std.num.parse_u64(ctx)? }", "CellError: std.Malformed { at: 2 }"), ("pub fn main() -> u64 { let all: Vec<u64> = []; while true { all.push(1) }; 0 }", "MemoryError: ")] {
+            let ended = rlm_call(mut m, "execute", object([("code", quote(code))]))?
+            assert ended.code == 1 && !ended.interrupted && ended.text.starts_with(reason)
+        }
+        assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":5}")?.code == 0
         let reason = "struct Bad { at: u64 }\nfn f() -> u64 fails { Bad } { fail Bad { at: 3 } }\npub fn main() -> u64 { f() catch { Bad { at } => at } }"
         assert rlm_call(mut m, "execute", object([("code", quote(reason))]))?.text.starts_with("3\n[exit 0")
         for handled in ["?? ctx", "catch { _ => ctx }"] {
             let uncaught = "pub fn main(ctx: [u8]) -> [u8] { ask(b\"Why?\", ctx) $handled }"
             assert rlm_call(mut m, "execute", object([("code", quote(uncaught))]))?.text.starts_with("SourceError: ") && m.prompts.len() == 1
         }
+        let _ = shell(mut m, "(echo ok; seq -f 'ERR %g' 20) > many")?
+        let _ = rlm_call(mut m, "load", "many")?
+        assert rlm_call(mut m, "execute", object([("code", quote(parts[7].split("\n```")[0]))]))?.text.starts_with("15015\n[exit 0")
+        assert m.prompts.len() == 16
         assert shell(mut m, "printf 'ERR disk' > app.log")?.code == 0
         let script = guide.split("```sh\n")[1].split("\n```")[0].clone()
         assert shell(mut m, script)?.text.starts_with("load 8\nfind 0\nend 8\nquote ERR disk\nrest \nlines 0\n[exit 0")
@@ -199,13 +211,22 @@ test "a cell puts questions to the host within the budget and its time" {
         let failed = slow_answer(mut m, patient, Order { op: "answer", text: "ask: the model failed", code: 1 })?
         assert failed.code == 1 && !failed.interrupted && failed.text.starts_with("HostError: ask: the model failed\n[exit 1")
         assert rlm_call(mut m, "slice", "{\"start\":3,\"end\":11}")?.text.starts_with("ERR disk\n[exit 0")
+        let twice = object([("type", quote("execute")), ("id", quote("twice")), ("code", quote("pub fn main(ctx: [u8]) -> u64 { let n: u64 = 0; for i in 0..2 { if (try_ask(b\"Slow?\", ctx) ?? b\"none\").starts_with(\"answer\") { n += i + 5 } }; n }"))])
+        assert slow_answer(mut m, twice, Order { op: "answer", text: "ask: the model failed", code: 1 })?.text.starts_with("6\n[exit 0")
 
         let _ = rlm_call(mut m, "load", "many")?
         let spent = rlm_call(mut m, "execute", judge)?
-        assert spent.code == 1 && !spent.interrupted && spent.asks == 0 && m.prompts.len() == 14
+        assert spent.code == 1 && !spent.interrupted && spent.asks == 0 && m.prompts.len() == 13
         assert spent.text.starts_with("HostError: ask: no sub-queries left in this turn\n[exit 1")
         assert rlm_call(mut m, "execute", judge)?.text.starts_with("HostError: ask: no sub-queries left")
         assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":5}")?.text.starts_with("ERR 1\n[exit 0")
+
+        let begging = "pub fn main(ctx: [u8]) -> u64 { let n: u64 = 0; while true { let part: [u8] = try_ask(b\"Why?\", ctx) ?? continue; n += part.len() }; n }"
+        let begged = rlm_call(mut m, "execute", object([("code", quote(begging))]))?
+        assert begged.code == 1 && !begged.interrupted && begged.text.starts_with("HostError: ask: no sub-queries left in this turn. The cell kept asking.")
+        assert rlm_call(mut m, "slice", "{\"start\":0,\"end\":5}")?.text.starts_with("ERR 1\n[exit 0")
+        let modest = "pub fn main(ctx: [u8]) -> u64 { let n: u64 = 0; for _ in 0..500 { let part: [u8] = try_ask(b\"Why?\", ctx) ?? ctx[0..0]; if part.is_empty() { n += 1 } }; n }"
+        assert rlm_call(mut m, "execute", object([("code", quote(modest))]))?.text.starts_with("500\n[exit 0") && m.prompts.len() == 13
 
         let endless = object([("type", quote("execute")), ("id", quote("endless")), ("code", quote("pub fn main() -> u64 { while true {}; 0 }")), ("timeout_ms", "300")])
         let late = send(mut m, "rlm", endless, 60)?

@@ -56,7 +56,7 @@ vm:
 lint: lint-cli
     deadnix --fail flake.nix guest nix
     for path in flake.nix guest nix; do statix check "$path"; done
-    shellcheck --severity=warning $(grep -lE '^#(!.*sh$| shellcheck shell=)' guest/* benchmarks/*)
+    shellcheck --severity=warning $(grep -lE '^#(!.*sh$| shellcheck shell=)' guest/*)
 
 [doc('Lint the sources, check the CLI and run unit tests.')]
 [group('Testing')]
@@ -74,11 +74,6 @@ shell-test: guest (test-tagged "vm")
 [group('Testing')]
 vm-test:
     @runner=$(nix-build nix/microvm.nix --no-out-link --max-jobs 1 --cores 2); systemd-run --user --scope --quiet -p RuntimeMaxSec=600s -p TimeoutStopSec=3s -- "$runner/bin/microvm-run" 2>&1 | grep -aE 'shopper-test-start|SHOPPER_VM_PASS|Power down' | awk '{ print } /SHOPPER_VM_PASS/ { passed=1 } END { exit !passed }'
-
-[doc('Measure three local sessions and verify the answers.')]
-[group('Benchmarks')]
-bench-local: build
-    @bash benchmarks/local.sh
 
 [private]
 [working-directory('cli')]
