@@ -1,0 +1,402 @@
+/// What a person types: the input field of a terminal and the plain lines of a script.
+namespace nix_store_shopper
+
+/// The longest message in bytes.
+priv const MESSAGE_LIMIT: u64 = 65536
+priv const FIELD_ROWS: u64 = 10
+priv const TOO_LONG: str = "This is too long for a message. Save it as a file and name the file."
+
+priv service Keyboard {
+    /// The next message with the line that stands above it. None ends the chat.
+    fn read(footer: str) -> Option<str> fails { std.sys.IoError };
+}
+
+/// The terminal while the input field is open. The task that ends the program asks for it back,
+/// because a terminal keeps the way it reads keys after the program is gone.
+priv shareable service Desk {
+    /// False when the program ends.
+    fn take(waker: terminal.Waker) -> bool;
+    fn taken() -> bool;
+    fn leave();
+    fn release();
+}
+
+@derive(Copy)
+priv struct Seat {
+    waker: Option<terminal.Waker> = .None
+    ending: bool = false
+}
+
+priv fn new_seat() -> std.sync.Mutex<Seat> { std.sync.Mutex.new<Seat>(Seat {}) }
+
+priv fn drop_seat(move seat: std.sync.Mutex<Seat>) { let _ = std.sync.Mutex.into_inner(move seat) }
+
+priv layer LiveDesk: Desk needs { terminal.TermWakeSys, std.sys.Clock } {
+    let seat: std.sync.Mutex<Seat> = new_seat()
+    defer drop_seat(move seat)
+
+    fn take(waker: terminal.Waker) -> bool {
+        std.sync.Mutex.with(seat) { mut s =>
+            if !s.ending { s.waker = .Some(waker) }
+            !s.ending
+        }
+    }
+    fn taken() -> bool { std.sync.Mutex.with(seat, { mut s => s.waker.is_some() && !s.ending }) }
+    fn leave() { std.sync.Mutex.with(seat, { mut s => s.waker = .None }) }
+    fn release() {
+        let holder = std.sync.Mutex.with(seat, { mut s =>
+            s.ending = true
+            s.waker
+        })
+        let .Some(waker) = holder else { return }
+        let _ = waker.wake()
+        let deadline = std.sys.Clock.now() + SECOND / 2
+        while std.sync.Mutex.with(seat, { mut s => s.waker.is_some() }) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+/// The field stays as it is from one message to the next, because more keys can follow an Enter at once.
+priv struct Field {
+    input: tui.TextInputState
+    past: Vec<str> = []
+    /// The messages of `past` as the person changed them, and the new text at the end.
+    drafts: Vec<str> = [""]
+    /// The entry of `drafts` that the field shows.
+    at: u64 = 0
+    /// Messages that the chat did not take yet.
+    sent: Vec<str> = []
+    /// The person leaves after these messages.
+    left: bool = false
+    note: str = ""
+}
+
+/// The text as the screen shows it, with the place of the cursor.
+priv struct Rows {
+    lines: Vec<str> = []
+    row: u64 = 0
+    col: u64 = 0
+}
+
+priv fn wrap(text: str, caret: u64, width: u64) -> Rows {
+    let place = caret + 3 * std.bytes.count_byte(text[0..caret], '\t')
+    let shown = text.replace("\t", "    ")
+    let rows = Rows {}
+    let at: u64 = 0
+    loop {
+        let line_end = std.bytes.find_byte(shown, at, shown.len(), '\n')
+        let cut = ui.tokens.wrap_break(shown, at, line_end, width)
+        if place >= at {
+            rows.row = rows.lines.len()
+            rows.col = std.text.str_width(shown[at..std.num.min(place, cut.end)])
+        }
+        rows.lines.push(shown[at..cut.end].clone())
+        if cut.next < line_end { at = cut.next } else {
+            if line_end >= shown.len() { return rows }
+            at = line_end + 1
+        }
+    }
+}
+
+priv fn new_field() -> Field { Field { input: tui.TextInputState.multiline() } }
+
+/// Go through the messages of this chat. The new text comes after the last one.
+priv fn recall_message(mut field: Field, older: bool) {
+    if field.at == if older { 0 } else { field.past.len() } { return }
+    field.drafts[field.at] = field.input.text()
+    if older { field.at -= 1 } else { field.at += 1 }
+    field.input.set_text(field.drafts[field.at].clone())
+}
+
+/// Start a new text.
+priv fn reset_field(mut field: Field) {
+    field.input.clear()
+    field.at = field.past.len()
+    field.drafts = field.past.clone()
+    field.drafts.push("")
+}
+
+priv fn paste(mut field: Field, bytes: [u8]) {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(bytes)
+    let text = safe_output(std.bytes.Bytes.into_str_lossy(move raw).replace("\r\n", "\n").replace("\r", "\n"))
+    if field.input.text().len() + text.len() > MESSAGE_LIMIT { field.note = TOO_LONG } else { let _ = field.input.insert(text) }
+}
+
+priv fn press(mut field: Field, key: tui.KeyEvent) {
+    if key.kind == terminal.KEY_RELEASE { return }
+    field.note = ""
+    let empty = field.input.is_empty()
+    // Some terminals add Caps Lock and Num Lock, the two highest bits.
+    let mods = key.mods % terminal.MOD_CAPS_LOCK
+    if mods == terminal.MOD_CTRL && (key.code == 'c' || key.code == 'd') {
+        if empty { field.left = true } else if key.code == 'c' { reset_field(mut field) }
+        return
+    }
+    if mods == 0 && key.code == terminal.KEY_UP && field.input.cursor_coords().1 == 0 { return recall_message(mut field, true) }
+    if mods == 0 && key.code == terminal.KEY_DOWN && field.input.cursor_coords().1 + 1 == field.input.line_count() { return recall_message(mut field, false) }
+    let text = field.input.text()
+    if text.len() + added_bytes(key) > MESSAGE_LIMIT {
+        field.note = TOO_LONG
+        return
+    }
+    if field.input.handle_key(key) is .Submit {
+        if !text.trim().is_empty() {
+            if field.past.is_empty() || field.past[field.past.len() - 1] != text { field.past.push(text.clone()) }
+            field.sent.push(text)
+        }
+        reset_field(mut field)
+    }
+}
+
+/// How much a key writes. An empty field changes only by what is written into it.
+priv fn added_bytes(key: tui.KeyEvent) -> u64 {
+    let empty = tui.TextInputState.multiline()
+    let _ = empty.handle_key(key)
+    empty.text().len()
+}
+
+/// `bytes` holds the text of a paste.
+priv fn take_event(mut field: Field, event: terminal.Event, bytes: [u8]) {
+    match event {
+        .Paste { span } => paste(mut field, bytes[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()])
+        .Key { code, mods, kind, .. } => press(mut field, tui.KeyEvent { code, mods, kind })
+        _ => {}
+    }
+}
+
+/// Take what arrived. True when the field has something for the chat and no key is only half there.
+priv fn feed(mut field: Field, mut frame: tui.Runtime<u8>, bytes: [u8], now: u64) -> bool {
+    let events: Vec<terminal.Event> = []
+    frame.step_bytes(bytes, now, mut events)
+    for event in events { if !field.left { take_event(mut field, event, frame.rx.view_of()) } }
+    field.left || (!field.sent.is_empty() && frame.keys.wait_deadline(0) == 0)
+}
+
+priv fn new_frame(config: tui.RunConfig) -> tui.Runtime<u8> needs { std.sys.Env } { tui.Runtime.new<u8>(80, 2, ui.tokens.Theme.Dark, terminal.caps_from_env(), config) }
+
+priv fn draw_field(footer: str, note: str, rows: Rows, height: u64, color: bool, mut view: tui.View<u8>) {
+    let band = if color { ui.tokens.PackedColor.indexed(236) } else { ui.tokens.PackedColor.default() }
+    let above = std.u64.saturating_sub(rows.row + 1, height)
+    view.col(tui.Box { width: .Fill }) { mut view =>
+        if note.is_empty() { view.text_untrusted(plain_line(footer), .{ dim: color }) } else {
+            view.text(note, .{ foreground: if color { ui.tokens.PackedColor.ansi(3) } else { ui.tokens.PackedColor.default() } })
+        }
+        view.row(tui.Box { width: .Fill, background: band }) { mut view =>
+            view.text("› ", .{ bold: color, background: band })
+            view.input_box("message", std.text.join(rows.lines, "\n"), .{
+                background: band, multiline: true, cursor_col: rows.col.to_u32(), cursor_row: rows.row.to_u32(),
+                scroll_y: above.to_u32(), height: .Fixed(height.to_u16()),
+            })
+        }
+    }
+}
+
+/// Let a person edit until there is a message or the chat ends. The field leaves no trace, because the screen shows what was sent.
+priv fn edit(mut field: Field, footer: str, color: bool) needs { Desk, std.sys.Env, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
+    let config = tui.RunConfig { alt_screen: false, inline_rows: (FIELD_ROWS + 1).to_u16(), mouse: false, probes: false }
+    let frame = new_frame(config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    if !Desk.take(wake.waker()) { return }
+    defer Desk.leave()
+    let host = tui.open_host(config)
+    let buffer: [u8; 4096] = [0; 4096]
+    let drawn = false
+    while host.is_tty() && Desk.taken() {
+        let size = host.size()
+        let width = std.num.max(size.ws_col.to_u64(), 8)
+        let rows = wrap(field.input.text(), field.input.caret(), width - 3)
+        let height = std.num.min(rows.lines.len(), std.num.clamp(size.ws_row.to_u64() / 2, 1, FIELD_ROWS))
+        if frame.cols.to_u64() != width || frame.rows.to_u64() != height + 1 { frame.resize(width.to_u16(), (height + 1).to_u16()) }
+        frame.mark_dirty()
+        frame.render(host.now(), { mut view => draw_field(footer, field.note, rows, height, color, mut view) })
+        if !frame.flush(mut host) { break }
+        drawn = true
+        if frame.poll_host(mut host, wake, frame.keys.wait_deadline(0), mut buffer) < 0 { break }
+        if feed(mut field, mut frame, b"", host.now()) { break }
+    }
+    let status = terminal.Host.close(move host)
+    if drawn { put("\r${escape()}[${frame.rows}A${escape()}[J") }
+    if status != 0 { fail std.sys.io(.Other { code: status }, "terminal") }
+}
+
+priv fn new_place() -> std.sync.Mutex<Option<Field>> { std.sync.Mutex.new<Option<Field>>(.None) }
+
+priv fn drop_place(move place: std.sync.Mutex<Option<Field>>) { let _ = std.sync.Mutex.into_inner(move place) }
+
+/// The input field of a person at a terminal.
+priv layer FieldInput(color: bool): Keyboard needs { Desk, Screen, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let place: std.sync.Mutex<Option<Field>> = new_place()
+    defer drop_place(move place)
+
+    fn read(footer: str) -> Option<str> fails { std.sys.IoError } {
+        let field = std.sync.Mutex.with(place, { mut kept => std.mem.take(mut kept) }) ?? new_field()
+        Screen.gap()
+        if field.sent.is_empty() && !field.left { edit(mut field, footer, color)? }
+        let message = field.sent.remove(0) ?? ""
+        std.sync.Mutex.with(place, { mut kept => kept = .Some(field) })
+        if message.is_empty() { return .None }
+        Screen.sent(footer, message, terminal_width())
+        .Some(message)
+    }
+}
+
+/// Whole lines, as a script or a simple terminal sends them.
+priv layer LineInput: Keyboard needs { Screen, std.sys.Stdio, std.sys.Tty, std.sys.Fs } {
+    fn read(footer: str) -> Option<str> fails { std.sys.IoError } {
+        loop {
+            Screen.prompt(footer, terminal_width())
+            let .Some(line) = next_line()? else { return .None }
+            if !line.is_empty() { return .Some(line) }
+        }
+    }
+}
+
+priv fn type_keys(mut field: Field, text: str) { for c in text.chars() { press(mut field, tui.KeyEvent { code: if c == 10 { terminal.KEY_ENTER } else { c } }) } }
+
+priv fn press_key(mut field: Field, code: u32, mods: u8) { press(mut field, tui.KeyEvent { code, mods }) }
+
+test "a long message wraps at words and the cursor stays in its row" {
+    let text = "one two three\n\tx\n"
+    let rows = wrap(text, 0, 8)
+    assert rows.lines == ["one two", "three", "    x", ""] && rows.row == 0 && rows.col == 0
+    let places: Vec<(u64, u64, u64)> = [(7, 0, 7), (8, 1, 0), (13, 1, 5), (14, 2, 0), (15, 2, 4), (16, 2, 5), (17, 3, 0)]
+    for (caret, row, col) in places {
+        let found = wrap(text, caret, 8)
+        assert found.row == row && found.col == col
+    }
+    assert wrap("", 0, 8).lines == [""] && wrap("wörter", 3, 8).col == 2
+}
+
+test "messages come back in their order and the open text is kept" {
+    let field = new_field()
+    type_keys(mut field, "one\ntwo\nopen")
+    for (older, text) in [(true, "two"), (true, "one"), (true, "one"), (false, "two"), (false, "open"), (false, "open")] {
+        press_key(mut field, if older { terminal.KEY_UP } else { terminal.KEY_DOWN }, 0)
+        assert field.input.text() == text
+    }
+    press_key(mut field, terminal.KEY_ENTER, terminal.MOD_ALT)
+    type_keys(mut field, "x")
+    press_key(mut field, terminal.KEY_UP, 0)
+    assert field.input.text() == "open\nx"
+}
+
+test "a change to an earlier message stays until something is sent" {
+    let field = new_field()
+    type_keys(mut field, "one\ntwo\n")
+    press_key(mut field, terminal.KEY_UP, 0)
+    type_keys(mut field, "!")
+    press_key(mut field, terminal.KEY_UP, 0)
+    assert field.input.text() == "one"
+    press_key(mut field, terminal.KEY_DOWN, 0)
+    assert field.input.text() == "two!"
+    type_keys(mut field, "\n")
+    assert field.sent == ["one", "two", "two!"]
+    for text in ["two!", "two", "one"] {
+        press_key(mut field, terminal.KEY_UP, 0)
+        assert field.input.text() == text
+    }
+}
+
+test "text that comes after a message belongs to the next ones" {
+    let field = new_field()
+    type_keys(mut field, "  \n first\nsecond\nsecond\nrest")
+    assert field.sent == [" first", "second", "second"] && field.past == [" first", "second"] && field.input.text() == "rest"
+}
+
+test "keys right after a message are not lost" {
+    provide { std.sys.Host } {
+        let frame = new_frame(tui.RunConfig { alt_screen: false, inline_rows: 11, mouse: false, probes: false })
+        let field = new_field()
+        assert feed(mut field, mut frame, b"one\rdraft\x1b[A", 1) && field.sent == ["one"] && field.input.text() == "one"
+        field.sent.clear()
+        assert !feed(mut field, mut frame, b"\x1b[B", 2) && field.input.text() == "draft"
+
+        assert !feed(mut field, mut frame, b"\r\xc3", 3) && feed(mut field, mut frame, b"\xa9", 4)
+        assert field.sent == ["draft"] && field.input.text() == "é"
+
+        assert !feed(mut field, mut frame, b"\r\x1b[200~a\rb", 5) && feed(mut field, mut frame, b"c\x1b[201~\r", 6)
+        assert field.sent == ["draft", "é", "a\nbc"] && field.input.is_empty()
+
+        assert feed(mut field, mut frame, b"two\r\x03three\r", 7)
+        assert field.sent == ["draft", "é", "a\nbc", "two"] && field.left && field.input.is_empty()
+    }
+}
+
+test "a paste is one text without control characters" {
+    let field = new_field()
+    paste(mut field, "a\r\n\tb\rc\u{1b}[31m\u{7}ä")
+    assert field.input.text() == "a\n\tb\nc[31mä" && field.sent.is_empty()
+    paste(mut field, "x".repeat(MESSAGE_LIMIT))
+    assert field.note == TOO_LONG && field.input.text().len() < 20
+    press_key(mut field, 'c', terminal.MOD_CTRL)
+    assert field.input.is_empty() && !field.left && field.note.is_empty()
+    paste(mut field, "x".repeat(MESSAGE_LIMIT))
+    press_key(mut field, 'a', terminal.MOD_CTRL)
+    type_keys(mut field, "y")
+    assert field.note == TOO_LONG && field.input.text().len() == MESSAGE_LIMIT && field.input.caret() == 0
+    press_key(mut field, terminal.KEY_ENTER, terminal.MOD_ALT)
+    assert field.note == TOO_LONG && field.input.text().len() == MESSAGE_LIMIT
+    press_key(mut field, terminal.KEY_DELETE, 0)
+    type_keys(mut field, "y")
+    assert field.note.is_empty() && field.input.text().starts_with("yx") && field.input.text().len() == MESSAGE_LIMIT
+    for (pasted, length) in [("\r\nbc", MESSAGE_LIMIT), ("\r\nbcd", MESSAGE_LIMIT - 3)] {
+        field.input.set_text("x".repeat(MESSAGE_LIMIT - 3))
+        paste(mut field, pasted)
+        assert field.input.text().len() == length
+    }
+    field.input.set_text("x".repeat(MESSAGE_LIMIT - 1))
+    paste(mut field, b"\xff")
+    assert field.input.text().len() == MESSAGE_LIMIT - 1
+}
+
+test "a pasted text is sent with its indentation" {
+    let field = new_field()
+    paste(mut field, "    return 42\n")
+    press_key(mut field, terminal.KEY_ENTER, 0)
+    assert field.sent == ["    return 42\n"] && field.input.is_empty()
+}
+
+test "control characters never reach the field" {
+    provide { std.sys.Host } {
+        let frame = new_frame(tui.RunConfig { alt_screen: false, inline_rows: 11, mouse: false, probes: false })
+        let field = new_field()
+        assert !feed(mut field, mut frame, b"\xc2\x9b2J\x07", 1) && field.input.text() == "2J"
+        field.input.clear()
+        assert !feed(mut field, mut frame, b"\x1b[200~\xc2\x9b2J\x07\x7f\x1b[201~", 2) && field.input.text() == "2J"
+    }
+}
+
+test "Num Lock does not change the keys" {
+    provide { std.sys.Host } {
+        let frame = new_frame(tui.RunConfig { alt_screen: false, inline_rows: 11, mouse: false, probes: false })
+        let field = new_field()
+        assert feed(mut field, mut frame, b"one\rnew", 1)
+        field.sent.clear()
+        assert !feed(mut field, mut frame, b"\x1b[1;129A", 2) && field.input.text() == "one"
+        assert !feed(mut field, mut frame, b"\x1b[1;129B", 3) && field.input.text() == "new"
+        assert !feed(mut field, mut frame, b"\x1b[99;133u", 4) && field.input.is_empty()
+        assert feed(mut field, mut frame, b"\x1b[99;133u", 5) && field.left
+    }
+}
+
+test "the chat ends only from an empty field" {
+    let keys: Vec<u32> = ['c', 'd']
+    for key in keys {
+        let field = new_field()
+        type_keys(mut field, "text")
+        press_key(mut field, key, terminal.MOD_CTRL)
+        assert !field.left && field.input.is_empty() == (key == 'c')
+        let empty = new_field()
+        press_key(mut empty, key, terminal.MOD_CTRL)
+        assert empty.left
+    }
+}
+
+test "a sent message keeps its rows and a very long one is shortened" {
+    let c = Canvas { width: 12, color: false }
+    assert draw_sent(c, "model", "one two three\nx") == "model\n› one two\n  three\n  x\n"
+    assert draw_sent(c, "model", "x\n".repeat(100)).ends_with("  … +41 lines\n")
+    let bright = draw_sent(Canvas { width: 12 }, "model", "a\nb")
+    assert bright.contains("$BAND") && bright.ends_with("${sgr("0")}\n")
+}

@@ -248,3 +248,73 @@ test "the pinned helpers answer and report the locked revision" {
         assert !std.sys.Process.run(cmd)?.stdout.trim().is_empty()
     }
 }
+
+/// Run a command of tmux on a server of its own. The path of a socket must be short, so it is relative.
+priv fn tmux(bench: Bench, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let cmd = std.sys.command("${std.path.parent(bench.program) ?? "."}/lib/tmux")
+    cmd.args = ["-S", "tmux", "-u", "-f", "/dev/null"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.env = .Some(bench_environment(bench.root, ["TERM=xterm-256color"]))
+    std.sys.in_dir(mut cmd, bench.root)
+    let run = std.sys.Process.run(cmd) catch { std.sys.Nonzero { .. } => fail Trouble { text: "tmux failed: ${std.text.join(args, " ")}" }, _ => ? }
+    run.stdout
+}
+
+/// Wait until the terminal shows a text and return everything on it.
+priv fn screen_with(bench: Bench, text: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, Trouble } {
+    let deadline = std.sys.Clock.now() + 15 * SECOND
+    loop {
+        let screen = tmux(bench, ["capture-pane", "-p"])?
+        if screen.contains(text) { return screen }
+        if std.sys.Clock.now() > deadline { fail Trouble { text: "the terminal does not show $text:\n$screen" } }
+        pause(30)
+    }
+}
+
+/// The terminal shows what is typed and reads whole lines, as a shell expects it.
+priv fn usable(modes: str) -> bool {
+    let words = modes.split_whitespace()
+    words.contains("icanon") && words.contains("echo") && words.contains("isig") && words.contains("icrnl")
+}
+
+@tag("program") @timeout(ms: 60000)
+test "a person edits, pastes and recalls messages in the input field" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let chat = "${shell_quote(bench.program)} chat offline; stty -a; sleep 60"
+        let _ = tmux(bench, ["new-session", "-d", "-x", "60", "-y", "40", "-c", bench.project.clone(), chat])?
+        defer { let _ = tmux(bench, ["kill-server"]) ?? "" }
+        let _ = screen_with(bench, "offline · /help\n›")?
+        let _ = tmux(bench, ["send-keys", "Hallo Wlt", "Left", "Left", "e"])?
+        let _ = screen_with(bench, "› Hallo Welt")?
+        let _ = tmux(bench, ["set-buffer", "!\n\tsecond line\nthird", ";", "send-keys", "End", ";", "paste-buffer", "-p"])?
+        assert !screen_with(bench, "› Hallo Welt!\n      second line\n  third")?.contains("Offline turn")
+        let _ = tmux(bench, ["send-keys", "Enter"])?
+        let sent = screen_with(bench, "0 out\n\noffline · /help\n›")?
+        assert sent.contains("offline · /help\n› Hallo Welt!\n      second line\n  third\n\n• Offline turn 1 · Linux context · Hallo Welt!")
+
+        let _ = tmux(bench, ["send-keys", "open", "Up"])?
+        let _ = screen_with(bench, "0 out\n\noffline · /help\n› Hallo Welt!\n      second line\n  third")?
+        let _ = tmux(bench, ["send-keys", "Down"])?
+        let _ = screen_with(bench, "0 out\n\noffline · /help\n› open")?
+        let _ = tmux(bench, ["send-keys", "C-c", "one", "Enter", "two", "Enter", "rest"])?
+        let quick = screen_with(bench, "› rest")?
+        assert quick.contains("› one\n\n• Offline turn 2") && quick.contains("› two\n\n• Offline turn 3")
+
+        let _ = tmux(bench, ["send-keys", "C-c", "last", "Enter", "C-c"])?
+        assert usable(screen_with(bench, "icanon")?)
+        let endings: Vec<(str, i32)> = [(" chat offline", 15), (" chat offline", 1), ("", 15), ("", 1)]
+        for (args, signal) in endings {
+            let _ = tmux(bench, ["respawn-pane", "-k", "${shell_quote(bench.program)}$args; stty -a; sleep 60"])?
+            let _ = screen_with(bench, "/help\n›")?
+            let _ = tmux(bench, ["send-keys", "text"])?
+            let _ = screen_with(bench, "/help\n› text")?
+            let shell = std.num.parse_u64(tmux(bench, ["display-message", "-p", "#{pane_pid}"])?.trim()) ?? 0
+            let running = children_of(shell)
+            assert running.len() == 1
+            std.sys.Process.kill(running[0], signal)?
+            assert usable(screen_with(bench, "icanon")?)
+        }
+    }
+}

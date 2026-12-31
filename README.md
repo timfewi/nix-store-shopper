@@ -103,7 +103,7 @@ cli/src/
 ├── sandbox/
 │   ├── host/      The session on your computer: budget, checks and patches
 │   └── guest/     The agent inside the virtual machine and the RLM kernel
-├── terminal/      What you see: cells, colours and panes
+├── terminal/      What you see and type: cells, colours, the input field and panes
 └── tests/         Tests of the whole program. Those in vm/ start guests
 ```
 
@@ -119,19 +119,35 @@ two independent offline chats, or `shopper panes local` with a GGUF.
 Each local chat starts its own model server and uses its own memory.
 
 The left pane loads the Blood skill and the right loads Linux engineering.
-Press Ctrl-h or Ctrl-l to switch, Ctrl-g then z to zoom or restore, and
+Press Ctrl+h or Ctrl+l to switch, Ctrl+g then z to zoom or restore, and
 type `/quit` to close the focused chat. Failed panes stay visible for
-diagnosis. Press Ctrl-g then d to exit the workspace. The bundled tmux runs a separate
+diagnosis. Press Ctrl+g then d to exit the workspace. The bundled tmux runs a separate
 server without loading your tmux configuration. Disconnecting ends the
 workspace. Both chats run as your user in the same directory.
+
+| Key | In the input field |
+| --- | --- |
+| Enter | Send the message |
+| Alt+Enter | Start a new line, also Shift+Enter where the terminal reports it |
+| Up, Down | Move between lines, then bring back earlier messages of this chat |
+| Ctrl+Left, Ctrl+Right | Move by words |
+| Ctrl+A, Ctrl+E | Move to the start or the end of the line |
+| Ctrl+W, Ctrl+U, Ctrl+K | Delete the word before the cursor, or the line up to it or after it |
+| Ctrl+Z, Ctrl+Y | Undo and redo |
+| Ctrl+C | Clear the text, or leave the chat when there is none |
+
+A pasted text stays one message, also with several lines, up to 64 KiB. Wait for the
+field before you paste. While the agent works, the terminal itself collects what you
+type. It sends each finished line afterwards and cuts lines after 4095 bytes. The chat
+keeps earlier messages only until it ends.
 
 On a terminal, each tool call is a cell with its command, its status and a
 short excerpt of the result. Patches appear as a diff. `/show` prints the full
 result of the last call. The line above the input shows the model, the size
 of the context and the estimated cost. When the context is full, `/forget`
-removes the last turn from the chat and leaves all files as they are. Ctrl-C
-stops the chat, its guest and its local model. Set `NO_COLOR=1` for output
-without colors.
+removes the last turn from the chat and leaves all files as they are. While the
+agent works, Ctrl+C stops the chat, its guest and its local model. Set
+`NO_COLOR=1` for output without colors.
 
 Redirect chat stderr to collect full JSON measurement lines. On a
 terminal, each turn shows compact timing, call and token counts.

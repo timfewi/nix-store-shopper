@@ -16,6 +16,9 @@ priv fn terminal_width() -> u64 needs { std.sys.Tty, std.sys.Fs } {
 
 priv fn colorful() -> bool needs { std.sys.Env } { std.sys.Env.var_non_empty("NO_COLOR").is_none() && std.sys.Env.var("TERM") != .Some("dumb") }
 
+/// A simple terminal cannot move the cursor, so it sends whole lines like a script.
+priv fn field_usable() -> bool needs { std.sys.Env, std.sys.Stdio } { std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Env.var("TERM") != .Some("dumb") }
+
 priv fn compact(tokens: u64) -> str {
     if tokens < 1000 { "$tokens" } else if tokens < 1_000_000 { "${tokens / 1000}.${tokens % 1000 / 100}k" } else { "${tokens / 1_000_000}.${tokens % 1_000_000 / 100_000}M" }
 }
@@ -119,7 +122,7 @@ priv fn report_interrupt(label: Label) needs { Meter, Screen, std.sys.Clock } {
 
 /// Handle Ctrl-C and its relatives. Every other task blocks them, so a session that cannot see them ends at once.
 /// A reader that stopped reading can hold the report up, but never the end of the processes behind the chat.
-priv fn watch(label: Label, token: std.tasks.CancelToken) needs { Meter, Screen, Cleanup, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn watch(label: Label, token: std.tasks.CancelToken) needs { Desk, Meter, Screen, Cleanup, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let code: u8 = 130
     let trouble = ""
     provide { std.sys.Signals.Live } {
@@ -133,6 +136,7 @@ priv fn watch(label: Label, token: std.tasks.CancelToken) needs { Meter, Screen,
         if !signalled { return }
         Meter.note(.Halt)
     }
+    Desk.release()
     scope {
         let report = fork {
             if !trouble.is_empty() { Screen.notice(trouble) }
@@ -146,7 +150,7 @@ priv fn watch(label: Label, token: std.tasks.CancelToken) needs { Meter, Screen,
     }
 }
 
-priv fn chat(args: Vec<str>, unit: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys, std.sys.Signals } fails { std.sys.IoError } {
+priv fn chat(args: Vec<str>, unit: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys, std.sys.Signals, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { std.sys.IoError } {
     let options = parse_options(args) catch {
         Trouble { text } => {
             std.sys.Stdio.eprintln(safe_output("Error: $text"))
@@ -155,17 +159,19 @@ priv fn chat(args: Vec<str>, unit: str) -> u8 needs { std.sys.Process, std.sys.F
     }
     let _ = Posix.umask(0o022)
     let label = Label { model: options.model.clone(), mode: mode_name(options.mode), plain: options.plain, tools: session_tools(options) }
-    provide { LiveMeter, LiveCleanup } {
+    provide { LiveMeter, LiveCleanup, LiveDesk } {
         if std.sys.Stdio.is_tty(1) {
-            provide { CellScreen(colorful(), !unit.is_empty()) } { watched(options, unit, label)? }
+            provide { CellScreen(colorful(), !unit.is_empty()) } {
+                if field_usable() { provide { FieldInput(colorful()) } { watched(options, unit, label)? } } else { provide { LineInput } { watched(options, unit, label)? } }
+            }
         } else {
-            provide { PlainScreen(options.model == "local" && unit.is_empty(), options.mode != Mode.Host) } { watched(options, unit, label)? }
+            provide { PlainScreen(options.model == "local" && unit.is_empty(), options.mode != Mode.Host) } { provide { LineInput } { watched(options, unit, label)? } }
         }
     }
 }
 
 /// This task blocks the signals before another one starts, so they wait for the watcher.
-priv fn watched(options: Options, unit: str, label: Label) -> u8 needs { Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys, std.sys.Signals } fails { std.sys.IoError } {
+priv fn watched(options: Options, unit: str, label: Label) -> u8 needs { Desk, Keyboard, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys, std.sys.Signals } fails { std.sys.IoError } {
     let blocked = std.sys.Signals.open([.Int, .Term, .Hup])?
     let trouble = ""
     scope {
@@ -204,7 +210,7 @@ priv fn outline_for(options: Options, target: Target, session: str) -> Outline {
     }
 }
 
-priv fn chat_model(options: Options, unit: str) -> () needs { Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+priv fn chat_model(options: Options, unit: str) -> () needs { Keyboard, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
     // Only a session with its own directory has to have a private state directory.
     if options.mode != Mode.Host || options.model == "local" { let _ = clean_state()? } else { remove_abandoned(state_directory()) ?? () }
     for file in options.files { let _ = project_file(file)? }
@@ -228,7 +234,7 @@ priv fn chat_model(options: Options, unit: str) -> () needs { Meter, Screen, Cle
 }
 
 /// Only a server that the user named may be reached without encryption or in a private network.
-priv fn chat_remote(options: Options, unit: str, target: Target, session: str) -> () needs { Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+priv fn chat_remote(options: Options, unit: str, target: Target, session: str) -> () needs { Keyboard, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
     let own = target.provider.custom
     let config = http.ClientReactorConfig { allow_http: own, allow_private_ips: own }
     let outline = outline_for(options, target, session)
@@ -260,7 +266,7 @@ priv fn open_guest(options: Options, budget: str) -> Guest needs { Cleanup, std.
     guest
 }
 
-priv fn chat_guest(options: Options, unit: str, outline: Outline) -> () needs { Model, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, Posix } fails { std.sys.IoError, Trouble } {
+priv fn chat_guest(options: Options, unit: str, outline: Outline) -> () needs { Keyboard, Model, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, Posix } fails { std.sys.IoError, Trouble } {
     if !unit.is_empty() {
         provide { NoKernel } { diagnose(options, unit, outline)? }
         return
@@ -291,19 +297,18 @@ priv fn chat_guest(options: Options, unit: str, outline: Outline) -> () needs { 
     }
 }
 
-priv fn next_prompt(mut talk: Talk, mut hands: Hands, spent: Spent) -> Option<str> needs { Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Tty } fails { std.sys.IoError } {
+priv fn next_prompt(mut talk: Talk, mut hands: Hands, spent: Spent) -> Option<str> needs { Keyboard, Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { std.sys.IoError } {
     loop {
-        Screen.prompt(footer(hands.options, spent), terminal_width())
-        let .Some(line) = next_line()? else { return .None }
-        if line == "/quit" || line == "/exit" { return .None }
-        if line.is_empty() { continue }
-        if !line.starts_with("/") { return .Some(line) }
-        if line == "/show" { Screen.show() } else { Screen.say(if line == "/forget" { forget_turn(mut talk, mut hands) } else { local_action(line) }) }
+        let .Some(line) = Keyboard.read(footer(hands.options, spent))? else { return .None }
+        let command = line.trim().clone()
+        if command == "/quit" || command == "/exit" { return .None }
+        if !command.starts_with("/") { return .Some(line) }
+        if command == "/show" { Screen.show() } else { Screen.say(if command == "/forget" { forget_turn(mut talk, mut hands) } else { local_action(command) }) }
     }
 }
 
 /// A failed turn ends piped input with an error, and so does a result that could not be saved until the end. A person at the keyboard can read the reason and go on.
-priv fn converse(mut talk: Talk, mut hands: Hands, skills: Vec<Skill>) -> () needs { Model, Kernel, Meter, Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Tty } fails { std.sys.IoError, Trouble } {
+priv fn converse(mut talk: Talk, mut hands: Hands, skills: Vec<Skill>) -> () needs { Keyboard, Model, Kernel, Meter, Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Tty } fails { std.sys.IoError, Trouble } {
     let options = hands.options.clone()
     let label = Label { model: options.model.clone(), mode: mode_name(options.mode), plain: options.plain, tools: hands.tools.clone() }
     let spent = Spent {}

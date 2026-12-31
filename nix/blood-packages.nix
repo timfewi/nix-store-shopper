@@ -8,7 +8,7 @@ pkgs.runCommand "blood-packages"
       pkgs.gitMinimal
     ];
     outputHashMode = "recursive";
-    outputHash = "sha256-uI2sJoEaP4vFKG31M9WZRRjDLi+hgFvYhz+lwkQYZgk=";
+    outputHash = "sha256-aojGsso+uHhXMeczfxpCnyC2fMTcEL9kvBZRiom61Hg=";
     GIT_SSL_CAINFO = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
     BLOOD_STD_STORE = "${blood}/libexec/blood/std-store";
     BLOOD_TOOLCHAIN_AUTO = "0";

@@ -4,6 +4,8 @@ priv const HELP: str = """
 shopper  |  Linux coding lab
   /system    /cluster    /network    /inference    /budget
   /inspect UNIT.service    /show    /forget    /help    /quit
+  Enter sends, Alt+Enter starts a new line, Up and Down bring back messages
+  Ctrl+C clears the text and leaves when there is none
 CLI: panes [offline|local]
      providers | skills | inspect UNIT.service | budget | system | cluster | inference | network
      chat MODEL [--plain] [--edit] [--memory] [--fly] [--nix] [--skill NAME] [FILE ...]
@@ -45,22 +47,20 @@ priv fn next_line() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoErr
     .Some((bytes.to_str() ?? "").trim())
 }
 
-priv fn prompt(label: str) -> Option<str> needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+/// The commands that need no model.
+priv fn local_commands() needs { Keyboard, Screen, std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     loop {
-        if std.sys.Stdio.is_tty(1) {
-            let esc = std.text.from_scalar(27)
-            std.sys.Stdio.write_out("\n${esc}[1;36mshopper${esc}[0m  $label  › ")?
-        }
-        let .Some(line) = next_line()? else { return .None }
-        if line == "/quit" || line == "/exit" { return .None }
-        if line.is_empty() { continue }
-        if !line.starts_with("/") { return .Some(line) }
-        std.sys.Stdio.write_out("${safe_output(local_action(line))}\n")?
+        let .Some(line) = Keyboard.read("local · /help")? else { return }
+        let command = line.trim().clone()
+        if command == "/quit" || command == "/exit" { return }
+        Screen.say(if command.starts_with("/") { local_action(command) } else if service_name(command) { inspect(command) } else {
+            "Start chat MODEL for free-form prompts. Local commands begin with /."
+        })
     }
 }
 
 /// Commands that need a model or the installed files. A mistake of the user is explained in one line.
-priv fn agent(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError } {
+priv fn agent(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { std.sys.IoError } {
     let memory = args.len() > 2 && args[args.len() - 1] == "--memory"
     let rest = args.slice(1, if memory && args[0] != "chat" { args.len() - 1 } else { args.len() })
     try {
@@ -90,17 +90,18 @@ priv fn agent(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys
     }
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError } {
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { std.sys.IoError } {
     if args.is_empty() {
         std.sys.Stdio.write_out("$HELP\nLocal mode  ·  no model  ·  type /help for commands\n${budget()}\n")?
-        loop {
-            let .Some(line) = prompt("local")? else { return 0 }
-            if service_name(line) {
-                std.sys.Stdio.write_out("${safe_output(inspect(line))}\n")?
-            } else {
-                std.sys.Stdio.write_out("Start chat MODEL for free-form prompts. Local commands begin with /.\n")?
+        if std.sys.Stdio.is_tty(1) {
+            std.sys.Stdio.write_out("\n")?
+            provide { CellScreen(colorful(), false), LiveDesk } {
+                if field_usable() { provide { FieldInput(colorful()) } { local_commands()? } } else { provide { LineInput } { local_commands()? } }
             }
+        } else {
+            provide { PlainScreen(false, false) } { provide { LineInput } { local_commands()? } }
         }
+        return 0
     }
     if args[0] == "panes" { return panes(args)? }
     if args.len() == 1 && args[0] == "guest" { return guest()? }
@@ -123,7 +124,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.F
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals } {
     std.sys.Process.ignore_sigpipe()
     try {
-        provide { std.tasks.PoolTasks, Posix, nix_store_shopper.openssl.Sys } { run(std.os.args())? }
+        provide { std.tasks.PoolTasks, Posix, nix_store_shopper.openssl.Sys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } { run(std.os.args())? }
     } catch {
         std.sys.IoError { kind, path } => {
             std.sys.Stdio.eprintln("I/O failure: $path (${kind.message()})")

@@ -29,7 +29,7 @@ Inside `cli/src/`:
 | `providers/network/` | Requests with streaming and retries, HTTPS and TLS |
 | `sandbox/host/` | A guest session on the host: the copy of the project, the kernel process with its budget and ledger, patches and cleanup |
 | `sandbox/guest/` | The guest agent and its side of the RLM kernel |
-| `terminal/` | Output for people and scripts, and panes |
+| `terminal/` | Output for people and scripts, the input field and panes |
 | `tests/` | Tests of the whole program and their helpers. Those in `tests/vm/` start guests. |
 
 All folders share the namespace `nix_store_shopper`, so moving a file changes no
