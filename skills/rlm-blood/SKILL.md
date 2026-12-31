@@ -39,16 +39,16 @@ pub fn main(ctx: [u8]) -> u64 { ctx.find(0, ctx.len(), "ERR ") }
 4. `slice` from 4 to 12 shows `ERR disk`. `ask` with the same range puts it to a
    fresh model that sees nothing else and has no tools.
 
-A search without a match returns the upper bound, here the length of the text.
-The first cell is then empty. Check an offset before you slice. A slice holds at
+Without a match `find` and `find_byte` return the upper bound, here the length of
+the text. The first cell is then empty. Check an offset before you slice. A slice holds at
 most 4096 bytes and both ends must lie between characters. Cells keep nothing, so
 write an offset that you need again into the next one.
 
 ## Write a cell
 
-A cell has a `main` that takes the text and returns `u64` or `[u8]`. This one counts
-the lines that start with `ERR ` and have at least eight bytes without the spaces
-at their ends:
+A cell has a `main` that returns `u64` or `[u8]`. It takes the text, or nothing when
+it needs none. This one counts the lines that start with `ERR ` and have at least
+eight bytes without the spaces at their ends:
 
 ```blood
 fn wanted(line: [u8]) -> bool { line.starts_with("ERR ") && line.trim_ascii().len() >= 8 }
@@ -63,10 +63,11 @@ pub fn main(ctx: [u8]) -> u64 {
 }
 ```
 
-- Types are `u64`, `u8`, `bool`, `[u8]` and `str`. There are functions, recursion,
-  `let`, `if`, `while`, `loop`, `for`, `break`, `continue` and `return`.
-- There are no lists, structs, options, signed numbers, imports, files, output
-  or `test` blocks. Use `blood run FILE.blood` in bash for a full program.
+- Types are `u64`, `u8`, `bool`, `[u8]`, `str` and `Option` of a number or `bool`.
+  There are functions, recursion, `let`, `if`, `match`, `while`, `loop`, `for`,
+  `break`, `continue` and `return`.
+- There are no lists, signed numbers, imports, files, output or `test` blocks,
+  and structs only as errors. Use `blood run FILE.blood` in bash for a full program.
 - Give a text literal its type: `let mark: [u8] = b"ERR "`. `c.to_u64()` is the
   value of a byte. For a digit check `c >= '0' && c <= '9'` first and then use
   `(c - '0').to_u64()`.
@@ -75,6 +76,41 @@ pub fn main(ctx: [u8]) -> u64 {
   whole UTF-8 characters. A cell cannot build a new text. More than 64 KiB is an
   error, and the middle of a result above 8000 bytes is left out. Return offsets if
   a line can be that long.
+
+## Handle what is missing
+
+A function can return an `Option`, and `??` gives the value for `.None`. This cell adds
+up lines such as `ms=40` and skips those without a whole number of at most 19 digits,
+which always fits. For the text `ms=40\nms=x\nms=2\n` the result is 42.
+
+```blood
+fn number(text: [u8]) -> Option<u64> {
+    if text.is_empty() || text.len() > 19 { return .None }
+    let value: u64 = 0
+    for c in text {
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_u64()
+    }
+    .Some(value)
+}
+pub fn main(ctx: [u8]) -> u64 {
+    let total: u64 = 0
+    let at: u64 = 0
+    while at < ctx.len() {
+        let line = ctx[at..ctx.next_line(mut at)].trim_ascii()
+        if line.starts_with("ms=") { total += number(line[3..line.len()]) ?? 0 }
+    }
+    total
+}
+```
+
+- `ctx.rfind("ERR ")` and `ctx.rfind_byte('\n')` search from the end. They take no range
+  and return an `Option`. `let at = ctx.rfind("ERR ") ?? return ctx[0..0]` ends the cell
+  when there is no match.
+- To say why something failed, declare `struct Bad { at: u64 }` with numbers or
+  `bool`, write `fails { Bad }` behind the result type and `fail Bad { at: 3 }` in the
+  function. Its caller uses `??`, `?` or `f(x) catch { Bad { at } => at }`.
+- `main` cannot fail or return an `Option`. It handles every error itself.
 
 ## Let a model judge many places
 
@@ -95,7 +131,7 @@ pub fn main(ctx: [u8]) -> [u8] {
 
 - Each question costs one sub-query, like the tool `ask`. Count the places first.
   A cell without a sub-query left ends with `HostError`, and its earlier answers
-  are lost.
+  are lost. Neither `??` nor `catch` works on `ask`.
 - A question holds up to 2 KiB and its text up to 64 KiB, so a cell can also ask
   about a longer part than the tool.
 - Ask for one word and compare its start. A model can add a full stop or more.

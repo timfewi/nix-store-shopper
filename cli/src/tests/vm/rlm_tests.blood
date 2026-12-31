@@ -126,14 +126,31 @@ test "the examples of the rlm-blood skill give the results that it names" {
         let _ = shell(mut m, "printf '✓\\nERR disk\\nok\\n' > app.log")?
         assert rlm_call(mut m, "load", "/work/app.log")?.text.starts_with("Loaded 16 bytes in 3 lines.")
         let parts = guide.split("```blood\n")
-        assert parts.len() == 5
+        assert parts.len() == 6
         m.opinion = "yes"
-        let results: Vec<(u64, str)> = [(1, "ERR disk"), (2, "4"), (3, "1"), (4, "ERR disk")]
+        let results: Vec<(u64, str)> = [(1, "ERR disk"), (2, "4"), (3, "1"), (5, "ERR disk")]
         for (at, result) in results {
             let cell = parts[at].split("\n```")[0].clone()
             assert rlm_call(mut m, "execute", object([("code", quote(cell))]))?.text.starts_with("$result\n[exit 0")
         }
         assert m.prompts.len() == 1 && m.prompts[0].contains("ERR disk")
+        let _ = shell(mut m, "printf 'ms=40\\nms=x\\nms=2\\n' > times")?
+        let _ = rlm_call(mut m, "load", "times")?
+        let sum = parts[4].split("\n```")[0].clone()
+        assert rlm_call(mut m, "execute", object([("code", quote(sum))]))?.text.starts_with("42\n[exit 0")
+        for (search, result) in [("rfind(\"ERR \")", "99"), ("rfind(\"ms=\")", "11"), ("rfind_byte('\\n')", "15"), ("rfind_byte('!')", "99")] {
+            let last = "pub fn main(ctx: [u8]) -> u64 { let at = ctx.$search ?? return 99; at }"
+            assert rlm_call(mut m, "execute", object([("code", quote(last))]))?.text.starts_with("$result\n[exit 0")
+        }
+        let _ = shell(mut m, "printf 'ms=10000000000000000000\\nms=9999999999999999999\\n' > times")?
+        let _ = rlm_call(mut m, "load", "times")?
+        assert rlm_call(mut m, "execute", object([("code", quote(sum))]))?.text.starts_with("9999999999999999999\n[exit 0")
+        let reason = "struct Bad { at: u64 }\nfn f() -> u64 fails { Bad } { fail Bad { at: 3 } }\npub fn main() -> u64 { f() catch { Bad { at } => at } }"
+        assert rlm_call(mut m, "execute", object([("code", quote(reason))]))?.text.starts_with("3\n[exit 0")
+        for handled in ["?? ctx", "catch { _ => ctx }"] {
+            let uncaught = "pub fn main(ctx: [u8]) -> [u8] { ask(b\"Why?\", ctx) $handled }"
+            assert rlm_call(mut m, "execute", object([("code", quote(uncaught))]))?.text.starts_with("SourceError: ") && m.prompts.len() == 1
+        }
         assert shell(mut m, "printf 'ERR disk' > app.log")?.code == 0
         let script = guide.split("```sh\n")[1].split("\n```")[0].clone()
         assert shell(mut m, script)?.text.starts_with("load 8\nfind 0\nend 8\nquote ERR disk\nrest \nlines 0\n[exit 0")

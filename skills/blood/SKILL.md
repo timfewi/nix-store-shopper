@@ -62,4 +62,5 @@ Keep dependency changes separate. `blood pkg add`, `remove`, `update` and
 
 For a trusted script use `blood run FILE.blood`. Keep functions that you need
 again in a small package with tests and run `blood test`. The cells of the
-`execute` tool are a subset of Blood without lists, structs and effects.
+`execute` tool are a subset of Blood without lists and effects. Their structs can
+only be errors.
