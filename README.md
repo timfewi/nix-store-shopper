@@ -167,8 +167,9 @@ workspace. Both chats run as your user in the same directory.
 | Ctrl+C | Clear the text, or leave the chat when there is none |
 
 In the list of providers or models, type to search, take a line with Enter and go back
-with Esc. A line is a command only if it starts with a known one, so a message
-can begin with a path such as `/work/app.log`.
+with Esc. A line is a command if it starts with a known one or is a single word such as
+`/hlep`, which the chat reports as unknown. A message can begin with a path such as
+`/work/app.log`.
 
 A pasted text stays one message, also with several lines, up to 64 KiB. Wait for the
 field before you paste. While the agent works, the terminal itself collects what you

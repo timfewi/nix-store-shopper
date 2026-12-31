@@ -231,12 +231,13 @@ priv fn arrange(mut talk: Talk, mut hands: Hands, setting: Setting, target: Targ
 }
 
 /// The model of the last choice. When it cannot be used any more, the chat starts without one and can connect another.
+/// Its name can hold the login by now, so the notice does not repeat it.
 priv fn first_model(options: Options) -> str needs { Screen, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let model = if options.model.is_empty() { remembered_model() } else { options.model.clone() }
     try { let _ = target_named(model)? } catch {
         Trouble { text } => {
             if !options.model.is_empty() { fail Trouble { text } }
-            Screen.notice("$model: $text")
+            Screen.notice("The model of the last chat cannot be used. $text")
             model = ""
         }
     }
@@ -247,7 +248,7 @@ priv fn chat_model(given: Options, unit: str) -> () needs { Keyboard, Meter, Scr
     // Only a session with its own directory has to have a private state directory.
     if (given.mode != Mode.Host && !given.usual) || given.model == "local" { let _ = clean_state()? } else { remove_abandoned(state_directory()) ?? () }
     let options = Options { model: first_model(given)?, ..given.clone() }
-    for file in options.files { refuse_keys(project_file(file)?)? }
+    for file in options.files { let _ = open_file(file)? }
     let budget = if options.plain || !std.os.linux() { "" } else { budget() }
     let setting = Setting { skills: select_skills(options.skills)?, budget, session: std.enc.hex_str(std.sys.Random.bytes(16) ?? []), unit: unit.clone(), named: !given.model.is_empty() }
     let talk = Talk { outline: Outline { model: "", system: "", tools: [] }, calls: 0 }

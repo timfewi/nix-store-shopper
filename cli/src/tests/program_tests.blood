@@ -301,10 +301,19 @@ test "a script ends when it does not get the model that it asks for" {
         std.sys.write_text("${bench.root}/.config/nix-store-shopper/providers.json", "{\"lab\":{\"url\":\"http://127.0.0.1:9/v1\",\"key\":\"LAB_KEY\"}}")?
         let keys = "[{\"name\":\"LAB_KEY\",\"server\":\"http://127.0.0.1:9\",\"key\":\"secret\"}]"
         std.sys.write_text("${bench.root}/.config/nix-store-shopper/keys.json", keys)?
-        for (lines, reason) in [("/login\nlab\ntyped-key\n", "A script cannot sign in"), ("/model nowhere/a\ntyped-key\n", "Unknown provider nowhere"), ("/model\n\ntyped-key\n", "did not choose"), ("/logout\n99\ntyped-key\n", "did not choose")] {
+        for (lines, reason) in [("/login\nlab\ntyped-key\n", "A script cannot sign in"), ("/model nowhere/a\ntyped-key\n", "Unknown provider nowhere"), ("/model lab/secret\ntyped-key\n", "holds your login for lab"), ("/model\n\ntyped-key\n", "did not choose"), ("/logout\n99\ntyped-key\n", "did not choose")] {
             let run = run_plainly(bench, "offline", ["--plain"], lines)?
             assert run.code == 1 && run.err.contains(reason) && !run.out.contains("typed-key") && !run.out.contains("Offline turn")
         }
+        let hidden = run_plainly(bench, "lab/secret", ["--plain"], "hello\n")?
+        assert hidden.code == 1 && hidden.err.contains("The model of the last chat cannot be used. The name of this model holds your login for lab") && !hidden.err.contains("secret") && !hidden.out.contains("secret")
+        std.sys.write_text("${bench.root}/.config/nix-store-shopper/keys.json", keys.replace("\"secret\"", "\"two words\""))?
+        for (model, lines) in [("lab/small", "hello\n"), ("offline", "/model lab/small\nhello\n")] {
+            let unusable = run_plainly(bench, model, ["--plain"], lines)?
+            assert unusable.code == 1 && unusable.err.contains("The login for lab holds characters that cannot be sent") && !unusable.out.contains("hello") && !unusable.err.contains("two words")
+        }
+        assert std.sys.Fs.read_text("${bench.root}/.config/nix-store-shopper/settings.json")?.contains("offline")
+        std.sys.write_text("${bench.root}/.config/nix-store-shopper/keys.json", keys)?
         let left = run_plainly(bench, "lab/small", ["--plain"], "/logout\n1\nhello\n")?
         assert left.code == 1 && left.out.contains("LAB_KEY for http://127.0.0.1:9 is removed.") && left.err.contains("No model is connected")
         std.sys.write_text("${bench.root}/.config/nix-store-shopper/keys.json", keys)?
@@ -337,6 +346,23 @@ test "chats that remove a key at the same time keep what the others did" {
         let run = finish_chat(start_program(bench, "/bin/sh", ["-c", script, bench.program.clone()], [])?, "")?
         assert std.text.count(run.out, " is removed.") == 8
         assert std.sys.Fs.read_text("${bench.root}/.config/nix-store-shopper/keys.json")? == "[${keys[0]}]\n"
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "a selected file that becomes the one with the keys is closed to the model" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let keys = "${bench.root}/.config/nix-store-shopper/keys.json"
+        std.sys.Fs.make_dir_all("${bench.root}/.config/nix-store-shopper")?
+        std.sys.write_text(keys, "[{\"name\":\"KEY\",\"server\":\"https://lab\",\"key\":\"secret\"}]")?
+        let script = "{ echo first; until grep -q 'turn 1' ../out; do sleep 0.05; done; ln -f ../.config/nix-store-shopper/keys.json value; echo second; } | \"$$0\" chat offline value > ../out"
+        let run = finish_chat(start_program(bench, "/bin/sh", ["-c", script, bench.program.clone()], [])?, "")?
+        let shown = std.sys.Fs.read_text("${bench.root}/out")?
+        assert run.code == 0 && shown.contains("[read] Offline turn 1") && shown.contains("Offline turn 2") && !shown.contains("secret")
+        let named = finish_chat(start_program(bench, bench.program, ["chat", "offline", "value"], [])?, "")?
+        assert named.code == 1 && named.err.contains("holds your API keys or login, so no model gets it")
     }
 }
 
@@ -455,7 +481,7 @@ priv fn sign_in_story(bench: Bench, directory: str) needs { std.sys.Process, std
     send_keys(bench, ["other"])?
     expect(!screen_with(bench, "› •••••")?.contains("other"), "a hidden key")?
     send_keys(bench, ["Enter"])?
-    expect(!screen_with(bench, "The key was not saved. The provider answered with status 401: wrong key [hidden]")?.contains("other"), "a refused key that the answer quotes and the screen hides")?
+    expect(!screen_with(bench, "The key was not saved. The provider answered with status 401: wrong key •••")?.contains("other"), "a refused key that the answer quotes and the screen hides")?
     expect(!std.sys.Fs.exists("$directory/keys.json")?, "no stored key that was refused")?
     let _ = screen_with(bench, "Your message was not sent")?
 
@@ -493,11 +519,12 @@ priv fn sign_in_story(bench: Bench, directory: str) needs { std.sys.Process, std
     send_keys(bench, ["/login", "Enter", "none", "Enter", "secret", "Enter"])?
     expect(!screen_with(bench, "Nothing in the list matches.")?.contains("secret"), "no key in the search")?
     send_keys(bench, ["C-c", "secret", "Enter"])?
-    expect(!screen_with(bench, "› /login\nno model · /help\n›")?.contains("secret"), "nothing typed right after a line that matched nothing")?
+    let given_up = "› /login\n\nWhat you typed after it was not sent.\n\nno model · /help\n"
+    expect(!screen_with(bench, "$given_up›")?.contains("secret"), "a notice instead of what was typed right after a line that matched nothing")?
     send_keys(bench, ["/login", "Enter", "none", "Enter", "C-c", "secret", "Enter"])?
-    expect(!screen_with(bench, "› /login\nno model · /help\n› /login\nno model · /help\n›")?.contains("secret"), "a list that closes after keys that were typed ahead")?
+    expect(!screen_with(bench, "${given_up.repeat(2)}›")?.contains("secret"), "a list that closes after keys that were typed ahead")?
     send_keys(bench, ["/login", "Enter", "C-c", "draft", "Enter"])?
-    let _ = screen_with(bench, "What you typed after it was not sent.")?
+    let _ = screen_with(bench, "${given_up.repeat(3)}›")?
     send_keys(bench, ["/login", "Enter", "lab", "Enter", "secret", "Enter", "large", "Enter", "all at once", "Enter"])?
     expect(!screen_with(bench, "• large heard 1")?.contains("secret"), "a key that is typed ahead and stays hidden")?
 
@@ -523,16 +550,51 @@ priv fn sign_in_story(bench: Bench, directory: str) needs { std.sys.Process, std
     let _ = tmux(bench, ["kill-server"])?
 
     std.sys.write_text("$directory/providers.json", providers)?
+    std.sys.write_text("$directory/keys.json", stored.replace("\"secret\"", "\"two words\""))?
+    std.sys.write_text("$directory/settings.json", "{\"model\":\"lab/large\"}")?
+    open_terminal(bench, " --plain")?
+    let _ = screen_with(bench, "The model of the last chat cannot be used.")?
+    send_keys(bench, ["kept", "Enter"])?
+    let _ = screen_with(bench, "Name a model as PROVIDER/MODEL")?
+    std.sys.write_text("$directory/keys.json", stored)?
+    send_keys(bench, ["lab/large", "Enter"])?
+    let _ = screen_with(bench, "• large heard 1")?
+    send_keys(bench, ["/quit", "Enter"])?
+    let _ = screen_with(bench, "ended")?
+    let _ = tmux(bench, ["kill-server"])?
+
     std.sys.write_text("$directory/keys.json", stored.replace("\"secret\"", "\"revoked\""))?
     open_terminal(bench, " chat lab/large --plain")?
     send_keys(bench, ["old key", "Enter"])?
-    expect(!screen_with(bench, "01: wrong key [hidden]")?.contains("revoked"), "a stored key that is refused and stays hidden")?
+    expect(!screen_with(bench, "01: wrong key •••")?.contains("revoked"), "a stored key that is refused and stays hidden")?
     send_keys(bench, ["/login", "Enter", "lab", "Enter", "secret", "Enter"])?
     let _ = screen_with(bench, "Choose a model")?
     send_keys(bench, ["Escape"])?
     let _ = screen_with(bench, "The chat goes on with lab/large.")?
     send_keys(bench, ["new key", "Enter"])?
     let _ = screen_with(bench, "• large heard 1")?
+    send_keys(bench, ["/quit", "Enter"])?
+    let _ = screen_with(bench, "ended")?
+    let _ = tmux(bench, ["kill-server"])?
+
+    std.sys.write_text("$directory/keys.json", stored.replace("\"secret\"", "\"revoked\""))?
+    open_terminal(bench, " chat lab/secret-1 --plain")?
+    let _ = screen_with(bench, "lab/secret-1 · /help\n›")?
+    send_keys(bench, ["/login", "Enter", "lab", "Enter", "secret", "Enter", "secret-2", "Enter", "typed-key", "Enter"])?
+    let refused = screen_with(bench, "No model is connected now.\n\nno model · /help\n›")?
+    expect(refused.contains("The name of this model holds your login for lab\n\nWhat you typed after it was not sent.") && !refused.contains("typed-key"), "a chat that leaves its old connection after a refused choice")?
+    send_keys(bench, ["/quit", "Enter"])?
+    let _ = screen_with(bench, "ended")?
+    let _ = tmux(bench, ["kill-server"])?
+
+    std.sys.write_text("$directory/providers.json", "${std.text.strip_suffix(providers, "}") ?? ""},${std.text.strip_prefix(free, "{") ?? ""}")?
+    open_terminal(bench, " chat free/small --plain")?
+    let _ = screen_with(bench, "free/small · /help\n›")?
+    send_keys(bench, ["/login", "Enter", "lab", "Enter", "secret", "Enter", "secret-2", "Enter", "meant for it", "Enter"])?
+    expect(!screen_with(bench, "What you typed after it was not sent.\n\nThe chat goes on with free/small.")?.contains("meant for it"), "nothing for the provider in use that was meant for another")?
+    pause(400)
+    send_keys(bench, ["for free", "Enter"])?
+    let _ = screen_with(bench, "• small heard 1")?
     send_keys(bench, ["/quit", "Enter"])?
     let _ = screen_with(bench, "ended")?
     let _ = tmux(bench, ["kill-server"])?

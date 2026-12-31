@@ -135,16 +135,19 @@ priv fn expiry(token: str) -> u64 {
 /// Another address or an own key in the user's file never comes together with the login.
 priv fn signs_in(provider: Provider) -> bool { provider.name == "chatgpt" && provider.url == CHATGPT && provider.key.is_empty() }
 
+priv const CODEX_LOGIN: str = "auth.json"
+
 priv fn codex_directory() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("CODEX_HOME") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.codex" }
 
 /// The login of the Codex CLI. It is only read, because renewing it here would sign Codex out.
 priv fn subscription(mut target: Target) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Trouble } {
-    let path = "${codex_directory()}/auth.json"
+    let path = "${codex_directory()}/$CODEX_LOGIN"
     let absent = "Sign in with `codex login` to use a ChatGPT subscription"
     let doc = std.json.Doc.parse(std.sys.Fs.read_text(path) ?? "") ?? fail Trouble { text: absent }
     target.secret = text_at(doc.root(), ["tokens", "access_token"])
     target.account = text_at(doc.root(), ["tokens", "account_id"])
     if target.secret.is_empty() || target.account.is_empty() { fail Trouble { text: absent } }
+    if !sendable(target) { fail Trouble { text: "The login of the Codex CLI holds characters that cannot be sent. Renew it with `codex login`" } }
     let ends = expiry(target.secret)
     let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
     if ends != 0 && ends <= now { fail Trouble { text: "The ChatGPT login has expired. Start `codex` once to renew it" } }
@@ -157,6 +160,8 @@ priv fn connect_provider(name: str) -> Target needs { std.sys.Env, std.sys.Fs, s
     } else if !target.provider.key.is_empty() {
         target.secret = key_for(target.provider)? ?? fail Trouble { text: "Sign in to ${target.provider.name} with /login or set ${target.provider.key}" }
     }
+    if !sendable(target) { fail Trouble { text: "The login for ${target.provider.name} holds characters that cannot be sent" } }
+    if quotes_login(target, target.model) { fail Trouble { text: "The name of this model holds your login for ${target.provider.name}" } }
     target
 }
 
@@ -228,8 +233,35 @@ test "only the address of ChatGPT gets the login of Codex" {
             assert open.secret.is_empty() && open.account.is_empty() && !list_providers()?.contains("login of the Codex CLI")
             std.sys.Fs.remove(file)?
             let signed = connect_provider("chatgpt/gpt-5.4")?
-            assert signed.secret == "login" && signed.account == "me"
+            assert signed.secret == "login" && signed.account == "me" && access(signed.provider)?.ready
+            for (secret, account) in [("two words", "me"), ("login", "two words")] {
+                std.sys.write_text("$home/.codex/auth.json", "{\"tokens\":{\"access_token\":\"$secret\",\"account_id\":\"$account\"}}")?
+                assert (try connect_provider("chatgpt/gpt-5.4")) is .Err(_) && !access(signed.provider)?.ready
+            }
         }
+    }
+}
+
+test "no model has the login in its name, but a provider can have its own name as the login" {
+    provide { std.sys.Host } {
+        let place = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move place)
+        let home = place.path()
+        std.sys.Fs.make_dir_all("$home/.config/nix-store-shopper")?
+        std.sys.write_text("$home/.config/nix-store-shopper/providers.json", "{\"lab\":{\"url\":\"https://lab/v1\",\"key\":\"LAB_KEY\"},\"ollama\":{\"url\":\"http://127.0.0.1:9/v1\",\"key\":\"OLLAMA_KEY\"}}")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home), ("LAB_KEY", "lab/token"), ("OLLAMA_KEY", "ollama"), ("OPENAI_API_KEY", "two words")])?) } {
+            assert (try connect_provider("openai/gpt-5.4")) is .Err(e) && e.text == "The login for openai holds characters that cannot be sent"
+            let refused = try connect_provider("lab/token")
+            assert refused is .Err(e) && !e.text.contains("token")
+            assert (try connect_provider("lab/a-lab/token-b")) is .Err(_) && connect_provider("lab/other")?.secret == "lab/token"
+            let local = connect_provider("ollama/qwen")?
+            assert local.secret == "ollama" && harmless(["qwen", "a\u{1}b", ""], local) == ["qwen"]
+        }
+        let both = Target { provider: Provider { name: "chatgpt", ..standard_providers()[0].clone() }, model: "", secret: "token", account: "chat" }
+        assert harmless(["gpt", "token", "a-token", "a-chat"], both) == ["gpt"] && harmless(["chatgpt"], Target { secret: "chatgpt", ..both.clone() }).is_empty()
+        assert harmless(["gpt", "a-chatgpt"], Target { secret: "chatgpt", account: "", ..both.clone() }) == ["gpt", "a-chatgpt"]
+        assert harmless(["gpt"], Target { provider: Provider { name: "lab\nx", ..standard_providers()[0].clone() }, ..both.clone() }).is_empty()
+        for model in ["to\u{1}ken", "a\u{1}b"] { assert quotes_login(Target { account: "a\u{1}b", ..both.clone() }, model) }
     }
 }
 

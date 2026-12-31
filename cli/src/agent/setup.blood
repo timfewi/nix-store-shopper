@@ -112,7 +112,15 @@ priv fn log_in(current: str) -> Option<str> needs { Keyboard, Screen, std.sys.St
     store_key(provider, secret)?
     let checked = if offer.trouble.is_empty() { "Signed in to $name." } else { "The key for $name is stored but could not be checked." }
     Screen.say("$checked Only you can read ${config_directory()}/$KEY_FILE.")
-    let picked = pick_model(model_lines(provider, offer, current), name, true)?
+    // The key has changed, so a refused name must not leave the chat on its old connection. What follows it can be a key.
+    let picked = pick_model(model_lines(provider, offer, current), name, true) catch {
+        Trouble { text } => {
+            Screen.say(text)
+            drop_ahead()?
+            .None
+        }
+        _ => ?
+    }
     if picked.is_none() && connects(current) { .Some(current.clone()) } else { picked }
 }
 

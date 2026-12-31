@@ -28,9 +28,11 @@ priv fn refuse(text: str) -> str fails { Trouble } { fail Trouble { text: text.c
 
 priv fn parse_options(args: Vec<str>) -> Options fails { Trouble } {
     if args.is_empty() { refuse("Name a model. Run shopper providers for the known providers")? }
-    let o = Options { model: args[0].clone() }
+    // An option in the place of the model must keep its meaning, so the chat has no model yet.
+    let named = !args[0].starts_with("--")
+    let o = Options { model: if named { args[0].clone() } else { "" } }
     let modes: u64 = 0
-    let at: u64 = 1
+    let at: u64 = if named { 1 } else { 0 }
     while at < args.len() {
         let arg = args[at].clone()
         let next = if at + 1 < args.len() { args[at + 1].clone() } else { "" }
@@ -87,10 +89,11 @@ test "options select one mode and keep host access out of the guest" {
     assert o == Options { model: "claude-haiku-5-5", mode: .Shell, check: "just check", effort: "low", skills: ["blood", "rlm"], memory: true, files: ["a.nix"] }
     let refused: Vec<Vec<str>> = [
         [], ["m", "--shell", "--blood"], ["m", "--shell", "--shell"], ["m", "--shell", "--edit", "a"], ["m", "--shell", "--fly"], ["m", "--blood", "--edit", "a"], ["m", "--blood", "--fly"], ["m", "--nix-rlm", "--edit", "a"], ["m", "--nix-rlm", "--fly"], ["m", "--check", "x"],
-        ["m", "--shell", "--check"], ["m", "--shell", "--check", "--plain"], ["m", "--shell", "--host", "--plain"], ["m", "--host"], ["m", "--blood", "--plain"], ["m", "--effort", "huge"], ["m", "--effort"], ["m", "--yolo"],
+        ["m", "--shell", "--check"], ["m", "--shell", "--check", "--plain"], ["m", "--shell", "--host", "--plain"], ["m", "--host"], ["m", "--blood", "--plain"], ["m", "--effort", "huge"], ["m", "--effort"], ["m", "--yolo"], ["--yolo"], ["--shell", "--blood"],
     ]
     assert parse_options([""])? == Options { mode: .Blood, usual: true }
     assert parse_options(["", "--check", "make", "--memory"])? == Options { mode: .Blood, check: "make", memory: true }
+    for mode in ["--blood", "--shell", "--nix-rlm", "--plain"] { assert parse_options([mode.clone(), "--memory"])? == parse_options(["", mode.clone(), "--memory"])? }
     assert parse_options(["", "--shell"])? == Options { mode: .Shell } && parse_options(["", "a.nix"])? == Options { files: ["a.nix"] }
     for args in refused { assert (try parse_options(args)) is .Err(_) }
 }

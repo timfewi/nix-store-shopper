@@ -390,7 +390,7 @@ test "the seed holds current tracked files and never untracked or ignored ones" 
         std.sys.write_text("$root/untracked", "private\n")?
         std.sys.write_text("$root/ignored", "secret\n")?
         provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("XDG_CONFIG_HOME", root)?) } {
-            let absent = key_file()?
+            let absent = key_files()?
             for name in ["keys.json", "keys.json.new-1-2"] { assert holds_keys(absent, "$root/nix-store-shopper/$name", std.sys.Fs.lstat("$root/kept")?) }
             recheck_keys(root, ["nix-store-shopper/keys.json", "kept"])?
             save_config(KEY_FILE, "[]")?
@@ -414,7 +414,7 @@ test "the seed holds current tracked files and never untracked or ignored ones" 
                 discard("$base/one/seed")
             }
             run_shell(root, "ln -sf ../nested/again nix-store-shopper/keys.json")?
-            let earlier = key_file()?
+            let earlier = key_files()?
             run_shell(root, "echo '[{}]' > next; mv next nested/again; rm nix-store-shopper/keys.json; echo '[{}]' > nix-store-shopper/keys.json")?
             for name in ["nix-store-shopper/keys.json", "nested/again"] { assert holds_keys(earlier, "$root/$name", std.sys.Fs.lstat("$root/$name")?) }
             assert !holds_keys(earlier, "$root/kept", std.sys.Fs.lstat("$root/kept")?)
@@ -424,6 +424,24 @@ test "the seed holds current tracked files and never untracked or ignored ones" 
             assert unknown.is_none()
             discard("$root/nix-store-shopper")
         }
+        std.sys.Fs.make_dir_all("$root/codex")?
+        std.sys.write_text("$root/codex/auth.json", "{}\n")?
+        run_shell(root, "ln codex/auth.json nested/again")?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("CODEX_HOME", "$root/codex")?) } {
+            for name in ["codex/auth.json", "nested/again"] {
+                run_git(root, ["add", name.clone()])?
+                let refused: (str, u64) = seed_project(root, "$base/one") catch {
+                    Trouble { text } => (text, 0)
+                    std.sys.IoError { path, kind } => fail std.sys.io(kind, path)
+                }
+                let given: Option<()> = try refuse_keys("$root/$name")
+                assert refused.0.starts_with("Git tracks $root/$name, which holds your API keys or login") && given.is_none()
+                run_git(root, ["rm", "-q", "--cached", name.clone()])?
+                discard("$base/one/seed")
+            }
+        }
+        std.sys.Fs.remove("$root/nested/again")?
+        discard("$root/codex")
         assert seed_project("$root/nested", "$base/one")? == (root.clone(), 1)
         assert names_in("$base/one/seed") == ".gitignore edited kept link nested piped"
         assert std.sys.Fs.read_text("$base/one/seed/edited")? == "new\n"

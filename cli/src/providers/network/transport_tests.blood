@@ -71,7 +71,7 @@ test "a complaint never repeats the login" {
                 provide { LiveMeter, PlainScreen(false, false) } {
                     let answer = provide { RemoteModel(target) } { Model.answer(question(), [], .Prompt { text: "Hello" }, aloud) }
                     assert answer.stop == Stop.Error
-                    if aloud { assert answer.error.ends_with("bad key [hidden] of [hidden]") } else { assert !answer.error.contains("bad") && !answer.error.is_empty() }
+                    if aloud { assert answer.error.ends_with("bad key ••• of •••") } else { assert !answer.error.contains("bad") && !answer.error.is_empty() }
                 }
             }
         }
@@ -269,7 +269,7 @@ test "a request that does not fit is marked and an answer never hands out the lo
         }
     }
     provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, "${STREAM.replace("Grüße", "the key")}$STREAM_END")) } {
-        provide { LiveMeter, PlainScreen(false, false) } { for aloud in [true, false] { assert asked(aloud).0.text == "the [hidden]" } }
+        provide { LiveMeter, PlainScreen(false, false) } { for aloud in [true, false] { assert asked(aloud).0.text == "the •••" } }
     }
 }
 
@@ -279,7 +279,7 @@ test "the notice of a retry hides the login as a whole" {
             let _ = Model.answer(question(), [], .Prompt { text: "Hello" }, true)
         }
         let shown = std.sys.Stdio.Capture.stderr_text()?
-        assert shown.contains("[hidden]") && !shown.contains("aNext")
+        assert shown.contains("•••") && !shown.contains("aNext")
     }
 }
 
@@ -291,9 +291,9 @@ test "no error shows a login that the screen would put together" {
         provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config) } {
             provide { LiveMeter, PlainScreen(false, false) } {
                 let offer = request_listing(target)
-                assert offer.refused && offer.trouble == "The provider answered with status 401: Invalid [hidden]"
+                assert offer.refused && offer.trouble == "The provider answered with status 401: Invalid •••"
                 let answer = provide { RemoteModel(target) } { Model.answer(question(), [], .Prompt { text: "Hello" }, true) }
-                assert answer.stop == Stop.Error && answer.error.ends_with("Invalid [hidden]")
+                assert answer.stop == Stop.Error && answer.error.ends_with("Invalid •••")
             }
         }
     }
@@ -320,15 +320,19 @@ test "no model in the list of the Codex CLI names its login" {
 
 test "hiding the login never puts it together again" {
     let target = Target { secret: "key[", ..anthropic() }
-    assert without_login("a key[ b", target) == "a [hidden] b"
-    let twice = without_login("keykey[", target)
-    assert !without_login(twice, target).contains("key[")
-    assert without_login("[hidden]", Target { secret: "hidden", ..anthropic() }).is_empty()
-    for secret in ["401:", "401: [hidden]", "status"] {
-        let shown = complaint(401, "{\"error\":{\"message\":\"$secret is wrong\"}}", Target { secret: secret.clone(), ..anthropic() })
-        assert shown == "The provider answered with status 401."
+    assert without_login("a key[ b", target) == "a ••• b" && without_login("keykey[[", target) == "key•••["
+    assert without_login("The hidden file. Patch 42 passed.", Target { secret: "hidden", account: "42", ..anthropic() }) == "The ••• file. Patch ••• passed."
+    assert without_login("Ask anthropic", Target { secret: "anthropic", ..anthropic() }) == "Ask anthropic"
+    for (secret, account) in [("abc", "abcXYZ"), ("abcXYZ", "bcX"), ("abcX", "cXYZ"), ("XYZ", "abcX"), ("abcXYZ", "")] {
+        assert without_login("Account abcXYZ is wrong", Target { secret: secret.clone(), account: account.clone(), ..anthropic() }) == "Account ••• is wrong"
     }
-    assert complaint(401, "{\"error\":{\"message\":\"key is wrong\"}}", Target { secret: "key", ..anthropic() }) == "The provider answered with status 401: [hidden] is wrong"
+    assert shown_words("bad abc\u{1}XYZ123\nabcXYZ", Target { secret: "abcXYZ", account: "XYZ123", ..anthropic() }) == "bad ••• •••"
+    assert without_login("aaaa b", Target { secret: "aa", ..anthropic() }) == "••• b"
+    for secret in ["401:", "401", "status"] {
+        let shown = complaint(401, "{\"error\":{\"message\":\"$secret is wrong\"}}", Target { secret: secret.clone(), ..anthropic() })
+        assert shown == "The provider answered with status 401: ••• is wrong"
+    }
+    assert complaint(401, "{\"error\":{\"message\":\"key is wrong\"}}", Target { secret: "key", ..anthropic() }) == "The provider answered with status 401: ••• is wrong"
 }
 
 priv fn signs(wire: Wire, secret: str, account: str) -> bool {

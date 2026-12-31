@@ -103,6 +103,8 @@ priv struct Field {
     quiet: u64 = 0
     /// Ctrl+C or Ctrl+D came in the quiet time. The field closes when that is over.
     leaving: bool = false
+    /// Something typed in that time is gone.
+    dropped: bool = false
     /// The terminal answered what it can do.
     settled: bool = false
 }
@@ -257,7 +259,7 @@ priv fn added_bytes(key: tui.KeyEvent) -> u64 {
     empty.text().len()
 }
 
-/// `bytes` holds the text of a paste.
+/// The release of a key is no input. `bytes` holds the text of a paste.
 priv fn typed_in(event: terminal.Event, bytes: [u8]) -> Option<Typed> {
     match event {
         .Paste { span } => {
@@ -265,7 +267,7 @@ priv fn typed_in(event: terminal.Event, bytes: [u8]) -> Option<Typed> {
             raw.push_bytes(bytes[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()])
             .Some(.Text { text: std.bytes.Bytes.into_str_lossy(move raw) })
         }
-        .Key { code, mods, kind, .. } => .Some(.Key { key: tui.KeyEvent { code, mods, kind } })
+        .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { .None } else { .Some(.Key { key: tui.KeyEvent { code, mods, kind } }) }
         _ => .None
     }
 }
@@ -276,13 +278,15 @@ priv fn held_keys(key: tui.KeyEvent) -> u8 { key.mods % terminal.MOD_CAPS_LOCK }
 /// Ctrl+C and Ctrl+D.
 priv fn leaves(key: tui.KeyEvent) -> bool { held_keys(key) == terminal.MOD_CTRL && (key.code == 'c' || key.code == 'd') }
 
+priv fn gives_up(typed: Typed) -> bool { if typed is .Key { key } { leaves(key) } else { false } }
+
+/// Whether more than a wish to leave is lost with what this field did not take.
+priv fn loses_text(field: Field) -> bool { field.dropped || field.later.any { typed => !gives_up(typed) } }
+
 priv fn done(field: Field) -> bool { field.left || !field.sent.is_empty() }
 
 priv fn take_typed(mut field: Field, typed: Typed) {
-    if field.missed {
-        if typed is .Key { key } && leaves(key) { field.leaving = true }
-        return
-    }
+    if field.missed { return drop_typed(mut field, typed) }
     if done(field) {
         field.later.push(typed.clone())
         return
@@ -291,6 +295,10 @@ priv fn take_typed(mut field: Field, typed: Typed) {
         .Key { key } => press(mut field, key)
         .Text { text } => paste(mut field, std.bytes.of_str(text))
     }
+}
+
+priv fn drop_typed(mut field: Field, typed: Typed) {
+    if gives_up(typed) { field.leaving = true } else { field.dropped = true }
 }
 
 /// Start with what was typed before this field opened. True when that answers it already.
@@ -308,7 +316,7 @@ priv fn feed(mut field: Field, mut frame: tui.Runtime<u8>, bytes: [u8], now: u64
         if event is .DeviceAttrs { field.settled = true }
         if typed_in(event, frame.rx.view_of()) is .Some(typed) {
             if now < field.quiet {
-                if typed is .Key { key } && leaves(key) { field.leaving = true }
+                drop_typed(mut field, typed)
                 field.quiet = now + QUIET
             } else { take_typed(mut field, typed) }
         }
@@ -466,7 +474,10 @@ priv fn ask_line(place: std.sync.Mutex<Option<Field>>, move field: Field, title:
     open.later = swap_later(place, [])
     edit(mut open, title, color)?
     let _ = swap_later(place, open.later)
-    let answer = open.sent.remove(0) ?? return .None
+    let answer = open.sent.remove(0) ?? {
+        std.sync.Mutex.with(place) { mut kept => if std.mem.take(mut kept) is .Some(waiting) { kept = .Some(Field { dropped: open.dropped, ..waiting }) } }
+        return .None
+    }
     .Some(answer)
 }
 
@@ -491,7 +502,12 @@ priv layer FieldInput(color: bool): Keyboard needs { Desk, Screen, std.sys.Env, 
     fn secret(title: str) -> Option<str> fails { std.sys.IoError } { ask_line(place, Field { hidden: true, ..new_field() }, title, color)? }
     fn forget() -> bool fails { std.sys.IoError } {
         let waited = flush_terminal()?
-        !swap_later(place, []).is_empty() || waited
+        std.sync.Mutex.with(place) { mut kept =>
+            let .Some(field) = std.mem.take(mut kept) else { return waited }
+            let dropped = loses_text(field)
+            kept = .Some(Field { later: [], dropped: false, ..field })
+            dropped || waited
+        }
     }
 }
 
@@ -632,6 +648,13 @@ test "what is typed ahead answers the next question and is no message" {
         let ended = Field { menu: list.menu.clone(), ..new_field() }
         assert !feed(mut ended, mut frame, b"none\r", 12 * QUIET) && !feed(mut ended, mut frame, b"\x03", 12 * QUIET + 1) && !feed(mut ended, mut frame, b"secret\r", 13 * QUIET)
         assert feed(mut ended, mut frame, b"later", 14 * QUIET) && ended.left && ended.later.len() == 5 && ended.input.is_empty()
+        let only_left = Field { menu: list.menu.clone(), ..new_field() }
+        assert !feed(mut only_left, mut frame, b"none\r\x03", 14 * QUIET + 1) && feed(mut only_left, mut frame, b"", 16 * QUIET) && only_left.left && !only_left.dropped && ended.dropped
+        let answered = Field { menu: list.menu.clone(), ..new_field() }
+        assert feed(mut answered, mut frame, b"lab\r\x03", 16 * QUIET) && answered.sent == ["lab"] && answered.later.len() == 1 && !loses_text(answered)
+        assert feed(mut answered, mut frame, b"x", 16 * QUIET) && loses_text(answered) && loses_text(ended) && !loses_text(only_left)
+        let released = Field { menu: list.menu.clone(), ..new_field() }
+        assert feed(mut released, mut frame, b"\x03\x1b[99;5:3u", 16 * QUIET) && released.left && released.later.is_empty()
         let typed_ahead = Field { commands: commands(), ..new_field() }
         assert feed(mut typed_ahead, mut frame, b"/login\rnone\r\x03secret\r", 15 * QUIET) && typed_ahead.sent == ["/login"]
         let replayed = Field { menu: list.menu.clone(), later: typed_ahead.later.clone(), ..new_field() }

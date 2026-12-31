@@ -50,10 +50,10 @@ priv fn listed_models(provider: str, body: str) -> Option<Vec<str>> {
     .Some(names)
 }
 
-/// A name that quotes the login would show it on the screen and store it with the settings.
+/// The names that the list can show as they are.
 priv fn harmless(models: Vec<str>, target: Target) -> Vec<str> {
     let provider = target.provider.name
-    models.filter { name => shown_words("$provider/$name", target) == "$provider/$name" }
+    models.filter { name => !name.is_empty() && one_line("$provider/$name") == "$provider/$name" && !quotes_login(target, name) }
 }
 
 /// The Codex CLI keeps the list for its login next to it.

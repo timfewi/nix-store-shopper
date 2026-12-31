@@ -24,7 +24,8 @@ access for your user only. Every program that runs as your user can read it. Use
 environment variable from a secret manager instead if that is too much. Shopper sends
 the key only to the server that it was entered for and never puts it into a guest or a
 prompt. That server knows the key, so its own answers can repeat it.
-A guest does not start while Git tracks this file, because it gets every tracked file.
+A guest does not start while Git tracks this file or the login of the Codex CLI, because
+it gets every tracked file.
 While a hard link gives the file another name, `/login` and `/logout` do not write it,
 because the old keys would stay there.
 

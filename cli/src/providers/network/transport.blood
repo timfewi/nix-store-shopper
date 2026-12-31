@@ -33,8 +33,8 @@ priv fn asked_pause(header: str) -> Option<u64> {
 }
 
 /// The words of a provider as the screen shows them. Leaving out line ends and control characters can put the login
-/// together, so it is looked for before and after that.
-priv fn shown_words(text: str, target: Target) -> str { without_login(one_line(without_login(text, target)), target) }
+/// together, so it is looked for after that.
+priv fn shown_words(text: str, target: Target) -> str { without_login(one_line(text), target) }
 
 priv fn complaint(status: u16, body: str, target: Target) -> str {
     let text = ""
@@ -44,8 +44,7 @@ priv fn complaint(status: u16, body: str, target: Target) -> str {
         for path in [["detail"], ["message"], ["error"]] { if text.is_empty() { text = text_at(root, path) } }
     }
     let line = shown_words(text, target)
-    let whole = "The provider answered with status $status: $line"
-    if line.is_empty() || shown_words(whole, target) != whole { "The provider answered with status $status." } else { whole }
+    if line.is_empty() { "The provider answered with status $status." } else { "The provider answered with status $status: $line" }
 }
 
 /// Waiting does not help against an empty account or a used up plan.
@@ -88,12 +87,18 @@ priv fn build_request(target: Target, outline: Outline, body: str, total: u64) -
     signed_request(target, move request)?
 }
 
-/// Add the login in the form of the API. No provider hands out a login with a space, so words around a hidden one
-/// never put it together.
-priv fn signed_request(target: Target, move request: http.ClientRequest) -> http.ClientRequest fails { http.InvalidHeader } {
+/// Whether a request can carry the login. No provider hands out one with a space, so words around a hidden one never put
+/// it together.
+priv fn sendable(target: Target) -> bool {
     for word in [target.secret.clone(), target.account.clone()] {
-        for i in 0..word.len() { if word.byte(i) <= ' ' || word.byte(i) >= 127 { fail http.InvalidHeader.BadValueByte { name: "login", at: i, byte: word.byte(i) } } }
+        for i in 0..word.len() { if word.byte(i) <= ' ' || word.byte(i) >= 127 { return false } }
     }
+    true
+}
+
+/// Add the login in the form of the API.
+priv fn signed_request(target: Target, move request: http.ClientRequest) -> http.ClientRequest fails { http.InvalidHeader } {
+    if !sendable(target) { fail http.InvalidHeader.BadValueByte { name: "login", at: 0, byte: 0 } }
     let signed = request.with_header("user-agent", AGENT_NAME)?
     if target.provider.wire == Wire.Messages {
         signed = signed.with_header("anthropic-version", "2023-06-01")?
@@ -155,13 +160,52 @@ priv fn plain_complaint(status: u16, body: str) -> str {
     if too_long(status, body) { "the question is too long for the model" } else { "the provider answered with status $status" }
 }
 
-/// A provider can quote the login in its complaint. The screen must not show it. What the replacement joins could
-/// be the login again, and then nothing of the text is left.
+/// It stands for a login. A login has only ASCII characters, so this can neither hold one nor put one together.
+priv const HIDDEN: str = "•••"
+
+/// A provider can quote the login in its complaint or its answer. Nobody else must see it. The key and the account can
+/// overlap, so everything that belongs to one of them goes.
 priv fn without_login(text: str, target: Target) -> str {
-    let clean = text.clone()
-    for word in [target.secret.clone(), target.account.clone()] { if !word.is_empty() { clean = clean.replace(word, "[hidden]") } }
-    for word in [target.secret.clone(), target.account.clone()] { if !word.is_empty() && clean.contains(word) { return "" } }
+    let words: Vec<str> = []
+    let next: Vec<u64> = []
+    for word in [target.secret.clone(), target.account.clone()] {
+        if word.is_empty() || word == target.provider.name { continue }
+        next.push(text.find(word) ?? text.len())
+        words.push(word.clone())
+    }
+    let clean = ""
+    let end: u64 = 0
+    loop {
+        let start = text.len()
+        let which: u64 = 0
+        for i in 0..next.len() {
+            if next[i] < start {
+                start = next[i]
+                which = i
+            }
+        }
+        if start == text.len() { break }
+        if start >= end { clean.push("${text[end..start]}$HIDDEN") }
+        end = std.num.max(end, start + words[which].len())
+        next[which] = text.find_from(words[which], start + 1) ?? text.len()
+    }
+    clean.push(text[end..text.len()])
     clean
+}
+
+priv fn quotes(text: str, word: str) -> bool { text.contains(word) || one_line(text).contains(word) }
+
+/// The name of a model is on the screen and in the settings, so it must not hold the login. A local server often takes
+/// the name of its provider as the login, and that one is no secret. A login that is only a part of the provider's name
+/// cannot be hidden there, but no model may repeat it.
+priv fn quotes_login(target: Target, model: str) -> bool {
+    let provider = target.provider.name
+    let label = "$provider/$model"
+    for word in [target.secret.clone(), target.account.clone()] {
+        if word.is_empty() || word == provider { continue }
+        if quotes(model, word) || (!provider.contains(word) && quotes(label, word)) { return true }
+    }
+    false
 }
 
 /// Why a sub-query has no answer, in fixed words. Empty when it has one.

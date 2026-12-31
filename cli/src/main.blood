@@ -51,7 +51,7 @@ priv fn agent(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys
                 demonstrate(rest[0], memory)?
             }
             _ => {
-                if rest.len() != 2 { fail Trouble { text: "Usage: shopper ask UNIT.service MODEL [--memory]" } }
+                if rest.len() != 2 || rest[1].starts_with("--") { fail Trouble { text: "Usage: shopper ask UNIT.service MODEL [--memory]" } }
                 if !service_name(rest[0]) { fail Trouble { text: "Expected a simple system service name ending in .service" } }
                 let options: Vec<str> = [rest[1].clone()]
                 if memory { options.push("--memory") }
