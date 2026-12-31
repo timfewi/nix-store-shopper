@@ -184,6 +184,8 @@ priv struct Machine {
     session: str
     tree: str
     prompts: Vec<str>
+    /// The answer to every sub-query. Empty counts them instead.
+    opinion: str = ""
 }
 
 priv fn machine_report(mut machine: Machine) -> Report fails { Trouble } {
@@ -202,7 +204,7 @@ priv fn settled(mut machine: Machine) -> Report fails { Trouble, std.sys.IoError
         let report = machine_report(mut machine)?
         if report.kind != "ask" { return report }
         machine.prompts.push(report.text.clone())
-        give(mut machine, Order { op: "answer", text: "answer ${machine.prompts.len()}" })?
+        give(mut machine, Order { op: "answer", text: if machine.opinion.is_empty() { "answer ${machine.prompts.len()}" } else { machine.opinion.clone() } })?
     }
 }
 

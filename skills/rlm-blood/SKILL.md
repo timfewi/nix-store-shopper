@@ -71,10 +71,34 @@ pub fn main(ctx: [u8]) -> u64 {
   value of a byte. For a digit check `c >= '0' && c <= '9'` first and then use
   `(c - '0').to_u64()`.
 - Arithmetic traps on overflow and an index outside the text traps too.
-- A `[u8]` result is a part of the text or a literal and must be whole UTF-8
-  characters. A cell cannot build a new text. More than 64 KiB is an error, and
-  the middle of a result above 8000 bytes is left out. Return offsets if a line
-  can be that long.
+- A `[u8]` result is a part of the text, an answer of `ask` or a literal and must be
+  whole UTF-8 characters. A cell cannot build a new text. More than 64 KiB is an
+  error, and the middle of a result above 8000 bytes is left out. Return offsets if
+  a line can be that long.
+
+## Let a model judge many places
+
+In a cell `ask(question, text)` puts a part of the text to a fresh model and returns
+its answer. This one returns the first line with an error that a model finds
+serious:
+
+```blood
+pub fn main(ctx: [u8]) -> [u8] {
+    let at: u64 = 0
+    while at < ctx.len() {
+        let line = ctx[at..ctx.next_line(mut at)]
+        if line.starts_with("ERR ") && ask(b"Can this lose data? Answer yes or no in lower case.", line).starts_with("yes") { return line }
+    }
+    ctx[0..0]
+}
+```
+
+- Each question costs one sub-query, like the tool `ask`. Count the places first.
+  A cell without a sub-query left ends with `HostError`, and its earlier answers
+  are lost.
+- A question holds up to 2 KiB and its text up to 64 KiB, so a cell can also ask
+  about a longer part than the tool.
+- Ask for one word and compare its start. A model can add a full stop or more.
 
 ## Recover
 
@@ -82,6 +106,8 @@ pub fn main(ctx: [u8]) -> u64 {
 | --- | --- |
 | `SourceError: 3:9: …` | Line and column of the cell. Fix that place. |
 | `Trap: fuel_exhausted` | The cell never ends or does too much work. Check that every loop moves on. If it does, do less per byte or cover a part of the text. |
+| `Timeout: …` | The cell took longer than its time without the waits for answers. Do the same as for `fuel_exhausted`. |
+| `HostError: ask: …` | A question got no answer. The rest of the line says why. The text is still loaded. |
 | Another `Trap` | Check bounds and subtractions, first on a short range. |
 | `Load it again.` | The kernel was replaced. The text is gone, the files are not. |
 | `no sub-queries left` | Answer from slices and say what no model has judged. |
@@ -110,5 +136,7 @@ as high, and an endless cell can run for half a minute or longer.
 A request holds at most 1 MiB, so send a longer text in parts with
 `"append":true`. The first argument of a scan in chunks carries the result of
 the chunk before. All chunks share the same work limit, and a pattern can lie
-across two of them. Nothing answers `spawn` and `collect` here. Use
-`ask "QUESTION" < FILE` instead.
+across two of them. To go on in a later run, keep the `values` that
+`{"type":"snapshot","id":"store"}` returns, load the same text again and send them
+back with `{"type":"restore","id":"resume","values":{…}}`. Nothing answers `spawn`,
+`collect` or an `ask` in a cell here. Use `ask "QUESTION" < FILE` instead.

@@ -124,6 +124,25 @@ test "the guest builds a program with the packages and the C library of this pro
     }
 }
 
+/// End a REPL whose process stays for a second, and start the next one so slowly that the old process ends meanwhile.
+priv const SLOW_END: str = r##"mkdir /tmp/slow
+cat > /tmp/slow/nix <<'END'
+#!/bin/bash
+/bin/nix "$@"
+exec >&- 2>&-
+sleep 1
+END
+chmod +x /tmp/slow/nix
+nixr :q
+PATH=/tmp/slow:$PATH nixr 'k = 5;'
+nixr :q
+set -T
+trap '[[ $BASH_COMMAND != "exec {NIXR_OUT}<&\""* ]] || sleep 1.5' DEBUG
+nixr 'k = 6;'
+trap - DEBUG
+set +T
+nixr k"##
+
 @tag("vm") @timeout(ms: 240000)
 test "text, traces and an ended REPL leave a usable session" {
     provide { std.sys.Host, std.sys.FsSys, Posix } {
@@ -150,6 +169,7 @@ test "text, traces and an ended REPL leave a usable session" {
         let ended = shell(mut m, "cmp /tmp/late /tmp/copy; nixr :q; nixr k")?
         assert ended.code == 1 && ended.text.starts_with("The Nix REPL ended") && ended.text.contains("undefined variable 'k'")
         expect_cells(mut m, [("1 + 1", "2\n[0]"), ("builtins = 1;\n\"still \" + \"shown\"", "still shown\n[0]")])?
+        assert shell(mut m, SLOW_END)?.text.contains("\ndefined k\n6\n[exit 0")
         let sent = shell(mut m, "(exec {NIXR_IN}> /tmp/sent {NIXR_OUT}< /dev/null; nixr_home=/tmp nixr_send :q; cat /tmp/sent)")?
         assert sent.text.starts_with("The Nix REPL ended") && sent.text.contains("\n:q\n") && !sent.text.contains("nixr-")
         let homeless = shell(mut m, "nixr :q; HOME=/missing nixr 1")?

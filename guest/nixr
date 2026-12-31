@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-nixr_home='' NIXR_IN='' NIXR_OUT=''
+nixr_home='' nixr_pid='' NIXR_IN='' NIXR_OUT=''
 
 nixr_parse() { { nix-instantiate --parse --expr "with { }; $1" > /dev/null; } 2>&1; }
 
@@ -48,6 +48,8 @@ nixr_start() {
   if [[ -n $NIXR_IN ]]; then
     exec {NIXR_OUT}<&- {NIXR_IN}>&-
     NIXR_IN='' NIXR_OUT=''
+    # Bash closes the pipes of an ended coprocess late and can take those of the next one for them.
+    wait "$nixr_pid"
   fi
   if ! nixr_home=$(mktemp -d "$HOME/.nixr-XXXXXXXX"); then
     nixr_home=''
@@ -55,6 +57,7 @@ nixr_start() {
     return 1
   fi
   coproc NIX_REPL { export NIXR_RESULT=$nixr_home/result; exec nix repl --quiet --option allow-unsafe-native-code-during-evaluation true --file '<nixpkgs>' 2>&1; }
+  nixr_pid=$!
   exec {NIXR_OUT}<&"${NIX_REPL[0]}" {NIXR_IN}>&"${NIX_REPL[1]}"
   nixr_send ':a import /boot/rlm.nix lib' > /dev/null
 }
