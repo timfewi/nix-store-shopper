@@ -241,7 +241,7 @@ pub fn main(ctx: [u8]) -> [u8] {
 ```
 
 [jit-blood](https://github.com/timfewi/jit-blood) compiles a cell within
-milliseconds. It knows numbers and byte slices and neither lists, files nor
+milliseconds. It knows numbers, byte slices and errors, but neither lists, files nor
 output, so commands and edits go through Bash. Positions are byte offsets in the
 file, also when it is no UTF-8. `load` then shows `?` for every byte outside
 ASCII. An excerpt holds at most 64 KiB. The work of a cell and its time of 50
