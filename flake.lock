@@ -39,7 +39,8 @@
       "inputs": {
         "nixpkgs": "nixpkgs",
         "rlm-blood": "rlm-blood",
-        "runtime": "runtime"
+        "runtime": "runtime",
+        "sangulum-build": "sangulum-build"
       }
     },
     "runtime": {
@@ -55,6 +56,22 @@
         "owner": "NixOS",
         "repo": "nixpkgs",
         "rev": "c4761e97a7a1219b83355ea42658cecc5f6d9b40",
+        "type": "github"
+      }
+    },
+    "sangulum-build": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798694630,
+        "narHash": "sha256-0jKm2++nUafimvXmJzj3r2rHd6Hli2wmutnQUh6ML6E=",
+        "owner": "timfewi",
+        "repo": "sangulum.build",
+        "rev": "4f1938b72f31545da9cb0626772b94b2d165f027",
+        "type": "github"
+      },
+      "original": {
+        "owner": "timfewi",
+        "repo": "sangulum.build",
         "type": "github"
       }
     }

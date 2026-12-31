@@ -1,89 +1,100 @@
 ---
 name: sangulum-build
-description: Read or edit BUILD.sangulum, find affected Blood or Go targets, explain dependencies, plan and verify builds.
+description: Read or edit BUILD.sangulum, find affected targets, explain dependencies, plan and verify builds in Blood, C, C++ and Go.
 ---
 
-## Identify the Build CLI and project
+`BUILD.sangulum` declares what a project builds: targets with their files, tests and
+dependencies. Sangulum Build finds what a change affects and builds and tests exactly that.
 
-Build and Engine can both be named `sangulum`. Set `BUILD_CLI` to the
-absolute path of the Build checkout's `build/sangulum`. Reserve
-`SANGULUM_ENGINE` for the separate Engine executable. Use the actual
-configured paths. A skill supplies neither binary. In host chat suggest
-the commands. In a guest check availability before running them.
+## Commands
+
+A Shopper guest has `sangulum` ready to run for Blood, C and C++, but no Go compiler.
+`sangulum --help` lists the commands and `sangulum COMMAND --help` explains one. Trust the
+help over this skill if they differ. Outside of a guest the command can be missing. A person
+installs it with `nix profile install github:timfewi/sangulum.build`. A chat without a guest
+cannot run commands, so suggest them there.
+
+| Question | Command |
+| --- | --- |
+| Which targets does my change affect? | `sangulum affected --project DIR --changed PATH --json` |
+| Why this target? | `sangulum explain TARGET --project DIR --changed PATH --json` |
+| What would run? | `sangulum plan TARGET --project DIR --json` |
+| Does it build and pass its tests? | `sangulum verify TARGET --project DIR --json` |
+| Who owns this file? | `sangulum lang owners DIR/BUILD.sangulum PATH` |
+| Is the manifest valid and formatted? | `sangulum lang fmt`, as shown below |
+
+`DIR` holds `BUILD.sangulum`. Every `PATH` starts there, so strip `DIR/` from the paths
+of `git status`. Repeat `--changed` for each file and give both sides of a rename.
+
+`fmt` reads a manifest, prints the formatted text and changes no file. So compare the two:
 
 ```sh
-pwd
-find . -name BUILD.sangulum -type f
-cat cli/BUILD.sangulum
-test -x "$BUILD_CLI"
+sangulum lang fmt < DIR/BUILD.sangulum | cmp - DIR/BUILD.sangulum
 ```
 
-Run the Shopper examples from the repository root. The project is `cli`,
-the target is `nix-store-shopper` and the entry is `nix_store_shopper.main`.
-Pass paths relative to the project. Strip the `cli/` prefix from Git paths.
-A missing manifest means there is no declared graph at that location.
-Check the project directory before proposing a new manifest.
+No output means that the manifest is valid and formatted. For an invalid one `fmt` names
+the line on stderr.
 
-## Find the smallest affected plan
+## After a change
 
-```sh
-"$BUILD_CLI" affected --project cli --changed src/sandbox/host/kernel.blood --json
-"$BUILD_CLI" explain nix-store-shopper --project cli --changed src/sandbox/host/kernel.blood --json
-"$BUILD_CLI" plan nix-store-shopper --project cli --json
-```
+1. `git status --short` for the changed files.
+2. `affected` with these files. Each target it names needs a new build. Files under
+   `undeclared` belong to no target. That is fine for documentation, but declare a source first.
+3. `verify` for each affected target. It builds in a clean copy with the declared files
+   only, including your uncommitted edits, and always runs the tests again.
+4. Report the target, whether its build and test ran, and the hash of the output.
 
-- `affected` finds owners and dependents. Repeat `--changed` for each
-  changed path. Include both sides of a rename.
-- `explain` shows why a target is affected. Distinguish an input of the
-  target from one reached through `needs`.
-- `plan` orders actions without running them. Inspect the entry, input set,
-  output path and tests. An empty impact result can indicate an undeclared
-  input. Shopper builds the guest separately with Nix.
+`verify --keep-outputs NAME` keeps the result under
+`~/.local/state/sangulum-build/outputs/NAME`. Choose a new name each time.
+
+## Read the result
+
+With `--json` a command prints one JSON object on stdout, without it a text for people.
+Exit 0 is success, 1 a failure, 2 wrong usage. Go to the first failed action. The ones
+after it were skipped.
+
+| Result | Meaning |
+| --- | --- |
+| A build cannot find a file that exists | The file is missing in `inputs` |
+| `tests_unproved` | The tests ran, but nothing proves a fresh pass |
+| `engine_unavailable` | The Engine cannot start. `sangulum engine` tells why |
+| `executed (unsupported_inputs)` | Built afresh, because C code or a workspace cannot be reused |
 
 ## Edit the manifest
-
-Read neighboring targets first. Each target has six required fields.
-A small independent Blood program would look like this:
 
 ```text
 target worker {
     rule "blood-program"
     entry "worker.main"
-    inputs ["package.blood", "package.lock", "src/main.blood"]
-    tests ["src/main.blood"]
+    inputs [
+        "package.blood",
+        "package.lock",
+        list "src/store/store.files",
+        test "src/main.blood",
+    ]
     outputs ["build/worker"]
     needs []
 }
 ```
 
-- Use quoted strings for paths. Use bare target names in `needs [core]`.
-  Avoid duplicate entries and cycles. Each target declares one executable.
-- List owned sources under `inputs`. Add a new Shopper Blood file there
-  and to `tests` if it contains tests. Test sources must also be inputs.
-  Keep at least one test source. Package declarations cannot serve as tests.
-- For `go-program` use a local main package like `./cmd/app` as `entry`.
-  Include `go.mod` and the required sources and tests. Check vendored dependencies.
-- With the language tool available, preview formatting via
-  `sangulum-lang fmt < cli/BUILD.sangulum`. Never redirect output back
-  into the input file. Recheck the affected paths and plan after editing.
+- Every file that the target reads stands in `inputs`. Put `test` before a file whose tests
+  the target runs. There is no separate `tests` field any more. An older manifest that has
+  one is refused: move its entries into `inputs` with `test` before them.
+- `list` names a file with more entries, one per line: `source "store.blood"` or
+  `test "store_tests.blood"`. These paths start at the directory of the list.
+- Rules are `blood`, `c`, `cpp` or `go` with `-program`, `-library` or `-test`. Only a program
+  has `entry`, and one file in `outputs`. A library in Go names an archive there, a test nothing.
+  The languages differ in this:
 
-## Verify a trusted project
+| Language | Always in `inputs` | `entry` | Tests |
+| --- | --- | --- | --- |
+| Blood | `package.blood`, `package.lock` | Function `app.main` | `test` blocks in any source |
+| C, C++ | Nothing | Source `src/main.c` | Sources with a `main` of their own |
+| Go | `go.mod`, and `go.sum` if there is one | Package `./cmd/app` | `*_test.go` |
 
-1. Confirm Git has a commit and Git and tar are available. Set
-   `SANGULUM_BUILD_HOME` to a private absolute directory outside the
-   checkout and Git metadata. For Blood check `BLOOD_CC` and
-   `SANGULUM_BLOOD_V1_PATH`. For Go check `SANGULUM_GO_V1_PATH`.
-2. Run `"$BUILD_CLI" engine --json`. Check backend availability. A missing
-   or incompatible Engine needs a configuration fix before verification.
-3. Run `"$BUILD_CLI" verify nix-store-shopper --project cli --json`.
-   Verification captures declared inputs including current edits. For an
-   explicitly requested artifact add `--keep-outputs NAME` with a fresh name.
-   On success look under `$SANGULUM_BUILD_HOME/outputs/NAME/build/nix-store-shopper`.
-4. Distinguish executed, reused, joined, failed and skipped actions. Follow
-   the first failure. `tests_unproved` means fresh test evidence is missing.
-   A reused build still requires tests. Report the output hash if available.
-
-Read one JSON object from stdout and diagnostics from stderr. Exit 2 means
-usage error, 1 means failure. For Shopper also run `just check` from the
-root to test the built program. Check the executable path in `just --show sangulum`
-before using a wrapper with a separately built checkout.
+- `needs [core]` takes bare target names without cycles. `native ["c"]` lets Blood and Go compile C.
+- `excluded ["tools"]` outside of the targets names sources that belong to none.
+- There are no patterns, variables or commands. A comment has a line of its own.
+- Never redirect the output of `sangulum lang` into the file that it reads. Write it to a new
+  file and move that one into place.
+- Afterwards run `plan` for the target. It finds undeclared sources and missing files.

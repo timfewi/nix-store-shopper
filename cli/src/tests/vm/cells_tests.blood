@@ -109,6 +109,36 @@ test "refused or failed Nix cells have no effect" {
 }
 
 @tag("vm") @timeout(ms: 240000)
+test "Sangulum verifies a target and compares two solutions in the guest" {
+    provide { std.sys.Host, std.sys.FsSys, Posix } {
+        let m = start_machine("")?
+        defer stop_machine(move m)
+        let project = "${m.session}/context/project"
+        std.sys.Fs.make_dir_all("$project/src")?
+        std.sys.write_text("$project/package.blood", "Package { name: \"hello\", toolchain: \"0.0.26\", src: \"src\", entry: \"hello.main\" }\n")?
+        std.sys.write_text("$project/package.lock", "Lock {\n  deps: []\n}\n")?
+        std.sys.write_text("$project/src/main.blood", "namespace hello\npriv fn answer() -> u8 { 7 }\npub fn main() -> u8 { answer() }\ntest \"the answer\" { assert answer() == 7 }\n")?
+        std.sys.write_text("$project/BUILD.sangulum", "target hello {\n    rule \"blood-program\"\n    entry \"hello.main\"\n    inputs [\"package.blood\", \"package.lock\", test \"src/main.blood\"]\n    outputs [\"build/hello\"]\n    needs []\n}\n")?
+        let _ = shell(mut m, "cp -r /context/project /tmp/project && cd /tmp/project && git init -q && git add -A && git -c user.name=test -c user.email=test@localhost commit -qm start")?
+        let built = shell(mut m, "cd /tmp/project && sangulum lang fmt < BUILD.sangulum | cmp - BUILD.sangulum && sangulum affected --changed src/main.blood && sangulum verify hello --keep-outputs one && ~/.local/state/sangulum-build/outputs/one/build/hello")?
+        assert built.text.contains("hello:test: executed") && built.code == 7
+
+        let tried = shell(mut m, "cd /tmp/project && sangulum engine prepare --source . --working-tree --name start && for name in first second; do sangulum engine fork start --name $$name; done")?
+        assert tried.code == 0
+        let places = "first=$$(sangulum engine inspect first --json | jq -r .workspace_path); second=$$(sangulum engine inspect second --json | jq -r .workspace_path)"
+        let _ = shell(mut m, "$places; sed -i 's/{ 7 }/{ 8 }/' \"$$first/src/main.blood\"; sed -i 's/{ 7 }/{ 9 }/; s/== 7/== 9/' \"$$second/src/main.blood\"")?
+        let worse = shell(mut m, "sangulum engine exec first -- blood --frozen test > /dev/null 2>&1; code=$$?; cat ~/.local/state/sangulum-engine/v1/objects/first.*/logs/*; (exit $$code)")?
+        assert worse.code == 1 && worse.text.contains("assert failed") && worse.text.contains("8 != 7")
+        let better = shell(mut m, "sangulum engine exec second -- blood --frozen test > /dev/null 2>&1; code=$$?; cat ~/.local/state/sangulum-engine/v1/objects/second.*/logs/*; (exit $$code)")?
+        assert better.code == 0 && better.text.contains("passed=1")
+        let taken = shell(mut m, "cd /tmp/project && sangulum engine checkpoint second --name good && sangulum engine export start good --output /tmp/good.patch && git apply /tmp/good.patch && grep '{ 9 }' src/main.blood && sangulum verify hello")?
+        assert taken.text.contains("hello:test: executed") && taken.code == 0
+        let owners = shell(mut m, "cd ~/.local/state && id -un && ls -d sangulum-build sangulum-engine/v1/objects/first.*/logs sangulum-engine/v1/objects/second.*/logs > /dev/null && find sangulum-build sangulum-engine ! -user shell")?
+        assert owners.code == 0 && owners.text.starts_with("shell\n[exit 0")
+    }
+}
+
+@tag("vm") @timeout(ms: 420000)
 test "the guest builds a program with the packages and the C library of this project" {
     provide { std.sys.Host, std.sys.FsSys, Posix } {
         let m = start_machine("")?
@@ -117,10 +147,10 @@ test "the guest builds a program with the packages and the C library of this pro
         std.sys.Fs.make_dir_all("$project/src")?
         std.sys.write_text("$project/src/main.blood", "namespace nix_store_shopper\npub fn main() -> u8 { if http.ClientHeaders.new().is_empty() { 7 } else { 1 } }\n")?
         run_shell(".", "cp -r package.blood package.lock openssl ${shell_quote(project)}")?
-        let built = shell(mut m, "cp -r /context/project /tmp/project && cd /tmp/project && blood --frozen build -o program && ./program")?
+        let built = send(mut m, "bash", "cp -r /context/project /tmp/project && cd /tmp/project && blood --frozen build -o program && ./program", 120)?
         assert built.text.contains("ok: built") && built.code == 7
-        assert shell(mut m, "mkdir /tmp/packages && cd /tmp/project && BLOOD_PKG_CACHE=/tmp/packages/ blood --frozen check")?.code == 0
-        assert shell(mut m, "export BLOOD_PKG_CACHE=/tmp/cut; ! (ulimit -f 1; blood --frozen check) && blood --frozen check")?.code == 0
+        assert send(mut m, "bash", "mkdir /tmp/packages && cd /tmp/project && BLOOD_PKG_CACHE=/tmp/packages/ blood --frozen check", 120)?.code == 0
+        assert send(mut m, "bash", "export BLOOD_PKG_CACHE=/tmp/cut; ! (ulimit -f 1; blood --frozen check) && blood --frozen check", 120)?.code == 0
     }
 }
 

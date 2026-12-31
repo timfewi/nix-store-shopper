@@ -20,17 +20,16 @@ build: helpers
 start *args: build
     @build/nix-store-shopper "$@"
 
-[arg("checkout", help="Path to a built Sangulum Build checkout.")]
 [doc('Build and test the CLI with Sangulum Build.')]
 [group('Development')]
 [script('bash', '-euo', 'pipefail')]
-sangulum checkout: helpers
-    engine=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths "$1#engine")
-    export SANGULUM_ENGINE=$engine/bin/sangulum-engine
+sangulum: helpers
+    test -n "$SHOPPER_SANGULUM"
+    tools=$(nix --extra-experimental-features nix-command build --no-link --print-out-paths "$SHOPPER_SANGULUM")
     export SANGULUM_BUILD_HOME=${SANGULUM_BUILD_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/sangulum-build}
     mkdir -p -m 700 "$SANGULUM_BUILD_HOME"
     name=shopper-$(date +%s%N)
-    "$1/build/sangulum" verify nix-store-shopper --project cli --keep-outputs "$name"
+    "$tools/bin/sangulum" verify nix-store-shopper --project cli --keep-outputs "$name"
     install -m 755 "$SANGULUM_BUILD_HOME/outputs/$name/build/nix-store-shopper" build/nix-store-shopper
     rm -r "$SANGULUM_BUILD_HOME/outputs/$name"
 
