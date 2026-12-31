@@ -4,11 +4,24 @@ namespace nix_store_shopper
 /// The longest message in bytes.
 priv const MESSAGE_LIMIT: u64 = 65536
 priv const FIELD_ROWS: u64 = 10
+/// The lines of a list below the text.
+priv const LIST_ROWS: u64 = 9
+/// How long a field that opened waits for the answer of the terminal before it closes. A later answer would show up in the shell.
+priv const SETTLE_LIMIT: u64 = SECOND / 5
+/// After an Enter that chose nothing the field takes no keys until the terminal was quiet for this long.
+priv const QUIET: u64 = SECOND / 4
 priv const TOO_LONG: str = "This is too long for a message. Save it as a file and name the file."
 
 priv service Keyboard {
     /// The next message with the line that stands above it. None ends the chat.
     fn read(footer: str) -> Option<str> fails { std.sys.IoError };
+    /// The name of a choice. With `free` a text that matches none counts too. None means that the person changed their mind.
+    fn pick(title: str, choices: Vec<Choice>, free: bool) -> Option<str> fails { std.sys.IoError };
+    /// A text that never appears on the screen or among the earlier messages.
+    fn secret(title: str) -> Option<str> fails { std.sys.IoError };
+    /// Drop what was typed ahead for a question that nobody asks any more. True when there was something. It fails when
+    /// the terminal keeps it, because a key must not become a message.
+    fn forget() -> bool fails { std.sys.IoError };
 }
 
 /// The terminal while the input field is open. The task that ends the program asks for it back,
@@ -55,7 +68,15 @@ priv layer LiveDesk: Desk needs { terminal.TermWakeSys, std.sys.Clock } {
     }
 }
 
+/// The lines that a person can choose from. The text of the field narrows them down.
+priv struct Menu { choices: Vec<Choice>, free: bool }
+
 /// The field stays as it is from one message to the next, because more keys can follow an Enter at once.
+priv enum Typed {
+    Key { key: tui.KeyEvent }
+    Text { text: str }
+}
+
 priv struct Field {
     input: tui.TextInputState
     past: Vec<str> = []
@@ -65,9 +86,25 @@ priv struct Field {
     at: u64 = 0
     /// Messages that the chat did not take yet.
     sent: Vec<str> = []
+    /// What came after the answer of this field. It belongs to the next one, which can be a list or ask for a key.
+    later: Vec<Typed> = []
     /// The person leaves after these messages.
     left: bool = false
     note: str = ""
+    /// The commands that the field offers after a slash.
+    commands: Vec<Choice> = []
+    menu: Option<Menu> = .None
+    /// The highlighted line of the list.
+    mark: u64 = 0
+    hidden: bool = false
+    /// The last Enter chose nothing. What was typed ahead for the next field must not show up in this one.
+    missed: bool = false
+    /// The end of the time in which keys still belong to that Enter.
+    quiet: u64 = 0
+    /// Ctrl+C or Ctrl+D came in the quiet time. The field closes when that is over.
+    leaving: bool = false
+    /// The terminal answered what it can do.
+    settled: bool = false
 }
 
 /// The text as the screen shows it, with the place of the cursor.
@@ -119,17 +156,82 @@ priv fn paste(mut field: Field, bytes: [u8]) {
     let raw = std.bytes.Bytes.new()
     raw.push_bytes(bytes)
     let text = safe_output(std.bytes.Bytes.into_str_lossy(move raw).replace("\r\n", "\n").replace("\r", "\n"))
-    if field.input.text().len() + text.len() > MESSAGE_LIMIT { field.note = TOO_LONG } else { let _ = field.input.insert(text) }
+    if field.input.text().len() + text.len() > MESSAGE_LIMIT { field.note = TOO_LONG } else {
+        let _ = field.input.insert(text)
+        field.mark = 0
+    }
+}
+
+/// The choices that hold every typed word. The one with exactly this name comes first, then those that differ only in case.
+priv fn matching(choices: Vec<Choice>, text: str) -> Vec<Choice> {
+    let exact = text.trim()
+    let wanted = exact.lower()
+    let words = wanted.split_whitespace()
+    let found: Vec<Choice> = []
+    for choice in choices { if choice.name == exact { found.push(choice.clone()) } }
+    for choice in choices { if choice.name != exact && choice.name.lower() == wanted { found.push(choice.clone()) } }
+    for choice in choices {
+        let line = "${choice.name} ${choice.note}".lower()
+        if choice.name.lower() != wanted && words.all({ word => line.contains(word) }) { found.push(choice.clone()) }
+    }
+    found
+}
+
+/// The lines below the text: the choices of a menu or the commands that a slash can still become.
+priv fn listed(field: Field) -> Vec<Choice> {
+    let text = field.input.text()
+    if field.menu is .Some(menu) { return matching(menu.choices, text) }
+    if !text.starts_with("/") || field.hidden { return [] }
+    let found = field.commands.filter { command => command.name.starts_with(text) }
+    if found.any({ command => command.name == text }) { [] } else { found }
+}
+
+/// Move the highlighted line. False when the key has to do something else.
+priv fn move_mark(mut field: Field, code: u32, count: u64) -> bool {
+    let last = std.u64.saturating_sub(count, 1)
+    let next = if code == terminal.KEY_UP { std.u64.saturating_sub(field.mark, 1) }
+        else if code == terminal.KEY_DOWN { std.num.min(field.mark + 1, last) }
+        else if code == terminal.KEY_PAGE_UP { std.u64.saturating_sub(field.mark, LIST_ROWS) }
+        else if code == terminal.KEY_PAGE_DOWN { std.num.min(field.mark + LIST_ROWS, last) }
+        else { return false }
+    let moved = next != field.mark
+    field.mark = next
+    moved || field.menu.is_some()
+}
+
+/// Enter takes the highlighted line of a menu.
+priv fn take_marked(mut field: Field, choices: Vec<Choice>) {
+    let text = field.input.text().trim()
+    let free = if field.menu is .Some(menu) { menu.free } else { false }
+    if field.mark < choices.len() { field.sent.push(choices[field.mark].name.clone()) } else if free && !text.is_empty() { field.sent.push(text) } else {
+        field.input.clear()
+        field.missed = true
+        field.note = "Nothing in the list matches. Type to search again."
+    }
 }
 
 priv fn press(mut field: Field, key: tui.KeyEvent) {
     if key.kind == terminal.KEY_RELEASE { return }
     field.note = ""
     let empty = field.input.is_empty()
-    // Some terminals add Caps Lock and Num Lock, the two highest bits.
-    let mods = key.mods % terminal.MOD_CAPS_LOCK
-    if mods == terminal.MOD_CTRL && (key.code == 'c' || key.code == 'd') {
-        if empty { field.left = true } else if key.code == 'c' { reset_field(mut field) }
+    let list = listed(field)
+    if key.mods % terminal.MOD_CAPS_LOCK == 0 {
+        if !list.is_empty() && move_mark(mut field, key.code, list.len()) { return }
+        if key.code == terminal.KEY_ESCAPE && (field.menu.is_some() || field.hidden) {
+            field.left = true
+            return
+        }
+        if key.code == terminal.KEY_ENTER && field.menu.is_some() { return take_marked(mut field, list) }
+        if !list.is_empty() && field.menu.is_none() && (key.code == terminal.KEY_TAB || key.code == terminal.KEY_ENTER) {
+            field.input.set_text(list[std.num.min(field.mark, list.len() - 1)].name.clone())
+            if key.code == terminal.KEY_TAB { return }
+        }
+    }
+    let before = field.input.text()
+    defer { if field.input.text() != before { field.mark = 0 } }
+    let mods = held_keys(key)
+    if leaves(key) {
+        if empty || field.menu.is_some() || field.hidden { field.left = true } else if key.code == 'c' { reset_field(mut field) }
         return
     }
     if mods == 0 && key.code == terminal.KEY_UP && field.input.cursor_coords().1 == 0 { return recall_message(mut field, true) }
@@ -156,25 +258,108 @@ priv fn added_bytes(key: tui.KeyEvent) -> u64 {
 }
 
 /// `bytes` holds the text of a paste.
-priv fn take_event(mut field: Field, event: terminal.Event, bytes: [u8]) {
+priv fn typed_in(event: terminal.Event, bytes: [u8]) -> Option<Typed> {
     match event {
-        .Paste { span } => paste(mut field, bytes[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()])
-        .Key { code, mods, kind, .. } => press(mut field, tui.KeyEvent { code, mods, kind })
-        _ => {}
+        .Paste { span } => {
+            let raw = std.bytes.Bytes.new()
+            raw.push_bytes(bytes[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()])
+            .Some(.Text { text: std.bytes.Bytes.into_str_lossy(move raw) })
+        }
+        .Key { code, mods, kind, .. } => .Some(.Key { key: tui.KeyEvent { code, mods, kind } })
+        _ => .None
     }
+}
+
+/// Some terminals add Caps Lock and Num Lock, the two highest bits.
+priv fn held_keys(key: tui.KeyEvent) -> u8 { key.mods % terminal.MOD_CAPS_LOCK }
+
+/// Ctrl+C and Ctrl+D.
+priv fn leaves(key: tui.KeyEvent) -> bool { held_keys(key) == terminal.MOD_CTRL && (key.code == 'c' || key.code == 'd') }
+
+priv fn done(field: Field) -> bool { field.left || !field.sent.is_empty() }
+
+priv fn take_typed(mut field: Field, typed: Typed) {
+    if field.missed {
+        if typed is .Key { key } && leaves(key) { field.leaving = true }
+        return
+    }
+    if done(field) {
+        field.later.push(typed.clone())
+        return
+    }
+    match typed {
+        .Key { key } => press(mut field, key)
+        .Text { text } => paste(mut field, std.bytes.of_str(text))
+    }
+}
+
+/// Start with what was typed before this field opened. True when that answers it already.
+priv fn resume(mut field: Field) -> bool {
+    for typed in std.mem.replace(mut field.later, []) { take_typed(mut field, typed) }
+    done(field)
 }
 
 /// Take what arrived. True when the field has something for the chat and no key is only half there.
 priv fn feed(mut field: Field, mut frame: tui.Runtime<u8>, bytes: [u8], now: u64) -> bool {
+    if field.leaving && now >= field.quiet { field.left = true }
     let events: Vec<terminal.Event> = []
     frame.step_bytes(bytes, now, mut events)
-    for event in events { if !field.left { take_event(mut field, event, frame.rx.view_of()) } }
-    field.left || (!field.sent.is_empty() && frame.keys.wait_deadline(0) == 0)
+    for event in events {
+        if event is .DeviceAttrs { field.settled = true }
+        if typed_in(event, frame.rx.view_of()) is .Some(typed) {
+            if now < field.quiet {
+                if typed is .Key { key } && leaves(key) { field.leaving = true }
+                field.quiet = now + QUIET
+            } else { take_typed(mut field, typed) }
+        }
+    }
+    // A key or a paste that begins in the quiet time belongs to it, whenever its rest arrives.
+    let half = frame.keys.wait_deadline(0) != 0
+    if half && now < field.quiet { field.missed = true }
+    if field.missed { field.quiet = now + QUIET }
+    if !half { field.missed = false }
+    done(field) && !half
 }
 
 priv fn new_frame(config: tui.RunConfig) -> tui.Runtime<u8> needs { std.sys.Env } { tui.Runtime.new<u8>(80, 2, ui.tokens.Theme.Dark, terminal.caps_from_env(), config) }
 
-priv fn draw_field(footer: str, note: str, rows: Rows, height: u64, color: bool, mut view: tui.View<u8>) {
+/// What the field shows of its text. A secret keeps its length and nothing else.
+priv fn shown_text(field: Field) -> (str, u64) {
+    let text = field.input.text()
+    let caret = field.input.caret()
+    if !field.hidden { return (text, caret) }
+    ("•".repeat(std.text.char_count(text)), "•".len() * std.text.char_count(text[0..caret]))
+}
+
+/// The list below the text. The highlighted line stays in sight.
+priv struct Shelf { choices: Vec<Choice>, first: u64, mark: u64 }
+
+priv fn shelf_of(field: Field, room: u64) -> Shelf {
+    let all = listed(field)
+    let mark = std.num.min(field.mark, std.u64.saturating_sub(all.len(), 1))
+    let first = std.u64.saturating_sub(mark + 1, room)
+    Shelf { choices: all.slice(first, std.num.min(first + room, all.len())), first, mark }
+}
+
+priv fn draw_shelf(shelf: Shelf, width: u64, color: bool, mut view: tui.View<u8>) {
+    let longest: u64 = 0
+    for choice in shelf.choices { longest = std.num.max(longest, std.text.str_width(choice.name)) }
+    let room = std.num.min(longest + 2, width)
+    for i in 0..shelf.choices.len() {
+        let choice = shelf.choices[i]
+        let marked = shelf.first + i == shelf.mark
+        let name = ""
+        std.text.push_pad_end(mut name, clip(plain_line(choice.name), room), room, std.text.Char(32))
+        let note = clip(plain_line(choice.note), std.u64.saturating_sub(width, room + 2))
+        let tint = if color && marked { ui.tokens.PackedColor.ansi(6) } else { ui.tokens.PackedColor.default() }
+        view.row(tui.Box { width: .Fill }) { mut view =>
+            view.text(if marked { "› $name" } else { "  $name" }, .{ bold: color && marked, foreground: tint })
+            view.text(note, .{ dim: color })
+        }
+    }
+}
+
+priv fn draw_field(footer: str, note: str, rows: Rows, height: u64, shelf: Shelf, color: bool, mut view: tui.View<u8>) {
     let band = if color { ui.tokens.PackedColor.indexed(236) } else { ui.tokens.PackedColor.default() }
     let above = std.u64.saturating_sub(rows.row + 1, height)
     view.col(tui.Box { width: .Fill }) { mut view =>
@@ -188,11 +373,14 @@ priv fn draw_field(footer: str, note: str, rows: Rows, height: u64, color: bool,
                 scroll_y: above.to_u32(), height: .Fixed(height.to_u16()),
             })
         }
+        let width = view.width().to_u64()
+        draw_shelf(shelf, width, color, mut view)
     }
 }
 
 /// Let a person edit until there is a message or the chat ends. The field leaves no trace, because the screen shows what was sent.
 priv fn edit(mut field: Field, footer: str, color: bool) needs { Desk, std.sys.Env, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
+    if resume(mut field) { return }
     let config = tui.RunConfig { alt_screen: false, inline_rows: (FIELD_ROWS + 1).to_u16(), mouse: false, probes: false }
     let frame = new_frame(config)
     let wake = terminal.WakeChannel.open()
@@ -200,20 +388,32 @@ priv fn edit(mut field: Field, footer: str, color: bool) needs { Desk, std.sys.E
     if !Desk.take(wake.waker()) { return }
     defer Desk.leave()
     let host = tui.open_host(config)
+    let opened = host.now()
+    field.settled = false
+    if std.mem.replace(mut field.missed, false) { field.quiet = opened + QUIET }
     let buffer: [u8; 4096] = [0; 4096]
     let drawn = false
     while host.is_tty() && Desk.taken() {
         let size = host.size()
         let width = std.num.max(size.ws_col.to_u64(), 8)
-        let rows = wrap(field.input.text(), field.input.caret(), width - 3)
+        let (text, caret) = shown_text(field)
+        let rows = wrap(text, caret, width - 3)
         let height = std.num.min(rows.lines.len(), std.num.clamp(size.ws_row.to_u64() / 2, 1, FIELD_ROWS))
-        if frame.cols.to_u64() != width || frame.rows.to_u64() != height + 1 { frame.resize(width.to_u16(), (height + 1).to_u16()) }
+        let shelf = shelf_of(field, std.num.clamp(std.u64.saturating_sub(size.ws_row.to_u64(), height + 2), 1, LIST_ROWS))
+        let total = height + 1 + shelf.choices.len()
+        if frame.cols.to_u64() != width || frame.rows.to_u64() != total { frame.resize(width.to_u16(), total.to_u16()) }
         frame.mark_dirty()
-        frame.render(host.now(), { mut view => draw_field(footer, field.note, rows, height, color, mut view) })
+        frame.render(host.now(), { mut view => draw_field(footer, field.note, rows, height, shelf, color, mut view) })
         if !frame.flush(mut host) { break }
         drawn = true
-        if frame.poll_host(mut host, wake, frame.keys.wait_deadline(0), mut buffer) < 0 { break }
-        if feed(mut field, mut frame, b"", host.now()) { break }
+        if frame.poll_host(mut host, wake, if field.leaving { field.quiet } else { frame.keys.wait_deadline(0) }, mut buffer) < 0 { break }
+        if !feed(mut field, mut frame, b"", host.now()) { continue }
+        let whole = true
+        while Desk.taken() && (!whole || (!field.settled && host.now() < opened + SETTLE_LIMIT)) {
+            if frame.poll_host(mut host, wake, if whole { opened + SETTLE_LIMIT } else { frame.keys.wait_deadline(0) }, mut buffer) < 0 { break }
+            whole = feed(mut field, mut frame, b"", host.now())
+        }
+        break
     }
     let status = terminal.Host.close(move host)
     if drawn { put("\r${escape()}[${frame.rows}A${escape()}[J") }
@@ -224,13 +424,59 @@ priv fn new_place() -> std.sync.Mutex<Option<Field>> { std.sync.Mutex.new<Option
 
 priv fn drop_place(move place: std.sync.Mutex<Option<Field>>) { let _ = std.sync.Mutex.into_inner(move place) }
 
+/// Exchange what waits in the field of the chat.
+priv fn swap_later(place: std.sync.Mutex<Option<Field>>, later: Vec<Typed>) -> Vec<Typed> {
+    std.sync.Mutex.with(place) { mut kept =>
+        let field = std.mem.take(mut kept) ?? Field { commands: commands(), ..new_field() }
+        let old = std.mem.replace(mut field.later, later.clone())
+        kept = .Some(field)
+        old
+    }
+}
+
+/// Whether a whole line waits in the terminal.
+priv fn line_waits(terminal: std.os.Fd) -> bool needs { std.sys.Poll } {
+    let queue = std.sys.Poll.open() ?? return false
+    defer std.sys.Poll.close(mut queue) ?? ()
+    std.sys.Poll.register_fd(mut queue, terminal.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? return false
+    let events: Vec<std.sys.PollEvent> = []
+    (std.sys.Poll.wait(mut queue, mut events, .Some(0)) ?? 0) > 0
+}
+
+/// Throw away what the terminal of the input holds for the next reader. True when a whole line was among it. The open
+/// input is used as it is, because its path can be closed to this user. What a script sends stays.
+priv fn flush_terminal() -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) { return false }
+    let terminal = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move terminal) }
+    let waited = line_waits(terminal)
+    try {
+        let mode = std.sys.Tty.raw_mode(terminal)?
+        std.sys.Tty.restore(terminal, mode)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail std.sys.io(kind, "What you typed ahead could not be dropped")
+    }
+    waited
+}
+
+/// Ask for one line that is no message. The field and its text are gone afterwards. What was typed ahead answers it first.
+priv fn ask_line(place: std.sync.Mutex<Option<Field>>, move field: Field, title: str, color: bool) -> Option<str> needs { Desk, Screen, std.sys.Env, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
+    let open = move field
+    Screen.gap()
+    open.later = swap_later(place, [])
+    edit(mut open, title, color)?
+    let _ = swap_later(place, open.later)
+    let answer = open.sent.remove(0) ?? return .None
+    .Some(answer)
+}
+
 /// The input field of a person at a terminal.
-priv layer FieldInput(color: bool): Keyboard needs { Desk, Screen, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+priv layer FieldInput(color: bool): Keyboard needs { Desk, Screen, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Poll, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     let place: std.sync.Mutex<Option<Field>> = new_place()
     defer drop_place(move place)
 
     fn read(footer: str) -> Option<str> fails { std.sys.IoError } {
-        let field = std.sync.Mutex.with(place, { mut kept => std.mem.take(mut kept) }) ?? new_field()
+        let field = std.sync.Mutex.with(place, { mut kept => std.mem.take(mut kept) }) ?? Field { commands: commands(), ..new_field() }
         Screen.gap()
         if field.sent.is_empty() && !field.left { edit(mut field, footer, color)? }
         let message = field.sent.remove(0) ?? ""
@@ -239,16 +485,56 @@ priv layer FieldInput(color: bool): Keyboard needs { Desk, Screen, std.sys.Env, 
         Screen.sent(footer, message, terminal_width())
         .Some(message)
     }
+    fn pick(title: str, choices: Vec<Choice>, free: bool) -> Option<str> fails { std.sys.IoError } {
+        ask_line(place, Field { menu: .Some(Menu { choices: choices.clone(), free }), ..new_field() }, title, color)?
+    }
+    fn secret(title: str) -> Option<str> fails { std.sys.IoError } { ask_line(place, Field { hidden: true, ..new_field() }, title, color)? }
+    fn forget() -> bool fails { std.sys.IoError } {
+        let waited = flush_terminal()?
+        !swap_later(place, []).is_empty() || waited
+    }
+}
+
+/// The choice that a typed line means: its number or its name.
+priv fn typed_choice(line: str, choices: Vec<Choice>, free: bool) -> Option<str> {
+    let number = std.num.parse_u64(line) ?? 0
+    if number > 0 && number <= choices.len() { return .Some(choices[number - 1].name.clone()) }
+    for choice in choices { if choice.name == line { return .Some(line.clone()) } }
+    if free && !line.is_empty() { .Some(line.clone()) } else { .None }
 }
 
 /// Whole lines, as a script or a simple terminal sends them.
-priv layer LineInput: Keyboard needs { Screen, std.sys.Stdio, std.sys.Tty, std.sys.Fs } {
+priv layer LineInput: Keyboard needs { Screen, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
     fn read(footer: str) -> Option<str> fails { std.sys.IoError } {
         loop {
             Screen.prompt(footer, terminal_width())
             let .Some(line) = next_line()? else { return .None }
             if !line.is_empty() { return .Some(line) }
         }
+    }
+    fn pick(title: str, choices: Vec<Choice>, free: bool) -> Option<str> fails { std.sys.IoError } {
+        let lines: Vec<str> = [title.clone()]
+        for i in 0..choices.len() { lines.push("${i + 1}  ${choices[i].name}  ${choices[i].note}".trim()) }
+        Screen.say(std.text.join(lines, "\n"))
+        loop {
+            Screen.prompt("Number or name", terminal_width())
+            let line = next_line()? ?? ""
+            let choice = typed_choice(line, choices, free)
+            if choice.is_some() || line.is_empty() || !std.sys.Stdio.is_tty(0) { return choice }
+            Screen.say("The list has no such line. An empty line goes back.")
+        }
+    }
+    /// A simple terminal and a script would show it.
+    fn secret(_title: str) -> Option<str> fails { std.sys.IoError } {
+        Screen.say("This terminal cannot hide what you type. Set the environment variable of the provider instead.")
+        .None
+    }
+    /// What arrives within a moment belongs to it, because a paste can still be on its way.
+    fn forget() -> bool fails { std.sys.IoError } {
+        if !std.sys.Stdio.is_tty(0) { return false }
+        let waited = flush_terminal()?
+        std.sys.Clock.sleep(std.time.nanos(QUIET))
+        flush_terminal()? || waited
     }
 }
 
@@ -308,18 +594,55 @@ test "keys right after a message are not lost" {
     provide { std.sys.Host } {
         let frame = new_frame(tui.RunConfig { alt_screen: false, inline_rows: 11, mouse: false, probes: false })
         let field = new_field()
-        assert feed(mut field, mut frame, b"one\rdraft\x1b[A", 1) && field.sent == ["one"] && field.input.text() == "one"
+        assert feed(mut field, mut frame, b"one\rdraft\x1b[A", 1) && field.sent == ["one"] && field.input.is_empty()
         field.sent.clear()
+        assert !resume(mut field) && field.input.text() == "one"
         assert !feed(mut field, mut frame, b"\x1b[B", 2) && field.input.text() == "draft"
 
-        assert !feed(mut field, mut frame, b"\r\xc3", 3) && feed(mut field, mut frame, b"\xa9", 4)
-        assert field.sent == ["draft"] && field.input.text() == "é"
+        assert !feed(mut field, mut frame, b"\r\xc3", 3) && feed(mut field, mut frame, b"\xa9", 4) && field.sent == ["draft"]
+        field.sent.clear()
+        assert !resume(mut field) && field.input.text() == "é"
 
         assert !feed(mut field, mut frame, b"\r\x1b[200~a\rb", 5) && feed(mut field, mut frame, b"c\x1b[201~\r", 6)
-        assert field.sent == ["draft", "é", "a\nbc"] && field.input.is_empty()
+        for message in ["é", "a\nbc"] {
+            assert field.sent.remove(0)? == message && resume(mut field) == (message == "é")
+        }
+        assert field.input.is_empty()
 
-        assert feed(mut field, mut frame, b"two\r\x03three\r", 7)
-        assert field.sent == ["draft", "é", "a\nbc", "two"] && field.left && field.input.is_empty()
+        assert feed(mut field, mut frame, b"two\r\x03three\r", 7) && field.sent.remove(0)? == "two" && !field.left
+        assert resume(mut field) && field.sent.is_empty() && field.left && field.input.is_empty()
+    }
+}
+
+test "what is typed ahead answers the next question and is no message" {
+    provide { std.sys.Host } {
+        let frame = new_frame(tui.RunConfig { alt_screen: false, inline_rows: 11, mouse: false, probes: false })
+        let field = Field { commands: commands(), ..new_field() }
+        assert feed(mut field, mut frame, b"/login\rlab\rsecret\rhello\r", 1) && field.sent == ["/login"]
+        let list = Field { menu: .Some(Menu { choices: [Choice { name: "other" }, Choice { name: "lab" }], free: false }), later: field.later.clone(), ..new_field() }
+        assert resume(mut list) && list.sent == ["lab"]
+        let pasted = Field { menu: list.menu.clone(), ..new_field() }
+        assert feed(mut pasted, mut frame, b"\x1b[B\x1b[200~lab\x1b[201~\rsecret\r", 2) && pasted.sent == ["lab"] && !pasted.input.text().contains("secret")
+        let wrong = Field { menu: list.menu.clone(), ..new_field() }
+        assert !feed(mut wrong, mut frame, b"none\rsecret\rmore", 3) && wrong.sent.is_empty() && wrong.input.is_empty() && !wrong.note.is_empty()
+        assert !feed(mut wrong, mut frame, b"none\r\x1b[200~sec", 4 * QUIET) && !feed(mut wrong, mut frame, b"ret\x1b[201~", 6 * QUIET) && wrong.input.is_empty()
+        assert !feed(mut wrong, mut frame, b"none\r", 8 * QUIET) && !feed(mut wrong, mut frame, b"sec", 8 * QUIET + 1) && !feed(mut wrong, mut frame, b"ret\r", 9 * QUIET) && wrong.input.is_empty() && wrong.sent.is_empty()
+        assert !feed(mut wrong, mut frame, b"\x1b", 10 * QUIET - 1) && !feed(mut wrong, mut frame, b"[200~secret\x1b[201~", 10 * QUIET + 1) && wrong.input.is_empty()
+        assert feed(mut wrong, mut frame, b"lab\r", 12 * QUIET) && wrong.sent == ["lab"]
+        let ended = Field { menu: list.menu.clone(), ..new_field() }
+        assert !feed(mut ended, mut frame, b"none\r", 12 * QUIET) && !feed(mut ended, mut frame, b"\x03", 12 * QUIET + 1) && !feed(mut ended, mut frame, b"secret\r", 13 * QUIET)
+        assert feed(mut ended, mut frame, b"later", 14 * QUIET) && ended.left && ended.later.len() == 5 && ended.input.is_empty()
+        let typed_ahead = Field { commands: commands(), ..new_field() }
+        assert feed(mut typed_ahead, mut frame, b"/login\rnone\r\x03secret\r", 15 * QUIET) && typed_ahead.sent == ["/login"]
+        let replayed = Field { menu: list.menu.clone(), later: typed_ahead.later.clone(), ..new_field() }
+        assert !resume(mut replayed) && replayed.leaving && replayed.missed && replayed.input.is_empty() && replayed.later.is_empty()
+        let key = Field { hidden: true, later: list.later.clone(), ..new_field() }
+        assert resume(mut key) && key.sent == ["secret"]
+        let given_up = Field { hidden: true, ..new_field() }
+        assert !feed(mut given_up, mut frame, b"\x03\x1b[200~sec", 15 * QUIET) && feed(mut given_up, mut frame, b"ret\x1b[201~\r", 16 * QUIET)
+        assert given_up.left && given_up.sent.is_empty() && given_up.later.len() == 2
+        let next = Field { later: key.later.clone(), ..new_field() }
+        assert resume(mut next) && next.sent == ["hello"] && next.later.is_empty()
     }
 }
 
@@ -373,10 +696,63 @@ test "Num Lock does not change the keys" {
         let field = new_field()
         assert feed(mut field, mut frame, b"one\rnew", 1)
         field.sent.clear()
+        assert !resume(mut field)
         assert !feed(mut field, mut frame, b"\x1b[1;129A", 2) && field.input.text() == "one"
         assert !feed(mut field, mut frame, b"\x1b[1;129B", 3) && field.input.text() == "new"
         assert !feed(mut field, mut frame, b"\x1b[99;133u", 4) && field.input.is_empty()
         assert feed(mut field, mut frame, b"\x1b[99;133u", 5) && field.left
+    }
+}
+
+test "a slash offers the commands and a longer line is a message" {
+    let field = Field { commands: commands(), ..new_field() }
+    type_keys(mut field, "/lo")
+    assert listed(field).len() == 2 && listed(field)[0].name == "/login"
+    press_key(mut field, terminal.KEY_DOWN, 0)
+    press_key(mut field, terminal.KEY_TAB, 0)
+    assert field.input.text() == "/logout" && listed(field).is_empty() && field.sent.is_empty()
+    press_key(mut field, 'c', terminal.MOD_CTRL)
+    type_keys(mut field, "/mod\n/work/app.log is long\n")
+    assert field.sent == ["/model", "/work/app.log is long"]
+    press_key(mut field, terminal.KEY_UP, 0)
+    assert field.input.text() == "/work/app.log is long"
+}
+
+test "a menu finds a choice by its words and takes another name only when it may" {
+    let choices: Vec<Choice> = [Choice { name: "a/small", note: "cheap" }, Choice { name: "a/large" }, Choice { name: "b/large", note: "cheap" }, Choice { name: "A/LARGE" }]
+    let cases: Vec<(str, u64, bool, str)> = [("", 0, false, "a/small"), ("", 1, false, "a/large"), ("CHEAP large", 0, false, "b/large"), ("a/large", 0, true, "a/large"), ("A/LARGE", 0, false, "A/LARGE"), ("A/large", 0, false, "a/large"), ("c/new", 0, true, "c/new"), ("c/new", 0, false, "")]
+    for (text, downs, free, taken) in cases {
+        let field = Field { menu: .Some(Menu { choices: choices.clone(), free }), ..new_field() }
+        type_keys(mut field, text)
+        for _ in 0..downs { press_key(mut field, terminal.KEY_DOWN, 0) }
+        press_key(mut field, terminal.KEY_ENTER, 0)
+        assert (field.sent.remove(0) ?? "") == taken && !field.left
+        press_key(mut field, terminal.KEY_ESCAPE, 0)
+        assert field.left
+    }
+}
+
+test "a secret shows its length only and Ctrl+C gives it up" {
+    let field = Field { hidden: true, commands: commands(), ..new_field() }
+    type_keys(mut field, "/köy")
+    assert shown_text(field).0 == "••••" && shown_text(field).1 == "••••".len() && listed(field).is_empty()
+    press_key(mut field, terminal.KEY_LEFT, 0)
+    assert shown_text(field).1 == "•••".len()
+    press_key(mut field, 'c', terminal.MOD_CTRL)
+    assert field.left && field.sent.is_empty()
+}
+
+test "a script names a choice by number or name" {
+    let choices: Vec<Choice> = [Choice { name: "one" }, Choice { name: "two" }]
+    for (line, free, taken) in [("2", false, "two"), ("one", false, "one"), ("3", false, ""), ("other", true, "other"), ("", true, "")] { assert (typed_choice(line, choices, free) ?? "") == taken }
+}
+
+test "the field knows when the terminal has answered" {
+    provide { std.sys.Host } {
+        let frame = new_frame(tui.RunConfig { alt_screen: false, inline_rows: 11, mouse: false, probes: false })
+        let field = new_field()
+        assert !feed(mut field, mut frame, b"x", 1) && !field.settled
+        assert !feed(mut field, mut frame, b"\x1b[?1;2;4c", 2) && field.settled && field.input.text() == "x"
     }
 }
 

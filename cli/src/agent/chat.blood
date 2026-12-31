@@ -26,7 +26,7 @@ priv fn compact(tokens: u64) -> str {
 priv fn turn_line(turn: Turn, now: u64) -> str {
     let sum = total(turn)
     let parts: Vec<str> = [
-        seconds(std.u64.saturating_sub(now, turn.started)), "${turn.requests.len()} calls",
+        seconds(std.u64.saturating_sub(now, turn.started)), "${turn.requests.len()} ${if turn.requests.len() == 1 { "call" } else { "calls" }}",
         "${compact(sum.usage.input + sum.usage.cached + sum.usage.stored)} in", "${compact(sum.usage.output)} out",
     ]
     if sum.usd is .Some(usd) { if usd > 0.0 { parts.push("$$${std.text.fmt_f64_fixed(usd, 4)}") } }
@@ -46,7 +46,7 @@ priv fn add_turn(mut spent: Spent, turn: Turn) {
 }
 
 priv fn footer(options: Options, spent: Spent) -> str {
-    let parts: Vec<str> = [options.model.clone()]
+    let parts: Vec<str> = [if options.model.is_empty() { "no model" } else { options.model.clone() }]
     if !options.effort.is_empty() { parts.push(options.effort.clone()) }
     if options.mode != Mode.Host { parts.push(place_name(options.mode)) }
     if spent.context > 0 { parts.push("${compact(spent.context)} context") }
@@ -58,7 +58,7 @@ priv fn footer(options: Options, spent: Spent) -> str {
 priv fn place_name(mode: Mode) -> str { match mode { .Host => "host", .Shell => "guest shell", .Blood => "RLM kernel", .Nix => "Nix REPL" } }
 
 priv fn ready_line(options: Options, hands: Hands, skills: Vec<Skill>) -> str {
-    let parts: Vec<str> = ["Ready", options.model.clone()]
+    let parts: Vec<str> = ["Ready", if options.model.is_empty() { "no model yet, /login connects one" } else { options.model.clone() }]
     let names: Vec<str> = []
     for skill in skills { names.push(skill.name.clone()) }
     if !names.is_empty() { parts.push(std.text.join(names, ", ")) }
@@ -70,8 +70,8 @@ priv fn ready_line(options: Options, hands: Hands, skills: Vec<Skill>) -> str {
         for item in hands.tools { if item.place != Origin.Guest { outside.push(item.name.clone()) } }
         if !outside.is_empty() { parts.push("outside the guest: ${std.text.join(outside, ", ")}") }
     }
-    parts.push(if options.edit { "edits enabled" } else { "read only" })
-    parts.push("/quit")
+    parts.push(if options.edit { "edits enabled" } else if options.mode == Mode.Host { "read only" } else { "changes come as a patch" })
+    parts.push("/help")
     std.text.join(parts, " · ")
 }
 
@@ -103,26 +103,26 @@ priv fn interrupted_turn() -> Option<Turn> needs { Meter, std.sys.Clock } {
 }
 
 /// A signal that came before the claim of the turn counts, whichever task reports it.
-priv fn report_turn(turn: Turn, label: Label, now: u64) needs { Screen } {
+priv fn report_turn(turn: Turn, now: u64) needs { Screen } {
     let line = turn_line(turn, now)
-    Screen.measure(if turn.halted { "Interrupted · $line" } else { line }, metrics(turn, label, now))
+    Screen.measure(if turn.halted { "Interrupted · $line" } else { line }, metrics(turn, turn.label, now))
 }
 
 /// The numbers of an interrupted turn and what it had already saved.
-priv fn report_interrupt(label: Label) needs { Meter, Screen, std.sys.Clock } {
+priv fn report_interrupt() needs { Meter, Screen, std.sys.Clock } {
     if interrupted_turn() is .Some(turn) {
         let now = std.sys.Clock.now()
         let open = if turn.saving.is_empty() { "" } else { "The program ended while it saved ${turn.saving}. The files there can be missing." }
         let note = joined([turn.outcome.text.clone(), open])
         if !note.is_empty() { Screen.finish(Ending { note }) }
-        report_turn(turn, label, now)
+        report_turn(turn, now)
     }
     Screen.close()
 }
 
 /// Handle Ctrl-C and its relatives. Every other task blocks them, so a session that cannot see them ends at once.
 /// A reader that stopped reading can hold the report up, but never the end of the processes behind the chat.
-priv fn watch(label: Label, token: std.tasks.CancelToken) needs { Desk, Meter, Screen, Cleanup, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn watch(token: std.tasks.CancelToken) needs { Desk, Meter, Screen, Cleanup, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let code: u8 = 130
     let trouble = ""
     provide { std.sys.Signals.Live } {
@@ -140,7 +140,7 @@ priv fn watch(label: Label, token: std.tasks.CancelToken) needs { Desk, Meter, S
     scope {
         let report = fork {
             if !trouble.is_empty() { Screen.notice(trouble) }
-            report_interrupt(label)
+            report_interrupt()
         }
         let deadline = std.sys.Clock.now() + REPORT_SECONDS * SECOND
         while !std.tasks.Task.is_finished(report) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(5)) }
@@ -158,25 +158,24 @@ priv fn chat(args: Vec<str>, unit: str) -> u8 needs { std.sys.Process, std.sys.F
         }
     }
     let _ = Posix.umask(0o022)
-    let label = Label { model: options.model.clone(), mode: mode_name(options.mode), plain: options.plain, tools: session_tools(options) }
     provide { LiveMeter, LiveCleanup, LiveDesk } {
         if std.sys.Stdio.is_tty(1) {
             provide { CellScreen(colorful(), !unit.is_empty()) } {
-                if field_usable() { provide { FieldInput(colorful()) } { watched(options, unit, label)? } } else { provide { LineInput } { watched(options, unit, label)? } }
+                if field_usable() { provide { FieldInput(colorful()) } { watched(options, unit)? } } else { provide { LineInput } { watched(options, unit)? } }
             }
         } else {
-            provide { PlainScreen(options.model == "local" && unit.is_empty(), options.mode != Mode.Host) } { provide { LineInput } { watched(options, unit, label)? } }
+            provide { PlainScreen(options.model == "local" && unit.is_empty(), options.mode != Mode.Host) } { provide { LineInput } { watched(options, unit)? } }
         }
     }
 }
 
 /// This task blocks the signals before another one starts, so they wait for the watcher.
-priv fn watched(options: Options, unit: str, label: Label) -> u8 needs { Desk, Keyboard, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys, std.sys.Signals } fails { std.sys.IoError } {
+priv fn watched(options: Options, unit: str) -> u8 needs { Desk, Keyboard, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys, std.sys.Signals } fails { std.sys.IoError } {
     let blocked = std.sys.Signals.open([.Int, .Term, .Hup])?
     let trouble = ""
     scope {
         let token = std.tasks.scope_token()
-        let watcher = fork { watch(label, token) }
+        let watcher = fork { watch(token) }
         let animation = fork { animate(token) }
         trouble = try {
             chat_model(options, unit)?
@@ -203,50 +202,145 @@ priv fn output_limit(target: Target) -> u64 {
     MESSAGES_LIMIT
 }
 
-priv fn outline_for(options: Options, target: Target, session: str) -> Outline {
-    Outline {
-        model: target.model.clone(), system: "", tools: [], effort: options.effort.clone(), session: session.clone(),
+/// What stays the same when the person takes another model. `unit` limits the chat to one service.
+priv struct Setting {
+    skills: Vec<Skill>
+    budget: str
+    session: str
+    unit: str
+    /// The command line names the model.
+    named: bool
+}
+
+/// Everything that follows from the model: its tools, the prompt, the limits and the model of the sub-queries.
+priv fn arrange(mut talk: Talk, mut hands: Hands, setting: Setting, target: Target) needs { Meter, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    let options = hands.options.clone()
+    let guest = options.mode != Mode.Host
+    let local = options.model == "local"
+    hands.tools = session_tools(options)
+    talk.calls = if guest { GUEST_CALLS } else if local { LOCAL_CALLS } else { HOST_CALLS }
+    let guide = if guest { guest_prompt(options.mode, options.check, options.plain, options.memory, all_skills()?) } else { "" }
+    let outline = Outline {
+        model: target.model.clone(), system: "", tools: [], effort: options.effort.clone(), session: setting.session.clone(),
         limit: output_limit(target), provider: target.provider.name.clone(), wire: target.provider.wire,
+    }
+    talk.outline = Outline { system: system_prompt(hands.tools, options.files, setting.skills, guide, setting.budget, talk.calls), tools: hands.tools.clone(), ..outline.clone() }
+    hands.guest.question = Outline { system: ASK_PROMPT, effort: "", session: "", ..outline }
+    hands.guest.limit = if local { 2400 } else { 8000 }
+    Meter.note(.Label { label: Label { model: options.model.clone(), mode: mode_name(options.mode), plain: options.plain, tools: hands.tools.clone() } })
+}
+
+/// The model of the last choice. When it cannot be used any more, the chat starts without one and can connect another.
+priv fn first_model(options: Options) -> str needs { Screen, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let model = if options.model.is_empty() { remembered_model() } else { options.model.clone() }
+    try { let _ = target_named(model)? } catch {
+        Trouble { text } => {
+            if !options.model.is_empty() { fail Trouble { text } }
+            Screen.notice("$model: $text")
+            model = ""
+        }
+    }
+    model
+}
+
+priv fn chat_model(given: Options, unit: str) -> () needs { Keyboard, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+    // Only a session with its own directory has to have a private state directory.
+    if (given.mode != Mode.Host && !given.usual) || given.model == "local" { let _ = clean_state()? } else { remove_abandoned(state_directory()) ?? () }
+    let options = Options { model: first_model(given)?, ..given.clone() }
+    for file in options.files { refuse_keys(project_file(file)?)? }
+    let budget = if options.plain || !std.os.linux() { "" } else { budget() }
+    let setting = Setting { skills: select_skills(options.skills)?, budget, session: std.enc.hex_str(std.sys.Random.bytes(16) ?? []), unit: unit.clone(), named: !given.model.is_empty() }
+    let talk = Talk { outline: Outline { model: "", system: "", tools: [] }, calls: 0 }
+    let hands = Hands { options, tools: [] }
+    if hands.options.mode != Mode.Host {
+        let obstacle = guest_chat(mut talk, mut hands, setting)?
+        if obstacle.is_empty() { return }
+        Screen.notice("$obstacle. This chat sees only files that you name: shopper FILE")
+        hands.options.mode = .Host
+    }
+    provide { NoKernel } { hold_chat(mut talk, mut hands, setting)? }
+}
+
+/// Without a chosen mode a guest that cannot start is an obstacle that the chat goes around. An empty text means that the chat took place.
+priv fn guest_chat(mut talk: Talk, mut hands: Hands, setting: Setting) -> str needs { Keyboard, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+    let state = state_directory()
+    let session = try { open_session(clean_state()?)? } catch {
+        std.sys.IoError { path, kind } => if hands.options.usual { return "$path (${kind.message()})" } else { fail std.sys.io(kind, path) }
+    }
+    defer discard(session)
+    hands.guest = Guest { state, session: session.clone(), check: hands.options.check.clone(), plain: hands.options.plain, memory: hands.options.memory }
+    try {
+        let _ = guest_runner()?
+        prepare_session(mut hands.guest, std.sys.cwd()?, setting.budget)?
+    } catch {
+        Trouble { text } => if hands.options.usual { return text } else { fail Trouble { text } }
+        std.sys.IoError { path, kind } => if hands.options.usual { return "$path (${kind.message()})" } else { fail std.sys.io(kind, path) }
+    }
+    provide { GuestKernel(session, hands.options.check) } { hold_chat(mut talk, mut hands, setting)? }
+    std.mem.replace(mut talk.obstacle, "")
+}
+
+/// The chat goes on with every model that the person chooses.
+priv fn hold_chat(mut talk: Talk, mut hands: Hands, setting: Setting) needs { Keyboard, Kernel, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+    loop {
+        // Another chat can take the login away at any time, so it is looked up once.
+        let target = target_named(hands.options.model) catch {
+            Trouble { text } => {
+                hands.options.model = do_without(talk, setting, text)? ?? ""
+                continue
+            }
+        }
+        arrange(mut talk, mut hands, setting, target)?
+        retell(mut talk, mut hands)
+        let .Some(model) = with_model(mut talk, mut hands, setting, target)? else { return }
+        hands.options.model = model
     }
 }
 
-priv fn chat_model(options: Options, unit: str) -> () needs { Keyboard, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
-    // Only a session with its own directory has to have a private state directory.
-    if options.mode != Mode.Host || options.model == "local" { let _ = clean_state()? } else { remove_abandoned(state_directory()) ?? () }
-    for file in options.files { let _ = project_file(file)? }
-    let session = std.enc.hex_str(std.sys.Random.bytes(16) ?? [])
+/// Provide the model of `target`, which `hands` names. Returns the next one, or None when the chat is over.
+priv fn with_model(mut talk: Talk, mut hands: Hands, setting: Setting, target: Target) -> Option<str> needs { Keyboard, Kernel, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+    let options = hands.options.clone()
+    if options.model.is_empty() { return provide { NoModel } { converse(mut talk, mut hands, setting)? } }
     if options.model == "offline" {
         let guest = guest_tools(options)
         let script = Script { plain: options.plain, file: if options.files.is_empty() { "" } else { options.files[0].clone() }, tool: if guest.is_empty() { "" } else { guest[0].name.clone() } }
-        let target = Target { provider: Provider { name: "offline", url: "", key: "", wire: .Completions }, model: "offline" }
-        provide { OfflineModel(script) } { chat_guest(options, unit, outline_for(options, target, session))? }
-        return
+        return provide { OfflineModel(script) } { converse(mut talk, mut hands, setting)? }
     }
-    if options.model == "local" {
-        let engine = start_engine()?
-        defer stop_engine(move engine)
-        let provider = Provider { name: "local", url: engine.url.clone(), key: "", wire: .Completions, custom: true }
-        let target = Target { provider, model: "local", secret: engine.key.clone() }
-        chat_remote(options, unit, target, session)?
-        return
+    if options.model != "local" { return with_remote(target, mut talk, mut hands, setting)? }
+    let engine = start_engine() catch {
+        Trouble { text } => return do_without(talk, setting, text)?
+        std.sys.IoError { path, kind } => return do_without(talk, setting, "$path (${kind.message()})")?
     }
-    chat_remote(options, unit, connect_provider(options.model)?, session)?
+    defer stop_engine(move engine)
+    if talk.greeted { remember_local() }
+    let provider = Provider { name: "local", url: engine.url.clone(), key: "", wire: .Completions, custom: true }
+    with_remote(Target { provider, model: "local", secret: engine.key.clone() }, mut talk, mut hands, setting)?
+}
+
+priv fn remember_local() needs { Screen, std.sys.Env, std.sys.Fs } { remember_model("local") catch { Trouble { text } => Screen.notice(text) } }
+
+/// When the model of the last time does not start, the chat goes on without one. A person can take another one and keeps
+/// the message. What they typed ahead was meant for the first one. A model that a script or the command line names is the
+/// only one that counts.
+priv fn do_without(talk: Talk, setting: Setting, text: str) -> Option<str> needs { Keyboard, Screen, std.sys.Stdio } fails { std.sys.IoError, Trouble } {
+    if if talk.greeted { !std.sys.Stdio.is_tty(0) } else { setting.named } { fail Trouble { text: text.clone() } }
+    Screen.notice(text)
+    drop_ahead()?
+    .Some("")
 }
 
 /// Only a server that the user named may be reached without encryption or in a private network.
-priv fn chat_remote(options: Options, unit: str, target: Target, session: str) -> () needs { Keyboard, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+priv fn with_remote(target: Target, mut talk: Talk, mut hands: Hands, setting: Setting) -> Option<str> needs { Keyboard, Kernel, Meter, Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
     let own = target.provider.custom
     let config = http.ClientReactorConfig { allow_http: own, allow_private_ips: own }
-    let outline = outline_for(options, target, session)
     provide { http.DnsLookup, OwnRoots(std.sys.Env.var_non_empty("SSL_CERT_FILE") ?? "") } {
         if target.provider.url.starts_with("http://") {
-            provide { http.Client.Reactor(config) } { provide { RemoteModel(target) } { chat_guest(options, unit, outline)? } }
-            return
+            return provide { http.Client.Reactor(config) } { provide { RemoteModel(target) } { converse(mut talk, mut hands, setting)? } }
         }
         try {
             provide { nix_store_shopper.openssl.Live } {
                 provide { Https } {
-                    provide { http.Client.ReactorWithTls(config) } { provide { RemoteModel(target) } { chat_guest(options, unit, outline)? } }
+                    provide { http.Client.ReactorWithTls(config) } { provide { RemoteModel(target) } { converse(mut talk, mut hands, setting)? } }
                 }
             }
         } catch {
@@ -257,74 +351,102 @@ priv fn chat_remote(options: Options, unit: str, target: Target, session: str) -
     }
 }
 
-priv fn open_guest(options: Options, budget: str) -> Guest needs { Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Random, Posix } fails { std.sys.IoError, Trouble } {
-    let state = state_directory()
-    let session = open_session(state)?
-    errdefer discard(session)
-    let guest = Guest { state, session: session.clone(), check: options.check.clone(), plain: options.plain, memory: options.memory, limit: if options.model == "local" { 2400 } else { 8000 } }
-    prepare_session(mut guest, std.sys.cwd()?, budget)?
-    guest
+/// What a person wants next.
+priv enum Wish {
+    Send { text: str }
+    Switch { model: str }
+    Leave
 }
 
-priv fn chat_guest(options: Options, unit: str, outline: Outline) -> () needs { Keyboard, Model, Meter, Screen, Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, Posix } fails { std.sys.IoError, Trouble } {
-    if !unit.is_empty() {
-        provide { NoKernel } { diagnose(options, unit, outline)? }
-        return
-    }
-    let budget = if options.plain || !std.os.linux() { "" } else { budget() }
-    let skills = select_skills(options.skills)?
-    let hands = Hands { options: options.clone(), tools: session_tools(options) }
-    if options.mode == Mode.Host {
-        let calls = if options.model == "local" { LOCAL_CALLS } else { HOST_CALLS }
-        let system = system_prompt(hands.tools, options.files, skills, "", budget, calls)
-        let talk = Talk { outline: Outline { system, tools: hands.tools.clone(), ..outline.clone() }, calls }
-        provide { NoKernel } { converse(mut talk, mut hands, skills)? }
-        return
-    }
-    let guide = guest_prompt(options.mode, options.check, options.plain, options.memory, all_skills()?)
-    let system = system_prompt(hands.tools, options.files, skills, guide, budget, GUEST_CALLS)
-    let talk = Talk { outline: Outline { system, tools: hands.tools.clone(), ..outline.clone() }, calls: GUEST_CALLS }
-    hands.guest = open_guest(options, budget)?
-    let session = hands.guest.session.clone()
-    defer discard(session)
-    hands.guest.question = Outline { system: ASK_PROMPT, effort: "", session: "", ..outline.clone() }
-    provide { GuestKernel(session, options.check) } {
-        let report = Kernel.ready()?
-        hands.guest.seed = report.tree.clone()
-        hands.guest.exported = report.tree.clone()
-        hands.guest.accepted = Accepted { tree: report.tree }
-        converse(mut talk, mut hands, skills)?
-    }
-}
-
-priv fn next_prompt(mut talk: Talk, mut hands: Hands, spent: Spent) -> Option<str> needs { Keyboard, Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { std.sys.IoError } {
-    loop {
-        let .Some(line) = Keyboard.read(footer(hands.options, spent))? else { return .None }
-        let command = line.trim().clone()
-        if command == "/quit" || command == "/exit" { return .None }
-        if !command.starts_with("/") { return .Some(line) }
-        if command == "/show" { Screen.show() } else { Screen.say(if command == "/forget" { forget_turn(mut talk, mut hands) } else { local_action(command) }) }
-    }
-}
-
-/// A failed turn ends piped input with an error, and so does a result that could not be saved until the end. A person at the keyboard can read the reason and go on.
-priv fn converse(mut talk: Talk, mut hands: Hands, skills: Vec<Skill>) -> () needs { Keyboard, Model, Kernel, Meter, Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Tty } fails { std.sys.IoError, Trouble } {
-    let options = hands.options.clone()
-    let label = Label { model: options.model.clone(), mode: mode_name(options.mode), plain: options.plain, tools: hands.tools.clone() }
-    let spent = Spent {}
+/// The commands about models can take the chat to another one. A script that does not get what it asked for ends, because
+/// its next lines are meant for that model. What a person typed ahead for it is dropped, but `/logout` leads to no other model.
+priv fn model_command(name: str, rest: str, current: str) -> Option<str> needs { Keyboard, Screen, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
     let person = std.sys.Stdio.is_tty(0)
-    let unsaved = ""
-    Screen.ready(ready_line(options, hands, skills))
+    try {
+        match name {
+            "/login" => log_in(current)?
+            "/logout" => log_out(current)?
+            _ => if rest.is_empty() { choose_model(current)? } else { .Some(use_model(rest)?) }
+        }
+    } catch {
+        Trouble { text } => {
+            if !person { fail Trouble { text } }
+            Screen.say(text)
+            if name != "/logout" { drop_ahead()? }
+            .None
+        }
+        std.sys.IoError { path, kind } => fail std.sys.io(kind, path)
+    }
+}
+
+priv fn next_wish(mut talk: Talk, mut hands: Hands) -> Wish needs { Keyboard, Screen, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+    let current = hands.options.model.clone()
     loop {
-        let .Some(message) = next_prompt(mut talk, mut hands, spent)? else {
-            if !unsaved.is_empty() && !person { fail Trouble { text: unsaved } }
-            return
+        let .Some(line) = Keyboard.read(footer(hands.options, talk.spent))? else { return .Leave }
+        let .Some((name, rest)) = command_in(line) else { return .Send { text: line } }
+        match name {
+            "/quit" => return .Leave
+            "/show" => Screen.show()
+            "/forget" => Screen.say(forget_turn(mut talk, mut hands))
+            "/model" | "/login" | "/logout" => if model_command(name, rest, current)? is .Some(model) {
+                if model != current || current != "local" { return .Switch { model } }
+                // It is running already, but the next chat shall start with it too.
+                remember_local()
+                Screen.say("The chat goes on with local.")
+            }
+            _ => Screen.say(local_action(name, rest))
+        }
+    }
+}
+
+/// A message without a model waits until one is connected.
+priv fn connect_for(mut talk: Talk, message: str) -> Option<str> needs { Keyboard, Screen, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+    let chosen = model_command("/model", "", "")?
+    if chosen.is_some() { talk.waiting = message.clone() } else { Screen.say("Your message was not sent, because no model is connected. The Up key brings it back.") }
+    chosen
+}
+
+/// Go on until the person leaves or takes another model, which is returned.
+/// A failed turn ends piped input with an error, and so does a result that could not be saved until the end. A person at the keyboard can read the reason and go on.
+priv fn converse(mut talk: Talk, mut hands: Hands, setting: Setting) -> Option<str> needs { Keyboard, Model, Kernel, Meter, Screen, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys } fails { std.sys.IoError, Trouble } {
+    let options = hands.options.clone()
+    if !setting.unit.is_empty() {
+        diagnose(options, setting.unit, talk.outline)?
+        return .None
+    }
+    let person = std.sys.Stdio.is_tty(0)
+    if talk.greeted { Screen.say(if options.model.is_empty() { "No model is connected now." } else { "The chat goes on with ${options.model}." }) } else { Screen.ready(ready_line(options, hands, setting.skills)) }
+    talk.greeted = true
+    loop {
+        let message = if talk.waiting.is_empty() {
+            match next_wish(mut talk, mut hands)? {
+                .Send { text } => text
+                .Switch { model } => return .Some(model)
+                .Leave => {
+                    if !talk.unsaved.is_empty() && !person { fail Trouble { text: talk.unsaved.clone() } }
+                    return .None
+                }
+            }
+        } else { std.mem.replace(mut talk.waiting, "") }
+        if options.model.is_empty() {
+            if !person { fail Trouble { text: NO_MODEL } }
+            if connect_for(mut talk, message)? is .Some(model) { return .Some(model) }
+            continue
         }
         Meter.note(.Begin)
-        if Meter.turn().is_none() { return }
+        if Meter.turn().is_none() { return .None }
         Screen.begin(terminal_width())
         let closing = Closing {}
         if options.mode != Mode.Host {
+            wake_guest(mut hands.guest) catch {
+                Trouble { text } => {
+                    Meter.note(.End)
+                    if !options.usual { fail Trouble { text } }
+                    talk.waiting = message
+                    talk.obstacle = text.split("\n")[0].clone()
+                    return .None
+                }
+            }
             begin_turn(mut hands.guest, message) catch {
                 Trouble { text } => closing.trouble = text
                 std.sys.IoError { path, kind } => closing.trouble = "$path (${kind.message()})"
@@ -336,20 +458,20 @@ priv fn converse(mut talk: Talk, mut hands: Hands, skills: Vec<Skill>) -> () nee
         if options.mode != Mode.Host {
             let (outcome, patch) = finish_turn(mut hands.guest)
             ending.note = outcome.text.clone()
-            unsaved = if outcome.export_failed { outcome.text } else { "" }
+            talk.unsaved = if outcome.export_failed { outcome.text } else { "" }
             ending.patch = patch
         }
         Meter.note(.Verified)
         let claimed = Meter.claim()
-        let .Some(turn) = claimed else { return }
+        let .Some(turn) = claimed else { return .None }
         let now = std.sys.Clock.now()
         let failed = !closing.trouble.is_empty()
         if failed && person { Screen.notice(closing.trouble) }
         Screen.finish(ending)
-        report_turn(turn, label, now)
+        report_turn(turn, now)
         Meter.note(.End)
         if failed && !person { fail Trouble { text: closing.trouble } }
-        add_turn(mut spent, turn)
+        add_turn(mut talk.spent, turn)
     }
 }
 
@@ -398,7 +520,7 @@ test "no turn starts after a signal and the running one can still end" {
             Meter.note(.Begin)
             Meter.note(.Halt)
             provide { std.sys.Stdio.Capture } {
-                provide { CellScreen(false, false) } { report_turn(Meter.claim() ?? Turn {}, Label { model: "m", mode: "shell", plain: false, tools: [] }, 0) }
+                provide { CellScreen(false, false) } { report_turn(Meter.claim() ?? Turn {}, 0) }
                 assert std.sys.Stdio.Capture.stdout_text()?.contains("Interrupted · ")
                 assert std.sys.Stdio.Capture.stderr_text()?.contains("\"interrupted\":true")
             }
@@ -433,7 +555,7 @@ test "an interrupt while a patch is saved still names the patch" {
             Meter.note(.Begin)
             Meter.note(.Saving { path: "/state/a" })
             Meter.note(.Halt)
-            provide { SavingClock, PlainScreen(false, true) } { report_interrupt(Label { model: "m", mode: "shell", plain: false, tools: [] }) }
+            provide { SavingClock, PlainScreen(false, true) } { report_interrupt() }
             let report = std.sys.Stdio.Capture.stderr_text()?
             assert std.sys.Stdio.Capture.stdout_text()?.contains("Patch · a\n")
             assert report.contains("\"interrupted\":true") && report.contains("\"patchExported\":true")
@@ -443,7 +565,7 @@ test "an interrupt while a patch is saved still names the patch" {
             Meter.note(.Saving { path: "/state/a" })
             Meter.note(.Halt)
             std.sys.Clock.Test.set_step(std.time.seconds(1))
-            provide { PlainScreen(false, true) } { report_interrupt(Label { model: "m", mode: "shell", plain: false, tools: [] }) }
+            provide { PlainScreen(false, true) } { report_interrupt() }
             assert std.sys.Stdio.Capture.stdout_text()?.contains("The program ended while it saved /state/a.")
         }
     }
@@ -452,7 +574,7 @@ test "an interrupt while a patch is saved still names the patch" {
 test "the footer and the turn line show what a turn cost" {
     let usage = Usage { input: 1200, output: 340, cached: 11_000 }
     let turn = Turn { running: true, requests: [Request { usage, usd: .Some(0.0123) }] }
-    assert turn_line(turn, 2_000_000_000) == "${seconds(2_000_000_000)} · 1 calls · 12.2k in · 340 out · $$0.0123"
+    assert turn_line(turn, 2_000_000_000) == "${seconds(2_000_000_000)} · 1 call · 12.2k in · 340 out · $$0.0123"
     let spent = Spent {}
     add_turn(mut spent, turn)
     assert footer(Options { model: "m", mode: .Shell, effort: "low" }, spent) == "m · low · guest shell · 12.5k context · $$0.0123 · /help"

@@ -18,6 +18,11 @@ priv layer RemoteModel(target: Target): Model needs { http.Client, std.sys.Clock
     }
 }
 
+/// A chat that waits for its first login.
+priv layer NoModel: Model {
+    fn answer(_outline: Outline, _history: Vec<str>, _input: Input, _aloud: bool) -> Answer { Answer { stop: .Error, error: "No model is connected." } }
+}
+
 /// The scripted model for tests and demonstrations. It passes the message to `tool`, or reads `file`, and reports the result.
 priv struct Script {
     plain: bool = false

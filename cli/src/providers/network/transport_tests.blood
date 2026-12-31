@@ -261,7 +261,7 @@ test "two small requests never cost as much as a large one" {
     }
 }
 
-test "a request that does not fit is marked and a sub-query never hands out the login" {
+test "a request that does not fit is marked and an answer never hands out the login" {
     let cases: Vec<(u16, str, bool)> = [(413, "", true), (400, "the request exceeds the available context size", true), (400, "bad", false), (401, "too long", false)]
     for (status, body, oversize) in cases {
         provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(status, body)) } {
@@ -269,7 +269,7 @@ test "a request that does not fit is marked and a sub-query never hands out the 
         }
     }
     provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(200, "${STREAM.replace("Grüße", "the key")}$STREAM_END")) } {
-        provide { LiveMeter, PlainScreen(false, false) } { assert asked(false).0.text == "the [hidden]" }
+        provide { LiveMeter, PlainScreen(false, false) } { for aloud in [true, false] { assert asked(aloud).0.text == "the [hidden]" } }
     }
 }
 
@@ -280,6 +280,30 @@ test "the notice of a retry hides the login as a whole" {
         }
         let shown = std.sys.Stdio.Capture.stderr_text()?
         assert shown.contains("[hidden]") && !shown.contains("a Next")
+    }
+}
+
+test "no error shows a login that the screen would put together" {
+    let target = Target { secret: "a Next", ..anthropic() }
+    for quoted in ["Invalid a Next", "Invalid a\\nNext", "Invalid a \\t Next", "Invalid a N\\u0001ext"] {
+        let refusal = "{\"type\":\"error\",\"error\":{\"message\":\"$quoted\"}}"
+        let config = replies(200, "event: error\ndata: $refusal\n\n").with_route(http.StubRoute.text(.Get, .Exact { path: "/v1/models" }, 401, refusal))
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config) } {
+            provide { LiveMeter, PlainScreen(false, false) } {
+                let offer = request_listing(target)
+                assert offer.refused && offer.trouble == "The provider answered with status 401: Invalid [hidden]"
+                let answer = provide { RemoteModel(target) } { Model.answer(question(), [], .Prompt { text: "Hello" }, true) }
+                assert answer.stop == Stop.Error && answer.error.ends_with("Invalid [hidden]")
+            }
+        }
+    }
+}
+
+test "no listed model names the login" {
+    let target = Target { provider: Provider { name: "lab", ..standard_providers()[0].clone() }, secret: "lab/token", ..anthropic() }
+    let listing = "{\"data\":[{\"id\":\"token\"},{\"id\":\"to\\u0001ken\"},{\"id\":\"a-lab/token\"},{\"id\":\"other\"}]}"
+    provide { http.Client.Stub(replies(200, "").with_route(http.StubRoute.text(.Get, .Exact { path: "/v1/models" }, 200, listing))) } {
+        assert request_listing(target).models == ["other"]
     }
 }
 

@@ -90,12 +90,19 @@ priv fn drive(mut vm: std.sys.IoChild, place: Place, mut ledger: Ledger, order: 
     }
 }
 
-priv fn start_guest(place: Place) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Trouble } {
+/// The program that starts a guest. It fails at once where no guest can run.
+priv fn guest_runner() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Trouble } {
     let runner = "${library()?}/guest/bin/run-guest"
-    if !std.sys.Fs.exists(runner)? { fail Trouble { text: "The guest is not installed. Use the with-guest package or run `just guest`." } }
-    if !std.sys.Fs.exists("/dev/kvm")? { fail Trouble { text: "The shell requires x86-64 Linux with access to /dev/kvm." } }
+    if !std.sys.Fs.exists(runner)? { fail Trouble { text: "The guest is not installed. Use the with-guest package or run `just guest`" } }
+    let device = std.sys.Fs.open("/dev/kvm", .ReadWrite) ?? fail Trouble { text: "The guest needs x86-64 Linux with access to /dev/kvm" }
+    std.sys.Fs.close_quiet(move device)
+    if resources().1 < 2048 { fail Trouble { text: "The guest needs 2 GiB of free memory" } }
+    runner
+}
+
+priv fn start_guest(place: Place) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let runner = guest_runner()?
     let (cpu, mib, _) = resources()
-    if mib < 2048 { fail std.sys.io(.Other { code: 12 }, "2 GiB of free memory for the guest") }
     std.sys.Fs.make_dir_all("${place.dir}/inbox")?
     let cmd = std.sys.command(runner)
     cmd.args = [

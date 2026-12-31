@@ -100,6 +100,13 @@ test "the local model of a killed chat is stopped by the next one" {
         defer std.sys.Net.close_quiet(move listener)
         let program = stub_installation(bench, std.sys.Net.local_port(listener)?)?
         let extra: Vec<str> = ["SHOPPER_MODEL=${bench.project}/value"]
+        let changed = run_chat(bench, program, ["offline", "--plain"], "/model local\n/quit\n", extra)?
+        assert changed.code == 0 && changed.out.contains("The chat goes on with local.") && names_in("${bench.root}/state/nix-store-shopper").is_empty()
+        for (lines, last) in [("/quit\n", "offline"), ("/model local\n/quit\n", "local")] {
+            remember_for(bench, "offline")?
+            assert run_chat(bench, program, ["local", "--plain"], lines, extra)?.code == 0
+            assert std.sys.Fs.read_text("${bench.root}/.config/nix-store-shopper/settings.json")?.contains("\"$last\"")
+        }
         for (next, code) in [("value", 0u64), ("missing", 1)] {
             let chat = start_chat(bench, program, ["local", "--plain"], extra)?
             defer stop_chat(move chat)
@@ -132,13 +139,26 @@ test "a guest that cannot start is explained and its kernel ends although nobody
         let program = stub_installation(bench, 1)?
         std.sys.Fs.remove("${bench.root}/installed/lib/guest") ?? ()
         let shown = run_chat(bench, program, ["offline", "--shell"], "true\n", [])?
-        assert shown.code == 1 && shown.err.contains("Error: The guest is not installed.")
+        assert shown.code == 1 && shown.err.contains("Error: The guest is not installed.") && shown.out.is_empty()
+        std.sys.Fs.make_dir_all("${bench.root}/installed/lib/guest/bin")?
+        std.sys.write_text("${bench.root}/installed/lib/guest/bin/run-guest", "not a program")?
+        remember_for(bench, "offline")?
+        let usual = finish_chat(start_program(bench, program, [], [])?, "hello\n")?
+        assert usual.code == 0 && usual.out.contains("Offline turn 1 · Linux context · hello") && usual.err.contains("This chat sees only files that you name")
+        discard("${bench.root}/state")
+        std.sys.write_text("${bench.root}/state", "in the way")?
+        let homeless = finish_chat(start_program(bench, program, [], [])?, "hello\n")?
+        assert homeless.code == 0 && homeless.out.contains("Offline turn 1") && homeless.err.contains("This chat sees only files that you name")
+        std.sys.Fs.remove("${bench.root}/state")?
+        let asked = finish_chat(start_program(bench, program, ["--blood"], [])?, "hello\n")?
+        assert asked.code == 1 && !asked.out.contains("Offline turn")
         let cmd = std.sys.command("bash")
         cmd.args = ["-c", "mkfifo ../full && exec 9<>../full; dd if=/dev/zero of=../full oflag=nonblock bs=4096 2>/dev/null; exec \"$$0\" chat offline --shell 2>&9", program]
         cmd.env = .Some(bench_environment(bench.root, []))
         std.sys.in_dir(mut cmd, bench.project)
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
         defer std.sys.IoChild.abort(move child)
+        child.write_all(std.bytes.of_str("true\n"))?
         let state = "${bench.root}/state/nix-store-shopper"
         for _ in 0..1000 { if !std.sys.Fs.exists(state)? { pause(10) } }
         pause(1000)
@@ -249,6 +269,90 @@ test "the pinned helpers answer and report the locked revision" {
     }
 }
 
+@tag("program") @timeout(ms: 60000)
+test "a start without a model on the command line takes the last one" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let outside = Bench { program: bench.program.clone(), root: bench.root.clone(), project: "${bench.root}/plain" }
+        std.sys.Fs.make_dir_all(outside.project)?
+        std.sys.write_text("${outside.project}/.git", "gitdir: /absent\n")?
+        std.sys.write_text("${outside.project}/value", "bad\n")?
+        let run = run_plainly(outside, "offline", [], "hello\n/quit\n")?
+        assert run.code == 0 && run.out.contains("Ready · offline · read only") && run.out.contains("Offline turn 1 · Linux context · hello")
+        assert run.err.contains("This chat sees only files that you name: shopper FILE")
+        let file = run_plainly(outside, "offline", ["value"], "hello\n")?
+        assert file.code == 0 && file.out.contains("[read] Offline turn 1") && !file.err.contains("Git checkout")
+        let checked = run_plainly(outside, "offline", ["--check", "make"], "hello\n")?
+        assert checked.code == 1 && checked.err.contains("Error: The guest ") && !checked.out.contains("Offline turn")
+        for (model, reason) in [("", "No model is connected"), ("nowhere/model", "Unknown provider nowhere"), ("claude-haiku-5-5", "Sign in to anthropic with /login or set ANTHROPIC_API_KEY")] {
+            let refused = run_plainly(outside, model, [], "hello\n")?
+            assert refused.code == 1 && refused.err.contains(reason) && refused.err.contains("No model is connected") && !refused.out.contains("hello")
+        }
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "a script ends when it does not get the model that it asks for" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let _ = run_plainly(bench, "offline", ["--plain"], "/quit\n")?
+        std.sys.write_text("${bench.root}/.config/nix-store-shopper/providers.json", "{\"lab\":{\"url\":\"http://127.0.0.1:9/v1\",\"key\":\"LAB_KEY\"}}")?
+        let keys = "[{\"name\":\"LAB_KEY\",\"server\":\"http://127.0.0.1:9\",\"key\":\"secret\"}]"
+        std.sys.write_text("${bench.root}/.config/nix-store-shopper/keys.json", keys)?
+        for (lines, reason) in [("/login\nlab\ntyped-key\n", "A script cannot sign in"), ("/model nowhere/a\ntyped-key\n", "Unknown provider nowhere"), ("/model\n\ntyped-key\n", "did not choose"), ("/logout\n99\ntyped-key\n", "did not choose")] {
+            let run = run_plainly(bench, "offline", ["--plain"], lines)?
+            assert run.code == 1 && run.err.contains(reason) && !run.out.contains("typed-key") && !run.out.contains("Offline turn")
+        }
+        let left = run_plainly(bench, "lab/small", ["--plain"], "/logout\n1\nhello\n")?
+        assert left.code == 1 && left.out.contains("LAB_KEY for http://127.0.0.1:9 is removed.") && left.err.contains("No model is connected")
+        std.sys.write_text("${bench.root}/.config/nix-store-shopper/keys.json", keys)?
+        let only = run_plainly(bench, "", ["--plain"], "/logout\n1\n")?
+        assert only.code == 0 && only.out.contains("is removed.") && std.sys.Fs.read_text("${bench.root}/.config/nix-store-shopper/keys.json")? == "[]\n"
+        let engine: Vec<str> = ["SHOPPER_MODEL=${bench.project}/value"]
+        let named_pipe = "rm -f ../lines; mkfifo ../lines; printf '/logout\\n1\\n' > ../lines & sleep 0.1; exec \"$$0\" --plain < ../lines"
+        for (lines, code) in [("/logout\n1\n", 0u64), ("hello\n", 1), ("", 0)] {
+            remember_for(bench, "local")?
+            std.sys.write_text("${bench.root}/.config/nix-store-shopper/keys.json", keys)?
+            let started = if lines.is_empty() { start_program(bench, "sh", ["-c", named_pipe.clone(), bench.program.clone()], engine)? } else { start_program(bench, bench.program, ["--plain"], engine)? }
+            let absent = finish_chat(move started, lines)?
+            assert absent.code == code && absent.err.contains("llama-server failed") && absent.out.contains("is removed.") == (code == 0) && absent.err.contains("No model is connected") == (code == 1)
+        }
+        let chosen = run_plainly(bench, "", ["--plain"], "/model offline\nhello\n")?
+        assert chosen.code == 0 && chosen.out.contains("Offline turn 1 · baseline · hello")
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "chats that remove a key at the same time keep what the others did" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let keys: Vec<str> = []
+        for i in 0..9 { keys.push("{\"name\":\"KEY\",\"server\":\"http://127.0.0.1:$i\",\"key\":\"secret $i\"}") }
+        std.sys.Fs.make_dir_all("${bench.root}/.config/nix-store-shopper")?
+        std.sys.write_text("${bench.root}/.config/nix-store-shopper/keys.json", "[${std.text.join(keys, ",")}]")?
+        let script = "for i in 1 2 3 4 5 6 7 8; do printf '/logout\nKEY for http://127.0.0.1:%s\n' $$i | \"$$0\" chat offline --plain & done; wait"
+        let run = finish_chat(start_program(bench, "/bin/sh", ["-c", script, bench.program.clone()], [])?, "")?
+        assert std.text.count(run.out, " is removed.") == 8
+        assert std.sys.Fs.read_text("${bench.root}/.config/nix-store-shopper/keys.json")? == "[${keys[0]}]\n"
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "a file never takes the place of a command with its name" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        for name in ["kernel", "skills"] { std.sys.write_text("${bench.project}/$name", "text")? }
+        let kernel = finish_chat(start_program(bench, bench.program, ["kernel", "${bench.root}/absent", ""], [])?, "")?
+        assert kernel.code == 1 && !kernel.out.contains("Ready")
+        let skills = finish_chat(start_program(bench, bench.program, ["skills"], [])?, "")?
+        assert skills.code == 0 && skills.out.contains("linux-engineer")
+    }
+}
+
 /// Run a command of tmux on a server of its own. The path of a socket must be short, so it is relative.
 priv fn tmux(bench: Bench, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
     let cmd = std.sys.command("${std.path.parent(bench.program) ?? "."}/lib/tmux")
@@ -302,9 +406,18 @@ test "a person edits, pastes and recalls messages in the input field" {
         let quick = screen_with(bench, "› rest")?
         assert quick.contains("› one\n\n• Offline turn 2") && quick.contains("› two\n\n• Offline turn 3")
 
-        let _ = tmux(bench, ["send-keys", "C-c", "last", "Enter", "C-c"])?
+        let _ = tmux(bench, ["send-keys", "C-c", "/logout", "Enter", "kept", "Enter"])?
+        assert screen_with(bench, "Linux context · kept")?.contains("No API key is stored")
+        let _ = tmux(bench, ["send-keys", "last", "Enter", "C-c"])?
         assert usable(screen_with(bench, "icanon")?)
-        let endings: Vec<(str, i32)> = [(" chat offline", 15), (" chat offline", 1), ("", 15), ("", 1)]
+        let _ = tmux(bench, ["respawn-pane", "-k", "chmod 0 \"$$(tty)\"; TERM=dumb setsid -w ${shell_quote(bench.program)} chat offline --plain; sleep 60"])?
+        let _ = screen_with(bench, "/help")?
+        let _ = tmux(bench, ["send-keys", "/login", "Enter", "nowhere", "Enter", "typed-key", "Enter", "anthropic", "Enter", "typed-key", "Enter"])?
+        assert std.text.count(screen_with(bench, "What you typed after it was not sent.")?, "no such line") == 2
+        pause(400)
+        let _ = tmux(bench, ["send-keys", "after it", "Enter"])?
+        assert !screen_with(bench, "baseline · after it")?.contains("baseline · typed-key")
+        let endings: Vec<(str, i32)> = [(" chat offline", 15), (" chat offline", 1), (" --plain", 15), (" --plain", 1)]
         for (args, signal) in endings {
             let _ = tmux(bench, ["respawn-pane", "-k", "${shell_quote(bench.program)}$args; stty -a; sleep 60"])?
             let _ = screen_with(bench, "/help\n›")?
@@ -316,5 +429,190 @@ test "a person edits, pastes and recalls messages in the input field" {
             std.sys.Process.kill(running[0], signal)?
             assert usable(screen_with(bench, "icanon")?)
         }
+    }
+}
+
+/// The program in a terminal of its own. The shell stays, so the state of the terminal can be read afterwards.
+priv fn open_terminal(bench: Bench, args: str) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let _ = tmux(bench, ["new-session", "-d", "-x", "90", "-y", "50", "-c", bench.project.clone(), "${shell_quote(bench.program)}$args; echo ended; sleep 60"])?
+}
+
+priv fn send_keys(bench: Bench, keys: Vec<str>) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let args: Vec<str> = ["send-keys"]
+    for key in keys { args.push(key.clone()) }
+    let _ = tmux(bench, args)?
+}
+
+priv fn expect(holds: bool, what: str) fails { Trouble } { if !holds { fail Trouble { text: "expected $what" } } }
+
+priv fn sign_in_story(bench: Bench, directory: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Trouble } {
+    open_terminal(bench, " --plain")?
+    let _ = screen_with(bench, "no model · /help\n›")?
+    send_keys(bench, ["hello", "Enter"])?
+    let _ = screen_with(bench, "Sign in to a provider")?
+    send_keys(bench, ["lab", "Enter"])?
+    let _ = screen_with(bench, "API key for lab")?
+    send_keys(bench, ["other"])?
+    expect(!screen_with(bench, "› •••••")?.contains("other"), "a hidden key")?
+    send_keys(bench, ["Enter"])?
+    expect(!screen_with(bench, "The key was not saved. The provider answered with status 401: wrong key [hidden]")?.contains("other"), "a refused key that the answer quotes and the screen hides")?
+    expect(!std.sys.Fs.exists("$directory/keys.json")?, "no stored key that was refused")?
+    let _ = screen_with(bench, "Your message was not sent")?
+
+    send_keys(bench, ["Up", "Enter"])?
+    let _ = screen_with(bench, "Sign in to a provider")?
+    send_keys(bench, ["lab", "Enter"])?
+    let _ = screen_with(bench, "API key for lab")?
+    send_keys(bench, ["secret", "Enter"])?
+    let _ = screen_with(bench, "› lab/large\n  lab/small")?
+    send_keys(bench, ["sma", "Enter"])?
+    expect(!screen_with(bench, "• small heard 1")?.contains("secret"), "an answer without the key on the screen")?
+    expect(std.sys.Fs.lstat("$directory/keys.json")?.mode & 0o777 == 0o600, "a key file for the owner alone")?
+    let stored = std.sys.Fs.read_text("$directory/keys.json")?
+
+    send_keys(bench, ["name the key", "Enter"])?
+    let _ = screen_with(bench, "• small heard 2 secret")?
+    send_keys(bench, ["/model lab/large", "Enter"])?
+    let _ = screen_with(bench, "The chat goes on with lab/large.")?
+    send_keys(bench, ["again", "Enter"])?
+    let _ = screen_with(bench, "• large heard 3")?
+    send_keys(bench, ["/work/a and /b", "Enter"])?
+    let _ = screen_with(bench, "• large heard 4")?
+    send_keys(bench, ["/quit", "Enter"])?
+    let _ = screen_with(bench, "ended")?
+
+    let _ = tmux(bench, ["kill-server"])?
+    open_terminal(bench, " --plain")?
+    let _ = screen_with(bench, "Shopper · lab/large · read only")?
+    send_keys(bench, ["/logout", "Enter"])?
+    let _ = screen_with(bench, "  lab\n")?
+    send_keys(bench, ["Enter"])?
+    let _ = screen_with(bench, "No model is connected now.")?
+    expect(!std.sys.Fs.read_text("$directory/keys.json")?.contains("secret"), "a removed key")?
+
+    send_keys(bench, ["/login", "Enter", "none", "Enter", "secret", "Enter"])?
+    expect(!screen_with(bench, "Nothing in the list matches.")?.contains("secret"), "no key in the search")?
+    send_keys(bench, ["C-c", "secret", "Enter"])?
+    expect(!screen_with(bench, "› /login\nno model · /help\n›")?.contains("secret"), "nothing typed right after a line that matched nothing")?
+    send_keys(bench, ["/login", "Enter", "none", "Enter", "C-c", "secret", "Enter"])?
+    expect(!screen_with(bench, "› /login\nno model · /help\n› /login\nno model · /help\n›")?.contains("secret"), "a list that closes after keys that were typed ahead")?
+    send_keys(bench, ["/login", "Enter", "C-c", "draft", "Enter"])?
+    let _ = screen_with(bench, "What you typed after it was not sent.")?
+    send_keys(bench, ["/login", "Enter", "lab", "Enter", "secret", "Enter", "large", "Enter", "all at once", "Enter"])?
+    expect(!screen_with(bench, "• large heard 1")?.contains("secret"), "a key that is typed ahead and stays hidden")?
+
+    let providers = std.sys.Fs.read_text("$directory/providers.json")?
+    std.sys.write_text("$directory/providers.json", providers.replace("lab", "free").replace("/v1", "/free/v1").replace(",\"key\":\"LAB_KEY\"", ""))?
+    send_keys(bench, ["/login", "Enter", "free", "Enter", "typed-key", "Enter"])?
+    expect(!screen_with(bench, "  free/large\n")?.contains("typed-key"), "no key as the name of a model")?
+    send_keys(bench, ["small", "Enter"])?
+    let _ = screen_with(bench, "The chat goes on with free/small.")?
+    send_keys(bench, ["no key", "Enter"])?
+    let _ = screen_with(bench, "• small heard 2")?
+    let free = std.sys.Fs.read_text("$directory/providers.json")?
+    std.sys.write_text("$directory/providers.json", free.replace("/free/v1", "/closed/v1"))?
+    send_keys(bench, ["/model free/small", "Enter", "to the new address", "Enter"])?
+    let _ = screen_with(bench, "01: wrong key This message")?
+    std.sys.write_text("$directory/providers.json", free)?
+    send_keys(bench, ["/logout", "Enter", "Enter"])?
+    let _ = screen_with(bench, "is removed.\n\nThe chat goes on with free/small.")?
+    send_keys(bench, ["and back", "Enter"])?
+    let _ = screen_with(bench, "• small heard 3")?
+    send_keys(bench, ["/quit", "Enter"])?
+    let _ = screen_with(bench, "ended")?
+    let _ = tmux(bench, ["kill-server"])?
+
+    std.sys.write_text("$directory/providers.json", providers)?
+    std.sys.write_text("$directory/keys.json", stored.replace("\"secret\"", "\"revoked\""))?
+    open_terminal(bench, " chat lab/large --plain")?
+    send_keys(bench, ["old key", "Enter"])?
+    expect(!screen_with(bench, "01: wrong key [hidden]")?.contains("revoked"), "a stored key that is refused and stays hidden")?
+    send_keys(bench, ["/login", "Enter", "lab", "Enter", "secret", "Enter"])?
+    let _ = screen_with(bench, "Choose a model")?
+    send_keys(bench, ["Escape"])?
+    let _ = screen_with(bench, "The chat goes on with lab/large.")?
+    send_keys(bench, ["new key", "Enter"])?
+    let _ = screen_with(bench, "• large heard 1")?
+    send_keys(bench, ["/quit", "Enter"])?
+    let _ = screen_with(bench, "ended")?
+    let _ = tmux(bench, ["kill-server"])?
+}
+
+@tag("program") @timeout(ms: 60000)
+test "a person signs in, chooses a model and the first message is answered" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        let listener = model_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let directory = "${bench.root}/.config/nix-store-shopper"
+        std.sys.Fs.make_dir_all(directory)?
+        std.sys.write_text("$directory/providers.json", "{\"lab\":{\"url\":\"http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1\",\"key\":\"LAB_KEY\"}}")?
+        defer { let _ = tmux(bench, ["kill-server"]) ?? "" }
+        let trouble = ""
+        scope {
+            let token = std.tasks.scope_token()
+            let provider = fork { serve_provider(listener, token) ?? () }
+            trouble = try {
+                sign_in_story(bench, directory)?
+                ""
+            } catch { Trouble { text } => text, std.sys.IoError { path, kind } => "$path (${kind.message()})", std.Malformed { .. } => "a file is not text" }
+            token.cancel()
+            std.tasks.Task.join_ok(move provider)
+        }
+        if !trouble.is_empty() { fail Trouble { text: trouble } }
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "a person whose local model does not start keeps the message" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        defer { let _ = tmux(bench, ["kill-server"]) ?? "" }
+        let command = "SHOPPER_MODEL=${shell_quote("${bench.project}/value")} ${shell_quote(bench.program)} --plain; echo ended; sleep 60"
+        let _ = tmux(bench, ["new-session", "-d", "-x", "90", "-y", "50", "-c", bench.project.clone(), command])?
+        let _ = screen_with(bench, "no model · /help\n›")?
+        send_keys(bench, ["hello", "Enter"])?
+        let _ = screen_with(bench, "the model file on this computer")?
+        send_keys(bench, ["Enter", "other", "Enter"])?
+        assert screen_with(bench, "What you typed after it was not sent")?.contains("llama-server failed")
+        let _ = screen_with(bench, "the model file on this computer")?
+        send_keys(bench, ["Escape"])?
+        let _ = screen_with(bench, "Your message was not sent")?
+        send_keys(bench, ["Up"])?
+        let _ = screen_with(bench, "› hello\n")?
+        assert !std.sys.Fs.exists("${bench.root}/.config/nix-store-shopper/settings.json")?
+        send_keys(bench, ["C-c", "/quit", "Enter"])?
+        let _ = screen_with(bench, "ended")?
+    }
+}
+
+@tag("program") @timeout(ms: 60000)
+test "a person whose login ends while the guest fails keeps the message" {
+    provide { std.sys.Host } {
+        let bench = open_bench()?
+        defer discard(bench.root)
+        defer { let _ = tmux(bench, ["kill-server"]) ?? "" }
+        let program = stub_installation(bench, 1)?
+        std.sys.Fs.remove("${bench.root}/installed/lib/guest") ?? ()
+        std.sys.Fs.make_dir_all("${bench.root}/installed/lib/guest/bin")?
+        let runner = "${bench.root}/installed/lib/guest/bin/run-guest"
+        std.sys.write_text(runner, "#!/bin/sh\nsleep 3\nexit 1\n")?
+        run_shell(bench.root, "chmod +x ${shell_quote(runner)}")?
+        remember_for(bench, "lab/small")?
+        let directory = "${bench.root}/.config/nix-store-shopper"
+        std.sys.write_text("$directory/providers.json", "{\"lab\":{\"url\":\"http://127.0.0.1:9/v1\",\"key\":\"LAB_KEY\"}}")?
+        std.sys.write_text("$directory/keys.json", "[{\"name\":\"LAB_KEY\",\"server\":\"http://127.0.0.1:9\",\"key\":\"secret\"}]")?
+        let _ = tmux(bench, ["new-session", "-d", "-x", "90", "-y", "50", "-c", bench.project.clone(), shell_quote(program)])?
+        let _ = screen_with(bench, "lab/small · RLM kernel · /help\n›")?
+        std.sys.write_text("$directory/keys.json", "[]")?
+        send_keys(bench, ["hello", "Enter"])?
+        let shown = screen_with(bench, "Sign in to a provider")?
+        assert shown.contains("This chat sees only") && shown.contains("LAB_KEY")
+        send_keys(bench, ["Escape"])?
+        let _ = screen_with(bench, "Your message was not sent")?
+        send_keys(bench, ["Up"])?
+        let _ = screen_with(bench, "› hello\n")?
     }
 }

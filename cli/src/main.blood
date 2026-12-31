@@ -1,28 +1,18 @@
 namespace nix_store_shopper
 
-priv const HELP: str = """
-shopper  |  Linux coding lab
-  /system    /cluster    /network    /inference    /budget
-  /inspect UNIT.service    /show    /forget    /help    /quit
-  Enter sends, Alt+Enter starts a new line, Up and Down bring back messages
-  Ctrl+C clears the text and leaves when there is none
-CLI: panes [offline|local]
-     providers | skills | inspect UNIT.service | budget | system | cluster | inference | network
-     chat MODEL [--plain] [--edit] [--memory] [--fly] [--nix] [--skill NAME] [FILE ...]
-     chat MODEL --shell [--plain] | --blood | --nix-rlm [--check COMMAND] [--host]
-     chat MODEL ... [--effort low|medium|high|xhigh|max]
-     MODEL: local | offline | PROVIDER/MODEL, for example anthropic/claude-haiku-5-5
-     demo UNIT.service [--memory] | ask UNIT.service MODEL [--memory]
+priv const USAGE: str = """
+shopper  |  Linux coding agent
+  shopper [OPTIONS] [FILE ...]      start a chat with the model of the last time
+  shopper chat MODEL [OPTIONS] [FILE ...]
+     MODEL: PROVIDER/MODEL, for example anthropic/claude-haiku-5-5, or local | offline
+     where the model works: --blood | --shell | --nix-rlm [--check COMMAND] [--host]
+     on the host: [--plain] [--edit] [--fly] [--nix] [FILE ...]
+     always: [--effort low|medium|high|xhigh|max] [--memory] [--skill NAME]
+  shopper providers | skills | budget | system | network | cluster | inference
+  shopper inspect UNIT.service      a service and its store paths
+  shopper demo UNIT.service [--memory] | ask UNIT.service MODEL [--memory]
+  shopper panes [offline|local]     two chats side by side
 """
-
-priv fn local_action(input: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    if input.starts_with("/inspect ") { return inspect((std.text.strip_prefix(input, "/inspect ") ?? "").trim()) }
-    if input == "/budget" { return budget() }
-    for topic in ["system", "network", "cluster", "inference"] {
-        if input == "/$topic" { return summary(topic) }
-    }
-    HELP.clone()
-}
 
 priv fn safe_output(text: str) -> str {
     let output = ""
@@ -45,18 +35,6 @@ priv fn next_line() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoErr
         if bytes.len() > 16384 { fail std.sys.io(.Invalid, "prompt too long") }
     }
     .Some((bytes.to_str() ?? "").trim())
-}
-
-/// The commands that need no model.
-priv fn local_commands() needs { Keyboard, Screen, std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    loop {
-        let .Some(line) = Keyboard.read("local · /help")? else { return }
-        let command = line.trim().clone()
-        if command == "/quit" || command == "/exit" { return }
-        Screen.say(if command.starts_with("/") { local_action(command) } else if service_name(command) { inspect(command) } else {
-            "Start chat MODEL for free-form prompts. Local commands begin with /."
-        })
-    }
 }
 
 /// Commands that need a model or the installed files. A mistake of the user is explained in one line.
@@ -91,18 +69,9 @@ priv fn agent(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, Posix, nix_store_shopper.openssl.Sys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { std.sys.IoError } {
-    if args.is_empty() {
-        std.sys.Stdio.write_out("$HELP\nLocal mode  ·  no model  ·  type /help for commands\n${budget()}\n")?
-        if std.sys.Stdio.is_tty(1) {
-            std.sys.Stdio.write_out("\n")?
-            provide { CellScreen(colorful(), false), LiveDesk } {
-                if field_usable() { provide { FieldInput(colorful()) } { local_commands()? } } else { provide { LineInput } { local_commands()? } }
-            }
-        } else {
-            provide { PlainScreen(false, false) } { provide { LineInput } { local_commands()? } }
-        }
-        return 0
-    }
+    let bare: Vec<str> = [""]
+    for arg in args { bare.push(arg.clone()) }
+    if args.is_empty() || (args[0].starts_with("--") && args[0] != "--help") { return chat(bare, "")? }
     if args[0] == "panes" { return panes(args)? }
     if args.len() == 1 && args[0] == "guest" { return guest()? }
     if args.len() == 3 && args[0] == "kernel" { return kernel(args[1], args[2]) }
@@ -112,12 +81,18 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.F
         std.sys.Stdio.write_out("${safe_output(inspect(args[1]))}\n")?
         return 0
     }
-    let topics: Vec<str> = ["--help", "budget", "system", "cluster", "network", "inference"]
-    if args.len() == 1 && topics.contains(args[0]) {
-        std.sys.Stdio.write_out("${safe_output(local_action("/${args[0]}"))}\n")?
+    if args.len() == 1 && args[0] == "--help" {
+        std.sys.Stdio.write_out("$USAGE\nIn a chat:\n${command_help()}\n")?
         return 0
     }
-    std.sys.Stdio.eprintln(HELP)
+    let topics: Vec<str> = ["budget", "system", "cluster", "network", "inference"]
+    if args.len() == 1 && topics.contains(args[0]) {
+        std.sys.Stdio.write_out("${safe_output(local_action("/${args[0]}", ""))}\n")?
+        return 0
+    }
+    // A command comes before a file with the same name, also the ones that this program calls itself with.
+    if args[0] != "chat" && (try project_file(args[0])) is .Ok(_) { return chat(bare, "")? }
+    std.sys.Stdio.eprintln(USAGE)
     2
 }
 

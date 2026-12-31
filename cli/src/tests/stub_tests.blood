@@ -52,6 +52,24 @@ priv fn last_result(body: str) -> str {
     if text_at(last, ["role"]) == "tool" { text_at(last, ["content"]) } else { "" }
 }
 
+priv fn asked_last(doc: std.json.Doc) -> str {
+    let messages = doc.root().get("messages") ?? return ""
+    text_at(messages.at(messages.len() - 1) ?? return "", ["content"])
+}
+
+/// The messages and the final answers take turns, as every other model gets them. Neither a tool nor the key is among them.
+priv fn retold(body: str) -> bool {
+    let doc = std.json.Doc.parse(body) ?? return false
+    let messages = doc.root().get("messages") ?? return false
+    for i in 1..messages.len() {
+        let message = messages.at(i) ?? return false
+        let role = text_at(message, ["role"])
+        if role != if i % 2 == 1 { "user" } else { "assistant" } { return false }
+        if role == "assistant" && !text_at(message, ["content"]).contains(" heard ${i / 2}") { return false }
+    }
+    messages.len() % 2 == 0 && !body.contains("secret")
+}
+
 /// The answer to a request. A request that breaks the plan gets a text that no test expects.
 priv fn planned(plan: Plan, body: str) -> str {
     let results = count_of(body, "\"role\":\"tool\"")
@@ -114,6 +132,37 @@ priv fn serve_plan(listener: std.os.Fd, mut child: std.sys.IoChild, plan: Plan, 
     }
 }
 
+/// A provider with the key `secret` and two models until the token ends the test. It names the model that answers and quotes
+/// a refused key and one that a message asks for. Below /free it needs no key.
+priv fn serve_provider(listener: std.os.Fd, token: std.tasks.CancelToken) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    while !std.tasks.CancelToken.wait_timeout(token, 5_000_000) {
+        let peer = std.sys.Net.accept(listener) ?? continue
+        answer_provider(peer) ?? ()
+        std.sys.Net.close_quiet(move peer)
+    }
+}
+
+priv fn answer_provider(peer: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(peer, false)?
+    let received = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(peer, mut received, 65536)? == 0 { return }
+        let request = received.to_str() ?? continue
+        let .Some(body) = whole_body(request) else { continue }
+        let (status, reply) = if !request.contains("Bearer secret\r\n") && !request.contains(" /free/v1/") { ("401 Unauthorized", "{\"error\":\"wrong key ${word_after(request, "Bearer ").trim()}\"}") }
+            else if request.starts_with("GET /v1/models HTTP/1.1\r\n") || request.starts_with("GET /free/v1/models HTTP/1.1\r\n") { ("200 OK", "{\"data\":[{\"id\":\"small\",\"created\":1},{\"id\":\"large\",\"created\":2},{\"id\":\"my-secret\",\"created\":3}]}") }
+            else {
+                let doc = std.json.Doc.parse(body) ?? std.json.Doc.new()
+                let quoted = if asked_last(doc) == "name the key" { " secret" } else { "" }
+                let heard = "${text_at(doc.root(), ["model"])} heard ${count_of(body, "\"role\":\"user\"")}$quoted"
+                ("200 OK", "${said(if retold(body) { heard } else { "the conversation is wrong" })}data: [DONE]\n\n")
+            }
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Length: ${reply.len()}\r\nConnection: close\r\n\r\n$reply"))?
+        return
+    }
+}
+
 /// Run a whole chat against the planned model.
 priv fn planned_chat(bench: Bench, program: str, args: Vec<str>, input: str, extra: Vec<str>, listener: std.os.Fd, plan: Plan, environment: str) -> Finished needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let chat = start_chat(bench, program, args, extra)?
@@ -161,6 +210,14 @@ test "the stub reads the result of the last message only" {
     let user = "{\"role\":\"user\",\"content\":\"bad\"}"
     assert last_result("{\"messages\":[$user,$result]}") == "bad"
     for body in ["{\"messages\":[$result,$user]}", "{\"messages\":[]}", "bad", ""] { assert last_result(body).is_empty() }
+}
+
+test "the stub knows a conversation that lost something" {
+    let user = "{\"role\":\"user\",\"content\":\"a\"}"
+    let answer = "{\"role\":\"assistant\",\"content\":\"small heard 1\"}"
+    assert retold("{\"messages\":[{},$user]}") && retold("{\"messages\":[{},$user,$answer,$user]}")
+    let tool = "{\"role\":\"tool\",\"content\":\"small heard 1\"}"
+    for wrong in ["$user,$user", "$user,$tool,$user", "$user,${answer.replace("1", "2")},$user", "$user,$answer", user.replace("a", "secret")] { assert !retold("{\"messages\":[{},$wrong]}") }
 }
 
 test "the stub answers a sub-query only without the rest of the chat" {

@@ -8,8 +8,31 @@ priv struct Talk {
     outline: Outline
     calls: u64
     history: Vec<str> = []
-    /// Where each turn starts in the history.
-    turns: Vec<u64> = []
+    turns: Vec<Passed> = []
+    /// A message that no model could answer yet.
+    waiting: str = ""
+    /// Why the guest that nobody asked for did not start.
+    obstacle: str = ""
+    /// Why the patch of the last turn is not in a file yet.
+    unsaved: str = ""
+    greeted: bool = false
+    spent: Spent = Spent {}
+}
+
+/// A turn of the conversation: where it starts in the history and what both sides said.
+priv struct Passed { start: u64, message: str = "", answer: str = "" }
+
+/// Another model cannot read the history of the last one, so it gets the messages and the answers without the tools.
+priv fn retell(mut talk: Talk, mut hands: Hands) {
+    let wire = talk.outline.wire
+    talk.history = []
+    for i in 0..talk.turns.len() {
+        talk.turns[i].start = talk.history.len()
+        let answer = if talk.turns[i].answer.is_empty() { "This turn ended without an answer." } else { talk.turns[i].answer.clone() }
+        talk.history.push(encode_input(wire, .Prompt { text: talk.turns[i].message.clone() }, false))
+        talk.history.push(encode_answer(wire, answer))
+    }
+    hands.seen.clear()
 }
 
 priv const INTERRUPTED: str = "Interrupted."
@@ -46,8 +69,8 @@ priv fn shorten(mut talk: Talk, mut hands: Hands, length: u64) {
 
 /// Take the last turn out of the conversation when the user asks for it.
 priv fn forget_turn(mut talk: Talk, mut hands: Hands) -> str {
-    let start = talk.turns.pop() ?? return "There is no turn to forget."
-    shorten(mut talk, mut hands, start)
+    let turn = talk.turns.pop() ?? return "There is no turn to forget."
+    shorten(mut talk, mut hands, turn.start)
     "The last turn is no longer part of the chat. Files stay as they are."
 }
 
@@ -62,7 +85,7 @@ priv fn run_turn(mut talk: Talk, mut hands: Hands, message: str) -> Closing need
         let answer = Model.answer(talk.outline, talk.history, input, true)
         Meter.note(.Stop { reason: stop_name(answer.stop) })
         if answer.oversize || (answer.stop == Stop.Error && used.is_empty()) {
-            if !used.is_empty() { let _ = talk.turns.pop() ?? before }
+            if !used.is_empty() { let _ = talk.turns.pop() ?? Passed { start: before } }
             shorten(mut talk, mut hands, before)
             let rest = if !used.is_empty() {
                 "What its tools found is forgotten too. Changed files stay."
@@ -71,13 +94,16 @@ priv fn run_turn(mut talk: Talk, mut hands: Hands, message: str) -> Closing need
             } else { "Send it again or change it. If a short message fails too, start a new session." }
             return Closing { used, trouble: "${explain(answer, talk.outline.provider == "local")}\nThis message is not part of the chat. $rest" }
         }
-        if used.is_empty() { talk.turns.push(before) }
+        if used.is_empty() { talk.turns.push(Passed { start: before, message: message.clone() }) }
         talk.history.push(encode_input(wire, input, false))
         if answer.stop == Stop.Error || answer.stop == Stop.Length {
             return Closing { used, trouble: explain(answer, talk.outline.provider == "local") }
         }
         if !answer.raw.is_empty() { talk.history.push(answer.raw.clone()) }
-        if answer.calls.is_empty() { return Closing { answer: answer.text.clone(), used } }
+        if answer.calls.is_empty() {
+            talk.turns[talk.turns.len() - 1].answer = answer.text.clone()
+            return Closing { answer: answer.text.clone(), used }
+        }
         let results: Vec<ToolResult> = []
         for call in answer.calls {
             if halted() { return Closing { used, trouble: INTERRUPTED } }
@@ -90,6 +116,28 @@ priv fn run_turn(mut talk: Talk, mut hands: Hands, message: str) -> Closing need
     Meter.note(.Stop { reason: "error" })
     talk.history.push(encode_input(wire, input, false))
     Closing { used, trouble: "Turn reached the model call limit." }
+}
+
+priv fn starts(talk: Talk) -> Vec<u64> {
+    let places: Vec<u64> = []
+    for turn in talk.turns { places.push(turn.start) }
+    places
+}
+
+test "a new model gets what was said in its own form and can forget it" {
+    let hands = Hands { options: Options { model: "m" }, tools: [], seen: [Seen { path: "a", digest: "old" }] }
+    for wire in [Wire.Messages, Wire.Responses, Wire.Completions] {
+        let talk = Talk { outline: Outline { model: "m", system: "", tools: [], wire }, calls: 1, history: ["a", "b", "c", "d", "e"], turns: [Passed { start: 0, message: "one", answer: "first" }, Passed { start: 3, message: "two" }] }
+        retell(mut talk, mut hands)
+        assert starts(talk) == [0, 2] && talk.history.len() == 4 && hands.seen.is_empty()
+        let said: Vec<(u64, str, str)> = [(0, "user", "one"), (1, "assistant", "first"), (2, "user", "two"), (3, "assistant", "This turn ended without an answer.")]
+        for (i, role, text) in said {
+            let doc = std.json.Doc.parse(talk.history[i])?
+            assert text_at(doc.root(), ["role"]) == role && talk.history[i].contains(quote(text))
+        }
+        let _ = forget_turn(mut talk, mut hands)
+        assert talk.history.len() == 2
+    }
 }
 
 /// A provider with a limit for the whole request. It wants a tool for `go` and `much` and then fails.
@@ -119,7 +167,7 @@ test "a refused message does not block the chat and found results stay" {
             hands.seen.push(Seen { path: "a", page: "new" })
             let full = run_turn(mut talk, mut hands, "much")
             assert hands.seen.is_empty()
-            assert full.used == ["absent"] && full.trouble.contains("Changed files stay") && talk.history.len() == 2 && talk.turns == [0]
+            assert full.used == ["absent"] && full.trouble.contains("Changed files stay") && talk.history.len() == 2 && starts(talk) == [0]
             let broken = run_turn(mut talk, mut hands, "go")
             assert broken.used == ["absent"] && !broken.trouble.contains("not part of the chat") && talk.history.len() == 5
         }
@@ -136,14 +184,14 @@ test "only the user removes an earlier turn and then the chat goes on" {
             assert forget_turn(mut talk, mut hands).contains("no turn")
             assert run_turn(mut talk, mut hands, "short").answer == "fine"
             for message in [long.clone(), "x".repeat(450)] {
-                assert run_turn(mut talk, mut hands, message).trouble.contains("/forget") && talk.history.len() == 2 && talk.turns == [0]
+                assert run_turn(mut talk, mut hands, message).trouble.contains("/forget") && talk.history.len() == 2 && starts(talk) == [0]
             }
             assert run_turn(mut talk, mut hands, "go").trouble.contains("limit") && talk.history.len() == 5
             talk.history[4] = long.clone()
             hands.seen.push(Seen { path: "a", digest: "old" })
             assert run_turn(mut talk, mut hands, "short").trouble.contains("/forget") && talk.history.len() == 5
             assert !forget_turn(mut talk, mut hands).is_empty() && talk.history.len() == 2 && hands.seen.is_empty()
-            assert run_turn(mut talk, mut hands, "short").answer == "fine" && talk.turns == [0, 2]
+            assert run_turn(mut talk, mut hands, "short").answer == "fine" && starts(talk) == [0, 2]
             let _ = forget_turn(mut talk, mut hands)
             let _ = forget_turn(mut talk, mut hands)
             assert talk.history.is_empty() && talk.turns.is_empty()

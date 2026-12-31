@@ -77,8 +77,37 @@ We have not shown that Shopper solves more tasks or costs less than the others.
 
 ## Quick start
 
-From the repository root with Nix flakes enabled, try the local tools
-without a model account.
+With Nix flakes enabled, start a chat in the project that you want to work on.
+
+```sh
+cd ~/my-project
+nix run github:timfewi/nix-store-shopper#with-guest
+```
+
+Type a message and press Enter. The first time Shopper asks for a provider and an API
+key, shows the models with their prices and then answers your message. It remembers the
+model for the next start.
+
+```text
+Shopper · anthropic/claude-haiku-5-5 · RLM kernel · changes come as a patch · /help
+
+anthropic/claude-haiku-5-5 · RLM kernel · /help
+› Why does the test in tests/parser fail?
+```
+
+In a Git project with KVM the model works in its [virtual machine](#guest-shell), which
+boots while you type. Everywhere else, and in the smaller default package without the
+machine, the chat says so and only reads files that you name: `shopper FILE`.
+
+| Command | What it does |
+| --- | --- |
+| `/login` | Sign in to a provider with an API key |
+| `/model` | List the models of all your providers, or take one: `/model anthropic/claude-haiku-5-5` |
+| `/logout` | Remove a stored API key |
+| `/help` | List all commands |
+| `/quit` | Leave |
+
+Try it without an account. These commands send nothing to a model.
 
 ```sh
 nix run . -- budget
@@ -86,9 +115,8 @@ nix run . -- inspect systemd-journald.service
 nix run . -- chat offline cli/src/tools/budget.blood
 ```
 
-Type a message and press Enter. The offline provider reads the first line
-of the first selected file and echoes the prompt. It exercises the real
-tool loop without sending data to a model. Use `/quit` to exit.
+The offline provider reads the first line of the first selected file and repeats your
+message. It goes through the real tool loop.
 
 ## Where is what
 
@@ -114,8 +142,8 @@ cli/src/
 
 ## Terminal workspace
 
-Run `nix develop` and type `shopper` for the command prompt. The original
-`nix-store-shopper` executable still works. Use `shopper panes` to try
+In a checkout run `nix develop`, `just build` and then `build/shopper`. The program is
+also installed as `nix-store-shopper`. Use `shopper panes` to try
 two independent offline chats, or `shopper panes local` with a GGUF.
 Each local chat starts its own model server and uses its own memory.
 
@@ -130,12 +158,17 @@ workspace. Both chats run as your user in the same directory.
 | --- | --- |
 | Enter | Send the message |
 | Alt+Enter | Start a new line, also Shift+Enter where the terminal reports it |
+| `/` | List the commands. Up and Down choose one, Tab completes it and Enter runs it |
 | Up, Down | Move between lines, then bring back earlier messages of this chat |
 | Ctrl+Left, Ctrl+Right | Move by words |
 | Ctrl+A, Ctrl+E | Move to the start or the end of the line |
 | Ctrl+W, Ctrl+U, Ctrl+K | Delete the word before the cursor, or the line up to it or after it |
 | Ctrl+Z, Ctrl+Y | Undo and redo |
 | Ctrl+C | Clear the text, or leave the chat when there is none |
+
+In the list of providers or models, type to search, take a line with Enter and go back
+with Esc. A line is a command only if it starts with a known one, so a message
+can begin with a path such as `/work/app.log`.
 
 A pasted text stays one message, also with several lines, up to 64 KiB. Wait for the
 field before you paste. While the agent works, the terminal itself collects what you
@@ -176,6 +209,9 @@ nix run .#with-guest -- chat local --shell --check 'cd cli && blood --frozen tes
 | `--shell`   | Bash with `nixr`                  | Shell variables, files               |
 | `--nix-rlm` | A persistent Nix REPL             | Every name                           |
 | `--blood`   | Bash and the RLM kernel           | Shell variables, files, one text     |
+
+`shopper` without a mode uses `--blood`. If you name a mode or `--check`, the chat stops
+with the reason when no guest can start.
 
 The `with-guest` package adds about 4 GiB for Clang, QEMU and nixpkgs. The
 default package omits it. In a checkout run `just guest` once and then
@@ -441,8 +477,18 @@ guest shell on x86-64. The optional CLI setting also puts
 
 ## Use a cloud model
 
-Name a model as `PROVIDER/MODEL`. `shopper providers` lists the providers and
-whether their key is set. Models that start with `claude-` belong to Anthropic
+Type `/login` in a chat, choose a provider and paste the API key when the field asks for
+it, because only that field hides the text. Shopper asks the provider whether the key is
+valid, stores it and lists the models. `/model` changes the
+model at any time, also in the middle of a chat. The new model gets your messages and
+the answers so far, but not the details of earlier tool calls. Files in the guest stay.
+
+Stored keys are plain text in `~/.config/nix-store-shopper/keys.json`, which only your user
+can read. A key belongs to its server, so another address in `providers.json` needs a new
+login. A key in the environment comes first and is never stored.
+
+On the command line name a model as `PROVIDER/MODEL`. `shopper providers` lists the
+providers and whether you can use them. Models that start with `claude-` belong to Anthropic
 and other names without a provider to OpenAI.
 
 | Provider      | Access                              | Example                                     |
@@ -477,9 +523,9 @@ only here.
 Encrypted connections use TLS 1.3 and the certificates of the system. Set
 `SSL_CERT_FILE` to use others.
 
-Put the key into the environment of the chat, for example from a secret manager.
-Keep keys out of the repository. In a trusted checkout this asks for the key
-without showing it.
+If you prefer not to store a key, put it into the environment of the chat, for example
+from a secret manager. Keep keys out of the repository. This asks for the key without
+showing it.
 
 ```sh
 read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY

@@ -26,7 +26,7 @@ start *args: build
 [script('bash', '-euo', 'pipefail')]
 sangulum checkout: helpers
     engine=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths "$1#engine")
-    export SANGULUM_ENGINE=$engine/bin/sangulum
+    export SANGULUM_ENGINE=$engine/bin/sangulum-engine
     export SANGULUM_BUILD_HOME=${SANGULUM_BUILD_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/sangulum-build}
     mkdir -p -m 700 "$SANGULUM_BUILD_HOME"
     name=shopper-$(date +%s%N)

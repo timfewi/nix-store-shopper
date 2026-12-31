@@ -135,10 +135,11 @@ priv fn expiry(token: str) -> u64 {
 /// Another address or an own key in the user's file never comes together with the login.
 priv fn signs_in(provider: Provider) -> bool { provider.name == "chatgpt" && provider.url == CHATGPT && provider.key.is_empty() }
 
+priv fn codex_directory() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("CODEX_HOME") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.codex" }
+
 /// The login of the Codex CLI. It is only read, because renewing it here would sign Codex out.
 priv fn subscription(mut target: Target) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Trouble } {
-    let home = std.sys.Env.var_non_empty("HOME") ?? ""
-    let path = "${std.sys.Env.var_non_empty("CODEX_HOME") ?? "$home/.codex"}/auth.json"
+    let path = "${codex_directory()}/auth.json"
     let absent = "Sign in with `codex login` to use a ChatGPT subscription"
     let doc = std.json.Doc.parse(std.sys.Fs.read_text(path) ?? "") ?? fail Trouble { text: absent }
     target.secret = text_at(doc.root(), ["tokens", "access_token"])
@@ -154,23 +155,20 @@ priv fn connect_provider(name: str) -> Target needs { std.sys.Env, std.sys.Fs, s
     if signs_in(target.provider) {
         subscription(mut target)?
     } else if !target.provider.key.is_empty() {
-        target.secret = std.sys.Env.var_non_empty(target.provider.key) ?? fail Trouble { text: "Set ${target.provider.key} to use ${target.provider.name}" }
+        target.secret = key_for(target.provider)? ?? fail Trouble { text: "Sign in to ${target.provider.name} with /login or set ${target.provider.key}" }
     }
     target
 }
 
 /// One line for each provider and whether its key is set. The key itself is never shown.
-priv fn list_providers() -> str needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+priv fn list_providers() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let lines: Vec<str> = []
     for provider in known_providers()? {
-        let access = if signs_in(provider) { "login of the Codex CLI" }
-            else if provider.key.is_empty() { "no key" }
-            else if std.sys.Env.var_non_empty(provider.key).is_some() { "${provider.key} set" }
-            else { "${provider.key} missing" }
+        let state = access(provider)?
         let row = ""
         std.text.push_pad_end(mut row, provider.name, 14, std.text.Char(32))
         std.text.push_pad_end(mut row, wire_name(provider.wire), 14, std.text.Char(32))
-        std.text.push_pad_end(mut row, access, 28, std.text.Char(32))
+        std.text.push_pad_end(mut row, if state.ready || !signs_in(provider) { state.text } else { "login of the Codex CLI missing" }, 32, std.text.Char(32))
         lines.push("$row${provider.url}")
     }
     std.text.join(lines, "\n")

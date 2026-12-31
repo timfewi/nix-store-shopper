@@ -136,7 +136,7 @@ priv fn git_bytes(root: str, args: Vec<str>, scratch: str) -> Vec<u8> needs { st
 }
 
 priv fn tracked_files(root: str, scratch: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Trouble } {
-    let text = std.text.from_utf8(git_bytes(root, ["ls-files", "-z", "--cached", "--deduplicate"], scratch)?) ?? fail Trouble { text: "The shell supports only UTF-8 file names" }
+    let text = std.text.from_utf8(git_bytes(root, ["ls-files", "-z", "--cached", "--deduplicate"], scratch)?) ?? fail Trouble { text: "The guest supports only UTF-8 file names" }
     let names: Vec<str> = []
     for name in text.split("\0") { if !name.is_empty() { names.push(name.clone()) } }
     names
@@ -159,8 +159,49 @@ priv fn copy_link(source: str, copy: str) needs { std.sys.FsSys, Posix } fails {
     }
 }
 
+/// The file with the API keys by its names and by its content. Another chat can create or replace it at any time, so
+/// every name counts, also the one that a chat writes to first and those where nothing is yet.
+priv struct KeyFile { names: Vec<str>, content: Option<std.sys.Stat> }
+
+priv fn key_file() -> KeyFile needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let keys = KeyFile { names: ["${config_directory()}/$KEY_FILE"], content: .None }
+    try {
+        let path = "${std.sys.Fs.resolve(config_directory())?}/$KEY_FILE"
+        keys.names.push(path.clone())
+        let target = std.sys.Fs.resolve(path)?
+        keys.names.push(target.clone())
+        keys.content = .Some(std.sys.Fs.stat(target)?)
+    } catch { std.sys.IoError { kind, path } => if kind != std.sys.IoKind.NotFound && kind != std.sys.IoKind.NotDir { fail std.sys.io(kind, path) } }
+    keys
+}
+
+priv fn holds_keys(keys: KeyFile, path: str, stat: std.sys.Stat) -> bool {
+    if stat.kind != std.sys.FileKind.File { return false }
+    for name in keys.names { if path == name || path.starts_with("$name.new-") { return true } }
+    if keys.content is .Some(held) { held.file_id() == stat.file_id() } else { false }
+}
+
+/// A person can name a file by accident that no model should read.
+priv fn refuse_keys(path: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    if holds_keys(key_file()?, path, std.sys.Fs.lstat(path)?) { fail Trouble { text: "$path holds your API keys, so no model gets it" } }
+}
+
+priv fn refuse_tracked(keys: KeyFile, source: str, stat: std.sys.Stat) fails { Trouble } {
+    if holds_keys(keys, source, stat) { fail Trouble { text: "Git tracks $source, which holds your API keys, and a guest gets every tracked file. Take it out of the repository" } }
+}
+
+/// Another chat can store the first key while the files are copied.
+priv fn recheck_keys(root: str, files: Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Trouble } {
+    let keys = key_file()?
+    for file in files {
+        let source = "$root/$file"
+        if (try std.sys.Fs.lstat(source)) is .Ok(stat) { refuse_tracked(keys, source, stat)? }
+    }
+}
+
 /// Copy one tracked file. A deleted one and one below a link, which belongs to another place, are left out.
-priv fn seed_file(root: str, file: str, copy: str) needs { Cleanup, std.sys.Fs, std.sys.FsSys, Posix } fails { std.sys.IoError, Trouble } {
+/// The file `keys` never gets into a guest, under no name.
+priv fn seed_file(root: str, file: str, copy: str, keys: KeyFile) needs { Cleanup, std.sys.Fs, std.sys.FsSys, Posix } fails { std.sys.IoError, Trouble } {
     let source = "$root/$file"
     let stat = std.sys.Fs.lstat(source) catch {
         std.sys.IoError { kind: .NotFound, .. } => return
@@ -168,6 +209,7 @@ priv fn seed_file(root: str, file: str, copy: str) needs { Cleanup, std.sys.Fs, 
         std.sys.IoError { kind, .. } => fail Trouble { text: "The file $file could not be read (${kind.message()})" }
     }
     if stat.kind != std.sys.FileKind.File && stat.kind != std.sys.FileKind.Symlink { return }
+    refuse_tracked(keys, source, stat)?
     let parent = std.path.parent(source) ?? root
     if std.sys.Fs.resolve(parent)? != parent { return }
     Cleanup.enter()?
@@ -183,13 +225,16 @@ priv fn seed_file(root: str, file: str, copy: str) needs { Cleanup, std.sys.Fs, 
 /// Copy the tracked files as they are now, including uncommitted edits. Returns the root and the number of untracked files.
 priv fn seed_project(directory: str, session: str) -> (str, u64) needs { Cleanup, std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, Posix } fails { std.sys.IoError, Trouble } {
     let scratch = "$session/names"
-    let absent = "The shell needs a Git checkout to select project files"
+    let absent = "The guest needs a Git checkout to select project files"
     let top = git_bytes(directory, ["rev-parse", "--show-toplevel"], scratch) ?? fail Trouble { text: absent }
-    let name = std.text.from_utf8(top) ?? fail Trouble { text: "The shell supports only UTF-8 file names" }
+    let name = std.text.from_utf8(top) ?? fail Trouble { text: "The guest supports only UTF-8 file names" }
     let root = std.sys.Fs.resolve(std.text.strip_suffix(name, "\n") ?? name)?
     // The guest numbers its objects with SHA-1, and a binary patch names them in full.
-    if git_bytes(root, ["rev-parse", "--show-object-format"], scratch)? != std.bytes.of_str("sha1\n") { fail Trouble { text: "The shell supports only Git checkouts with SHA-1 objects" } }
-    for file in tracked_files(root, scratch)? { seed_file(root, file, "$session/seed/$file")? }
+    if git_bytes(root, ["rev-parse", "--show-object-format"], scratch)? != std.bytes.of_str("sha1\n") { fail Trouble { text: "The guest supports only Git checkouts with SHA-1 objects" } }
+    let keys = key_file()?
+    let files = tracked_files(root, scratch)?
+    for file in files { seed_file(root, file, "$session/seed/$file", keys)? }
+    recheck_keys(root, files)?
     let untracked = count_untracked(root, scratch)?
     std.sys.Fs.remove(scratch)?
     (root, untracked)

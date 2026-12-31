@@ -113,9 +113,14 @@ priv struct Chat {
 }
 
 priv fn start_chat(bench: Bench, program: str, args: Vec<str>, extra: Vec<str>) -> Chat needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let all: Vec<str> = ["chat"]
+    for arg in args { all.push(arg.clone()) }
+    start_program(bench, program, all, extra)?
+}
+
+priv fn start_program(bench: Bench, program: str, args: Vec<str>, extra: Vec<str>) -> Chat needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
-    cmd.args = ["chat"]
-    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.args = args.clone()
     cmd.env = .Some(bench_environment(bench.root, extra))
     std.sys.in_dir(mut cmd, bench.project)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
@@ -161,10 +166,25 @@ priv struct Finished { code: u64, out: str, err: str }
 
 /// Send the whole input and wait for the end of the chat.
 priv fn run_chat(bench: Bench, program: str, args: Vec<str>, input: str, extra: Vec<str>) -> Finished needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let chat = start_chat(bench, program, args, extra)?
-    chat.child.write_all(std.bytes.of_str(input)) ?? ()
-    chat.child.close_stdin()
+    finish_chat(start_chat(bench, program, args, extra)?, input)?
+}
+
+/// The program with the model of the last choice, as a person starts it.
+priv fn run_plainly(bench: Bench, model: str, args: Vec<str>, input: str) -> Finished needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    remember_for(bench, model)?
+    finish_chat(start_program(bench, bench.program, args, [])?, input)?
+}
+
+priv fn remember_for(bench: Bench, model: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = "${bench.root}/.config/nix-store-shopper"
+    std.sys.Fs.make_dir_all(directory)?
+    std.sys.write_text("$directory/settings.json", "{\"model\":\"$model\"}")?
+}
+
+priv fn finish_chat(move chat: Chat, input: str) -> Finished needs { std.sys.Process } fails { std.sys.IoError } {
     let Chat { child, .. } = move chat
+    child.write_all(std.bytes.of_str(input)) ?? ()
+    child.close_stdin()
     let output = std.sys.IoChild.close(move child)?
     let code = if output.status is .Code(code) { code.to_u64() } else { 256 }
     Finished { code, out: output.stdout, err: output.stderr }

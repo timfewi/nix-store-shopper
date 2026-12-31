@@ -61,8 +61,10 @@ flowchart TD
     Decision -->|Usage| Measures[MEASURE on stderr]
 ```
 
-1. **Start once.** The chat reads one credential, the one of the selected provider. No
-   helper program receives it. The instructions contain a budget snapshot except
+1. **Start once.** The chat takes the model of the command line or the one of the last
+   choice and opens the input field. A guest boots meanwhile, and the first message waits
+   for it. Requests carry the credential of the selected provider. `/login` and `/model` also
+   use the others to list their models. No helper program and no guest receives a credential. The instructions contain a budget snapshot except
    in plain mode. Named skills come from the bundled catalog.
    Tools follow from the explicit options and selected files. Local mode starts one model process for the chat.
 2. **Route by intent expressed in the command.** A slash command stays
@@ -88,6 +90,10 @@ including signed or encrypted reasoning, and nothing before it is ever
 rewritten. That keeps the prompt cache of the provider valid. A request
 is repeated up to three times after an overload or a lost connection, but
 never once the user has seen text of the answer.
+
+Only `/model` starts the conversation anew, because another provider has another form and
+cannot read signed reasoning. The new model gets each earlier message with its final
+answer and no tool details. The guest and its files stay as they are.
 
 File checks assume a trusted, stable checkout. Local inference by itself
 provides no filesystem isolation. No model-operated shell or deployment
