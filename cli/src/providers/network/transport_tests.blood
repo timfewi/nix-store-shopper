@@ -62,8 +62,8 @@ test "an overloaded provider is asked again and a refused key is not" {
 }
 
 test "a complaint never repeats the login" {
-    let target = Target { secret: "sk-1  x", account: "account-1", ..anthropic() }
-    let quoted = "{\"type\":\"error\",\"error\":{\"message\":\"bad key sk-1  x of account-1\"}}"
+    let target = Target { secret: "sk-1", account: "account-1", ..anthropic() }
+    let quoted = "{\"type\":\"error\",\"error\":{\"message\":\"bad key sk-1 of account-1\"}}"
     let cases: Vec<(u16, str)> = [(401, quoted.clone()), (200, "event: error\ndata: $quoted\n\n")]
     for (status, body) in cases {
         for aloud in [true, false] {
@@ -274,18 +274,18 @@ test "a request that does not fit is marked and an answer never hands out the lo
 }
 
 test "the notice of a retry hides the login as a whole" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(503, "{\"error\":{\"message\":\"bad key a Next for a\"}}")) } {
-        provide { LiveMeter, PlainScreen(false, false), RemoteModel(Target { secret: "a Next", ..anthropic() }) } {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(replies(503, "{\"error\":{\"message\":\"bad key aNext for a\"}}")) } {
+        provide { LiveMeter, PlainScreen(false, false), RemoteModel(Target { secret: "aNext", ..anthropic() }) } {
             let _ = Model.answer(question(), [], .Prompt { text: "Hello" }, true)
         }
         let shown = std.sys.Stdio.Capture.stderr_text()?
-        assert shown.contains("[hidden]") && !shown.contains("a Next")
+        assert shown.contains("[hidden]") && !shown.contains("aNext")
     }
 }
 
 test "no error shows a login that the screen would put together" {
-    let target = Target { secret: "a Next", ..anthropic() }
-    for quoted in ["Invalid a Next", "Invalid a\\nNext", "Invalid a \\t Next", "Invalid a N\\u0001ext"] {
+    let target = Target { secret: "aNext", ..anthropic() }
+    for quoted in ["Invalid aNext", "Invalid aNext\\n", "Invalid \\t aNext", "Invalid aN\\u0001ext"] {
         let refusal = "{\"type\":\"error\",\"error\":{\"message\":\"$quoted\"}}"
         let config = replies(200, "event: error\ndata: $refusal\n\n").with_route(http.StubRoute.text(.Get, .Exact { path: "/v1/models" }, 401, refusal))
         provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(config) } {
@@ -307,10 +307,38 @@ test "no listed model names the login" {
     }
 }
 
+test "no model in the list of the Codex CLI names its login" {
+    provide { std.sys.Host } {
+        let place = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move place)
+        std.sys.write_text("${place.path()}/models_cache.json", "{\"models\":[{\"slug\":\"token\"},{\"slug\":\"account\"},{\"slug\":\"hidden\",\"visibility\":\"hide\"},{\"slug\":\"gpt\",\"visibility\":\"list\"}]}")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("CODEX_HOME", place.path())])?) } {
+            assert subscribed_models(Target { secret: "token", account: "account", ..anthropic() }) == ["gpt"]
+        }
+    }
+}
+
 test "hiding the login never puts it together again" {
     let target = Target { secret: "key[", ..anthropic() }
     assert without_login("a key[ b", target) == "a [hidden] b"
     let twice = without_login("keykey[", target)
     assert !without_login(twice, target).contains("key[")
     assert without_login("[hidden]", Target { secret: "hidden", ..anthropic() }).is_empty()
+    for secret in ["401:", "401: [hidden]", "status"] {
+        let shown = complaint(401, "{\"error\":{\"message\":\"$secret is wrong\"}}", Target { secret: secret.clone(), ..anthropic() })
+        assert shown == "The provider answered with status 401."
+    }
+    assert complaint(401, "{\"error\":{\"message\":\"key is wrong\"}}", Target { secret: "key", ..anthropic() }) == "The provider answered with status 401: [hidden] is wrong"
+}
+
+priv fn signs(wire: Wire, secret: str, account: str) -> bool {
+    let target = Target { provider: Provider { wire, ..standard_providers()[0].clone() }, secret: secret.clone(), account: account.clone(), ..anthropic() }
+    (try signed_request(target, http.ClientRequest.get("https://example.com/"))) is .Ok(_)
+}
+
+test "a login with a space or a character that no header takes is not sent" {
+    for wire in [Wire.Messages, Wire.Completions, Wire.Responses] {
+        assert signs(wire, "", "") && signs(wire, "key", "") && signs(wire, "key", "me")
+        for word in ["a key", "key\n", "k\u{e9}y"] { assert !signs(wire, word, "") && !signs(wire, "key", word) }
+    }
 }

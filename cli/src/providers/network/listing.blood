@@ -50,12 +50,18 @@ priv fn listed_models(provider: str, body: str) -> Option<Vec<str>> {
     .Some(names)
 }
 
+/// A name that quotes the login would show it on the screen and store it with the settings.
+priv fn harmless(models: Vec<str>, target: Target) -> Vec<str> {
+    let provider = target.provider.name
+    models.filter { name => shown_words("$provider/$name", target) == "$provider/$name" }
+}
+
 /// The Codex CLI keeps the list for its login next to it.
-priv fn subscribed_models() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+priv fn subscribed_models(target: Target) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let listing = std.json.decode<CodexListing>(std.sys.Fs.read_text("${codex_directory()}/models_cache.json") ?? "") ?? return []
     let names: Vec<str> = []
     for model in listing.models { if (model.visibility ?? "list") == "list" { names.push(model.slug.clone()) } }
-    names
+    harmless(names, target)
 }
 
 priv fn request_listing(target: Target) -> Offer needs { http.Client } {
@@ -72,13 +78,11 @@ priv fn request_listing(target: Target) -> Offer needs { http.Client } {
     http.BodyHandle.close_quiet(move handle)
     if status != 200 { return Offer { trouble: complaint(status, body, target), refused: status == 401 || status == 403 } }
     let .Some(models) = listed_models(target.provider.name, body) else { return Offer { trouble: "The provider sent no list of models." } }
-    // A name that quotes the login would show it on the screen and store it with the settings.
-    let provider = target.provider.name
-    Offer { models: models.filter { name => shown_words("$provider/$name", target) == "$provider/$name" } }
+    Offer { models: harmless(models, target) }
 }
 
 priv fn offered_models(target: Target) -> Offer needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, nix_store_shopper.openssl.Sys } {
-    if signs_in(target.provider) { return Offer { models: subscribed_models() } }
+    if signs_in(target.provider) { return Offer { models: subscribed_models(target) } }
     let own = target.provider.custom
     let config = http.ClientReactorConfig { allow_http: own, allow_private_ips: own }
     provide { http.DnsLookup, OwnRoots(std.sys.Env.var_non_empty("SSL_CERT_FILE") ?? "") } {

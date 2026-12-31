@@ -44,7 +44,8 @@ priv fn complaint(status: u16, body: str, target: Target) -> str {
         for path in [["detail"], ["message"], ["error"]] { if text.is_empty() { text = text_at(root, path) } }
     }
     let line = shown_words(text, target)
-    if line.is_empty() { "The provider answered with status $status." } else { "The provider answered with status $status: $line" }
+    let whole = "The provider answered with status $status: $line"
+    if line.is_empty() || shown_words(whole, target) != whole { "The provider answered with status $status." } else { whole }
 }
 
 /// Waiting does not help against an empty account or a used up plan.
@@ -87,8 +88,12 @@ priv fn build_request(target: Target, outline: Outline, body: str, total: u64) -
     signed_request(target, move request)?
 }
 
-/// Add the login in the form of the API.
+/// Add the login in the form of the API. No provider hands out a login with a space, so words around a hidden one
+/// never put it together.
 priv fn signed_request(target: Target, move request: http.ClientRequest) -> http.ClientRequest fails { http.InvalidHeader } {
+    for word in [target.secret.clone(), target.account.clone()] {
+        for i in 0..word.len() { if word.byte(i) <= ' ' || word.byte(i) >= 127 { fail http.InvalidHeader.BadValueByte { name: "login", at: i, byte: word.byte(i) } } }
+    }
     let signed = request.with_header("user-agent", AGENT_NAME)?
     if target.provider.wire == Wire.Messages {
         signed = signed.with_header("anthropic-version", "2023-06-01")?
