@@ -6,7 +6,7 @@ description: Write and debug Blood packages, effects, ownership, tests and nativ
 ## Locate the package
 
 Run `blood -V` and read `package.blood` and `package.lock`. For Shopper,
-start in `cli/` with Blood 0.0.26. Use the manifest's toolchain if it
+start in `cli/` with Blood 0.0.30. Use the manifest's toolchain if it
 changes. Check `blood toolchain list` on mismatch. Keep the lock intact.
 Host chat has no shell. Run commands only where the package is available.
 

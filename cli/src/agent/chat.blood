@@ -339,18 +339,11 @@ priv fn with_remote(target: Target, mut talk: Talk, mut hands: Hands, setting: S
     let config = http.ClientReactorConfig { allow_http: own, allow_private_ips: own }
     provide { http.DnsLookup, OwnRoots(std.sys.Env.var_non_empty("SSL_CERT_FILE") ?? "") } {
         if target.provider.url.starts_with("http://") {
-            return provide { http.Client.Reactor(config) } { provide { RemoteModel(target) } { converse(mut talk, mut hands, setting)? } }
+            return provide { tls.Disabled, http.Client.Reactor(config) } { provide { RemoteModel(target) } { converse(mut talk, mut hands, setting)? } }
         }
-        try {
-            provide { nix_store_shopper.openssl.Live } {
-                provide { Https } {
-                    provide { http.Client.ReactorWithTls(config) } { provide { RemoteModel(target) } { converse(mut talk, mut hands, setting)? } }
-                }
-            }
-        } catch {
-            Trouble { text } => fail Trouble { text }
-            std.sys.IoError { path, kind } => fail std.sys.io(kind, path)
-            _ => fail Trouble { text: "The certificates of the system could not be loaded. Set SSL_CERT_FILE" }
+        if !roots_load() { fail Trouble { text: NO_ROOTS.clone() } }
+        provide { nix_store_shopper.openssl.Live } {
+            provide { http.Client.Reactor(config) } { provide { RemoteModel(target) } { converse(mut talk, mut hands, setting)? } }
         }
     }
 }

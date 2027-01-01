@@ -86,12 +86,9 @@ priv fn offered_models(target: Target) -> Offer needs { std.sys.Fs, std.sys.Env,
     let own = target.provider.custom
     let config = http.ClientReactorConfig { allow_http: own, allow_private_ips: own }
     provide { http.DnsLookup, OwnRoots(std.sys.Env.var_non_empty("SSL_CERT_FILE") ?? "") } {
-        if target.provider.url.starts_with("http://") { return provide { http.Client.Reactor(config) } { request_listing(target) } }
-        let answer = try { provide { nix_store_shopper.openssl.Live } { provide { Https } { provide { http.Client.ReactorWithTls(config) } { request_listing(target) } } } }
-        match move answer {
-            .Ok(offer) => offer
-            .Err(_) => Offer { trouble: "The certificates of the system could not be loaded. Set SSL_CERT_FILE" }
-        }
+        if target.provider.url.starts_with("http://") { return provide { tls.Disabled, http.Client.Reactor(config) } { request_listing(target) } }
+        if !roots_load() { return Offer { trouble: NO_ROOTS.clone() } }
+        provide { nix_store_shopper.openssl.Live } { provide { http.Client.Reactor(config) } { request_listing(target) } }
     }
 }
 

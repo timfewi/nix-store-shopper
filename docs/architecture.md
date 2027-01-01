@@ -10,7 +10,7 @@ a model that skipped the work.
 | Directory | Responsibility |
 | --- | --- |
 | `cli/src/` | The whole program: chat, providers, tools, screen, host kernel, guest agent and local diagnostics |
-| `cli/openssl/` | C shim between the TLS provider in `cli/src/providers/network/openssl/` and OpenSSL. Both come from Blood 0.0.26 under its [MIT license](../cli/openssl/LICENSE) and differ only in the namespace. They are copied because Blood compiles the C code of a fetched package only with headers outside of the Nix store. |
+| `cli/openssl/` | C shim between the TLS provider in `cli/src/providers/network/openssl/` and OpenSSL. Both come from Blood 0.0.26 under its [MIT license](../cli/openssl/LICENSE). The shim differs only in the namespace. The provider also implements the `tls.Tls` effect of Blood 0.0.30 and refuses to act as a server. They are copied because Blood compiles the C code of a fetched package only with headers outside of the Nix store. |
 | `guest/` | Init, Bash loop, `ask` and Nix cells inside the guest |
 | `nix/` | Reproducible package, development dependencies, NixOS module, shell guest and disposable NixOS guest |
 | `skills/` | Declarative catalog and per-task guidance. A skill changes the prompt only. |
