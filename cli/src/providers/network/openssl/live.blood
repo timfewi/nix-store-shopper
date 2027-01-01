@@ -950,11 +950,21 @@ pub layer Live: tls.Tls needs { Sys } {
         roots: std.sync.Shared<tls.TrustStore>,
         alpn: [str],
         sig_schemes: [tls.SigScheme],
+        _groups: [tls.Group],
         _seed: [u8; 32],
         now: std.time.Timestamp,
     ) -> tls.Conn fails { tls.Error } {
         start_client(ctx, state, issuer, server_name, roots, alpn, sig_schemes, now)?
     }
+
+    fn open_server(move config: tls.ServerConfig) -> tls.Server fails { tls.Error, tls.ServerConfigError } {
+        config.wipe()
+        fail .Disabled
+    }
+
+    fn accept(_server: tls.Server, _seed: [u8; 32]) -> tls.Conn fails { tls.Error } { fail .Disabled }
+
+    fn close_server(move server: tls.Server) { tls.Server.abandon(move server) }
 
     fn step(c: tls.Conn, mut rx: Vec<u8>, mut tx: Vec<u8>) -> tls.Step fails { tls.Error } {
         step_handshake(state, issuer, c, mut rx, mut tx)?

@@ -16,7 +16,7 @@ shopper  |  Linux coding agent
 """
 
 /// The version of the package, which cli/package.blood names as well.
-priv const VERSION: str = "0.2.8"
+priv const VERSION: str = "0.2.9"
 
 priv fn safe_output(text: str) -> str {
     let output = ""

@@ -365,7 +365,7 @@ test "sub-queries wait for the provider at the same time and for the local model
         defer std.sys.Net.close_quiet(move listener)
         let lab = Provider { name: "lab", url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1", key: "", wire: .Completions, custom: true }
         provide { http.DnsLookup, LiveMeter, PlainScreen(false, false) } {
-            provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+            provide { tls.Disabled, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
                 scope {
                     let server = fork { answer_pair(listener) ?? () }
                     let answers = provide { RemoteModel(Target { provider: lab.clone(), model: "small", secret: "secret" }) } { Model.judge(Outline { model: "small", wire: .Completions, ..question() }, ["one", "two"]) }

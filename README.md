@@ -442,7 +442,7 @@ memory requires an independently installed compatible client.
 | ARM64 Linux         | Same flake package and development shell                                 | Evaluated only                    |
 | Apple Silicon macOS | Chat, files, basic platform and interface queries, Fly.io CLI            | Evaluated only                    |
 
-The build uses Blood 0.0.26. Its x86-64 release targets x86-64-v3.
+The build uses Blood 0.0.30. Its x86-64 release targets x86-64-v3.
 Use macOS 15 or newer on Apple Silicon. Linux pressure, systemd and GPU
 probes require the corresponding Linux interfaces. Nix is needed for the
 build instructions on every platform.

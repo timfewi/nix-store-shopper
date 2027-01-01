@@ -19,10 +19,10 @@
     "rlm-blood": {
       "flake": false,
       "locked": {
-        "lastModified": 1798702820,
-        "narHash": "sha256-Z2e30SgajBsWOJnUSBMTv5yjPFZZmNAYhEbQG02hWus=",
+        "lastModified": 1798814601,
+        "narHash": "sha256-RPAeV5w+mAVBYnbom//vB5Tmr1pFxXGDJihxQ8U8OC8=",
         "ref": "refs/heads/main",
-        "rev": "2f3ea3ebca82684a6e7afadd570fa913ab21922d",
+        "rev": "7ae01ccb92c1f6098ac2ff2cb2593afa6c178d48",
         "shallow": true,
         "submodules": true,
         "type": "git",
@@ -62,11 +62,11 @@
     "sangulum-build": {
       "flake": false,
       "locked": {
-        "lastModified": 1798694630,
-        "narHash": "sha256-0jKm2++nUafimvXmJzj3r2rHd6Hli2wmutnQUh6ML6E=",
+        "lastModified": 1798814962,
+        "narHash": "sha256-T9XRNPnRMlMf7elhH0oLSVuCdIDrnqt7ogncJheFdIM=",
         "owner": "timfewi",
         "repo": "sangulum.build",
-        "rev": "4f1938b72f31545da9cb0626772b94b2d165f027",
+        "rev": "c1267c02cc18dbc991de27a4a6566a5e48866da8",
         "type": "github"
       },
       "original": {

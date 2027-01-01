@@ -276,7 +276,12 @@ priv fn typed_in(event: terminal.Event, bytes: [u8]) -> Option<Typed> {
             raw.push_bytes(bytes[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()])
             .Some(.Text { text: std.bytes.Bytes.into_str_lossy(move raw) })
         }
-        .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { .None } else { .Some(.Key { key: tui.KeyEvent { code, mods, kind } }) }
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            // Enter that was pressed before the field opened arrives as a line feed, which Blood reads as Ctrl+J.
+            let feed = code == 'j' && mods & terminal.MOD_CTRL != 0
+            .Some(.Key { key: if feed { tui.KeyEvent { code: terminal.KEY_ENTER, mods: mods - terminal.MOD_CTRL, kind } } else { tui.KeyEvent { code, mods, kind } } })
+        }
         _ => .None
     }
 }
@@ -462,7 +467,7 @@ priv fn line_waits(terminal: std.os.Fd) -> bool needs { std.sys.Poll } {
 
 /// Throw away what the terminal of the input holds for the next reader. True when a whole line was among it. The open
 /// input is used as it is, because its path can be closed to this user. What a script sends stays.
-priv fn flush_terminal() -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+priv fn flush_terminal() -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
     if !std.sys.Stdio.is_tty(0) { return false }
     let terminal = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move terminal) }
@@ -538,7 +543,7 @@ priv fn new_offer() -> std.sync.Mutex<str> { std.sync.Mutex.new<str>("") }
 priv fn drop_offer(move offer: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move offer) }
 
 /// Whole lines, as a script or a simple terminal sends them.
-priv layer LineInput: Keyboard needs { Screen, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
+priv layer LineInput: Keyboard needs { std.os.Libc, Screen, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
     let first: std.sync.Mutex<str> = new_offer()
     defer drop_offer(move first)
 
@@ -693,6 +698,16 @@ test "what is typed ahead answers the next question and is no message" {
         assert given_up.left && given_up.sent.is_empty() && given_up.later.len() == 2
         let next = Field { later: key.later.clone(), ..new_field() }
         assert resume(mut next) && next.sent == ["hello"] && next.later.is_empty()
+    }
+}
+
+test "a line end that was typed before the field opened sends the message" {
+    for (mods, sent) in [(terminal.MOD_CTRL, true), (terminal.MOD_CTRL | terminal.MOD_ALT, false)] {
+        let field = new_field()
+        type_keys(mut field, "typed ahead")
+        let .Some(.Key { key }) = typed_in(terminal.Event.Key { code: 'j', mods, kind: terminal.KEY_PRESS }, []) else { assert false }
+        press(mut field, key)
+        assert field.sent == (if sent { ["typed ahead"] } else { [] })
     }
 }
 

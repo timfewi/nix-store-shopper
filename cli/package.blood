@@ -1,7 +1,7 @@
 Package {
     name: "nix_store_shopper"
-    version: "0.2.8"
-    toolchain: "0.0.26"
+    version: "0.2.9"
+    toolchain: "0.0.30"
     src: "src"
     entry: "nix_store_shopper.main"
     deps: [
@@ -12,8 +12,8 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
         symbols: ["blood_tls_*", "umask", "symlink"]
